@@ -14,10 +14,13 @@ import {
   Hourglass,
   Repeat,
   Maximize2,
+  AudioWaveform,
+  Music,
 } from 'lucide-react';
 import type {
   CameraState,
   DragSpawnState,
+  LoopKind,
   LoopMode,
   LoopNode,
   PointHandleHit,
@@ -25,11 +28,18 @@ import type {
 import {
   CHILD_SCALE_RATIO,
   TWO_PI,
+  WAITING_COLOR,
+  WAITING_OUTER_RAIL_FACTOR,
   cameraToFitLoops,
   cameraToFocusLoop,
+  formatDurationCompact,
   formatZoomPercent,
   getAncestorChain,
+  getEffectiveDurationBeats,
+  getEffectiveDurationSeconds,
   getNearestPointIndex,
+  getNodeKindLabel,
+  getNodeVisualColor,
   getPointAngle,
   getPointWorldPosition,
   screenToWorld,
@@ -37,9 +47,11 @@ import {
   zoomAtScreenPoint,
 } from '../utils/loopMath';
 import { transportEngine } from '../engine/transportEngine';
+import { useHoverLabel } from './HoverLabelContext';
 
 interface LoopCanvasProps {
   canvasId: string;
+  bpm: number;
   loops: LoopNode[];
   selectedLoopIds: string[];
   playingRootIds: string[];
@@ -52,12 +64,12 @@ interface LoopCanvasProps {
   onToggleRootPlay: (rootId: string) => void;
   onToggleAudition: (loopId: string) => void;
   onTogglePoint: (loopId: string, pointIndex: number) => void;
-  onSpawnChildLoop: (parentId: string, pointIndex: number, worldX: number, worldY: number, mode?: LoopMode) => void;
-  onSpawnRootLoopAtCoords: (worldX: number, worldY: number, mode: LoopMode) => void;
+  onSpawnChildLoop: (parentId: string, pointIndex: number, worldX: number, worldY: number, mode?: LoopMode, kind?: LoopKind) => void;
+  onSpawnRootLoopAtCoords: (worldX: number, worldY: number, mode: LoopMode, kind?: LoopKind) => void;
   onToggleLoopMode: (loopId: string) => void;
   onMoveSelectedLoops: (loopIds: string[], dx: number, dy: number) => void;
   onDeleteLoop: (loopId: string) => void;
-  onBeatReadout?: (beats: number) => void;
+  onTransportReadout?: (beats: number, seconds: number) => void;
 }
 
 interface ButtonOverlaySlot {
@@ -120,6 +132,7 @@ function sampleCubicBezier(
 
 export const LoopCanvas: React.FC<LoopCanvasProps> = ({
   canvasId,
+  bpm,
   loops,
   selectedLoopIds,
   playingRootIds,
@@ -137,8 +150,9 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
   onToggleLoopMode,
   onMoveSelectedLoops,
   onDeleteLoop,
-  onBeatReadout,
+  onTransportReadout,
 }) => {
+  const { setLabel, bindHover } = useHoverLabel();
   const wrapperRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const buttonRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
@@ -157,7 +171,7 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
   const onSpawnRootRef = useRef(onSpawnRootLoopAtCoords);
   const onMoveSelectedLoopsRef = useRef(onMoveSelectedLoops);
   const onDeleteRef = useRef(onDeleteLoop);
-  const onBeatRef = useRef(onBeatReadout);
+  const onTransportRef = useRef(onTransportReadout);
 
   loopsRef.current = loops;
   selectedIdsRef.current = selectedLoopIds;
@@ -167,11 +181,10 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
   onSpawnRootRef.current = onSpawnRootLoopAtCoords;
   onMoveSelectedLoopsRef.current = onMoveSelectedLoops;
   onDeleteRef.current = onDeleteLoop;
-  onBeatRef.current = onBeatReadout;
+  onTransportRef.current = onTransportReadout;
 
   const [zoomLabel, setZoomLabel] = useState('100%');
   const [cursorStyle, setCursorStyle] = useState<'grab' | 'grabbing' | 'crosshair' | 'pointer' | 'move'>('grab');
-  const [activeHoverInfo, setActiveHoverInfo] = useState<string | null>(null);
   const [visibleZoomedLoopId, setVisibleZoomedLoopId] = useState<string>(selectedLoopIds[0] ?? loops[0]?.id ?? '');
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [selectionBoxState, setSelectionBoxState] = useState<{ startX: number; startY: number; currentX: number; currentY: number } | null>(null);
@@ -181,6 +194,7 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
   const moveLoopRef = useRef<{ startX: number; startY: number; initialWorldX: number; initialWorldY: number; moved: boolean } | null>(null);
   const hoverHandleRef = useRef<{ loopId: string; pointIndex: number } | null>(null);
   const hoverLoopIdRef = useRef<string | null>(null);
+  const lastCanvasHoverTextRef = useRef<string | null>(null);
   const pinchRef = useRef<{ dist: number; midX: number; midY: number } | null>(null);
   const activePointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
   const lastZoomDisplayRef = useRef(1);
@@ -191,7 +205,7 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
     loopId: loop.id,
     name: loop.name,
     isRoot: loop.parentId === null,
-    color: loop.color,
+    color: getNodeVisualColor(loop.mode, loop.kind),
     isRootPlaying: playingRootIds.includes(loop.id),
     isAuditioning: auditioningIds.includes(loop.id),
   }));
@@ -410,7 +424,7 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
       return;
     }
 
-    // 2. Loop body -> select & group-drag (keeps origin root anchored!)
+    // 2. Loop body -> select & group-drag (every node is freely movable)
     const loop = hitTestLoopBody(x, y);
     if (loop) {
       e.preventDefault();
@@ -425,18 +439,16 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
         onSelectRef.current([loop.id]);
       }
 
-      if (!loop.isOrigin) {
-        const { width, height } = sizeRef.current;
-        const wp = screenToWorld(x, y, cameraRef.current, width, height);
-        moveLoopRef.current = {
-          startX: x,
-          startY: y,
-          initialWorldX: wp.x,
-          initialWorldY: wp.y,
-          moved: false,
-        };
-        setCursorStyle('move');
-      }
+      const { width, height } = sizeRef.current;
+      const wp = screenToWorld(x, y, cameraRef.current, width, height);
+      moveLoopRef.current = {
+        startX: x,
+        startY: y,
+        initialWorldX: wp.x,
+        initialWorldY: wp.y,
+        moved: false,
+      };
+      setCursorStyle('move');
       return;
     }
 
@@ -548,6 +560,10 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
       if (e.clientX < rect.left || e.clientX > rect.right || e.clientY < rect.top || e.clientY > rect.bottom) {
         hoverHandleRef.current = null;
         hoverLoopIdRef.current = null;
+        if (lastCanvasHoverTextRef.current !== null) {
+          lastCanvasHoverTextRef.current = null;
+          setLabel(null);
+        }
         return;
       }
 
@@ -558,8 +574,11 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
         setCursorStyle('crosshair');
         const loop = loopsRef.current.find((l) => l.id === handle.loopId);
         if (loop) {
-          const info = `${loop.name} · div ${handle.pointIndex + 1}/${loop.numPoints} — drag to branch, click to toggle`;
-          setActiveHoverInfo((prev) => (prev === info ? prev : info));
+          const info = `${loop.name} · div ${handle.pointIndex + 1}/${loop.numPoints}`;
+          if (lastCanvasHoverTextRef.current !== info) {
+            lastCanvasHoverTextRef.current = info;
+            setLabel(info);
+          }
         }
         return;
       }
@@ -568,14 +587,19 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
       const loop = hitTestLoopBody(x, y);
       if (loop) {
         hoverLoopIdRef.current = loop.id;
-        setCursorStyle(loop.isOrigin ? 'pointer' : 'move');
-        const modeTag = loop.mode === 'waiting' ? 'waiting' : 'non-waiting';
-        const info = `${loop.name} (${modeTag}) — ${loop.isOrigin ? 'drag rim to branch' : 'drag to move, right-click for options'}`;
-        setActiveHoverInfo((prev) => (prev === info ? prev : info));
+        setCursorStyle('move');
+        const info = `${loop.name} · ${getNodeKindLabel(loop.kind, loop.mode)}`;
+        if (lastCanvasHoverTextRef.current !== info) {
+          lastCanvasHoverTextRef.current = info;
+          setLabel(info);
+        }
       } else {
         hoverLoopIdRef.current = null;
         setCursorStyle('grab');
-        setActiveHoverInfo((prev) => (prev === null ? prev : null));
+        if (lastCanvasHoverTextRef.current !== null) {
+          lastCanvasHoverTextRef.current = null;
+          setLabel(null);
+        }
       }
     };
 
@@ -667,9 +691,9 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
       lastTime = now;
 
       const stepResult = transportEngine.step(dt);
-      if (onBeatRef.current && now - lastBeatEmitRef.current > 80) {
+      if (onTransportRef.current && now - lastBeatEmitRef.current > 80) {
         lastBeatEmitRef.current = now;
-        onBeatRef.current(stepResult.beatPosition);
+        onTransportRef.current(stepResult.beatPosition, stepResult.elapsedSeconds);
       }
 
       if (cameraTargetRef.current) {
@@ -755,7 +779,7 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
           if (l.parentId !== null && l.parentPointIndex !== null) {
             const key = `${l.parentId}:${l.parentPointIndex}`;
             const arr = pointChildrenCount.get(key) ?? [];
-            arr.push(l.color);
+            arr.push(getNodeVisualColor(l.mode, l.kind));
             pointChildrenCount.set(key, arr);
           }
         }
@@ -788,12 +812,13 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
           const isHighlighted = isAwaited || selIds.includes(loop.id) || selIds.includes(parent.id);
           const rt = transportEngine.getRuntime(loop.id);
 
+          const tetherColor = getNodeVisualColor(parent.mode, parent.kind);
           ctx.save();
           ctx.beginPath();
           ctx.moveTo(pScreen.x, pScreen.y);
           ctx.bezierCurveTo(c1x, c1y, c2x, c2y, cScreen.x, cScreen.y);
-          ctx.strokeStyle = isAwaited ? '#f0c96d' : loop.color;
-          ctx.globalAlpha = Math.min(0.95, (isAwaited ? 0.85 : isHighlighted ? 0.44 : 0.25) + rt.ringPulse * 0.4);
+          ctx.strokeStyle = isAwaited ? WAITING_COLOR : tetherColor;
+          ctx.globalAlpha = Math.min(0.95, (isAwaited ? 0.88 : isHighlighted ? 0.48 : 0.28) + rt.ringPulse * 0.4);
           ctx.lineWidth = isAwaited ? 2.4 : isHighlighted ? 1.8 : 1.3;
           if (parent.mode === 'waiting') {
             ctx.setLineDash([6, 4]);
@@ -813,11 +838,12 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
           const angle = getPointAngle(pulse.fromPointIndex, parent.numPoints);
           const [c1x, c1y, c2x, c2y] = getBezierControlPoints(pScreen.x, pScreen.y, cScreen.x, cScreen.y, angle);
           const pt = sampleCubicBezier(pulse.progress, pScreen.x, pScreen.y, c1x, c1y, c2x, c2y, cScreen.x, cScreen.y);
+          const pulseColor = getNodeVisualColor(parent.mode, parent.kind);
 
           ctx.save();
           ctx.beginPath();
           ctx.arc(pt.x, pt.y, 9, 0, TWO_PI);
-          ctx.fillStyle = pulse.color;
+          ctx.fillStyle = pulseColor;
           ctx.globalAlpha = 0.28;
           ctx.fill();
           ctx.beginPath();
@@ -833,6 +859,7 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
           const sR = loop.radius * cam.zoom;
           const isRoot = loop.parentId === null;
           const isWaitingMode = loop.mode === 'waiting';
+          const nodeColor = getNodeVisualColor(loop.mode, loop.kind);
           const isSelected = selIds.includes(loop.id);
           const isHovered = hoverLoopIdRef.current === loop.id;
           const rt = transportEngine.getRuntime(loop.id);
@@ -862,8 +889,8 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
           if (sR < 6) {
             ctx.beginPath();
             ctx.arc(center.x, center.y, Math.max(2, sR), 0, TWO_PI);
-            ctx.fillStyle = loop.color;
-            ctx.globalAlpha = 0.72 + rt.ringPulse * 0.28;
+            ctx.fillStyle = nodeColor;
+            ctx.globalAlpha = 0.78 + rt.ringPulse * 0.22;
             ctx.fill();
             ctx.globalAlpha = 1;
             const btn = buttonRefs.current.get(loop.id);
@@ -878,32 +905,20 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
             ctx.beginPath();
             ctx.arc(center.x, center.y, sR, 0, TWO_PI);
             ctx.fillStyle = isWaitingMode
-              ? 'rgba(42, 35, 21, 0.48)'
-              : isRoot
-                ? 'rgba(30, 41, 25, 0.55)'
-                : 'rgba(22, 28, 21, 0.52)';
+              ? 'rgba(42, 34, 18, 0.54)'
+              : 'rgba(24, 34, 21, 0.54)';
             ctx.fill();
           }
 
-          // Waiting loop distinctive outer dashed rail (always visible!)
-          if (isWaitingMode && sR >= 18 && sR < Math.max(width, height) * 2.5) {
+          // Primary visual distinction: ONLY waiting loops carry the outer dashed rail
+          if (isWaitingMode && sR >= 14 && sR < Math.max(width, height) * 2.5) {
             ctx.save();
-            ctx.strokeStyle = rt.isWaiting ? '#f0c96d' : loop.color;
-            ctx.globalAlpha = rt.isWaiting ? 0.85 : 0.42;
-            ctx.lineWidth = rt.isWaiting ? 2.4 : 1.6;
-            ctx.setLineDash([Math.max(5, sR * 0.12), Math.max(4, sR * 0.08)]);
+            ctx.strokeStyle = WAITING_COLOR;
+            ctx.globalAlpha = rt.isWaiting ? 0.95 : 0.52;
+            ctx.lineWidth = rt.isWaiting ? 2.4 : 1.7;
+            ctx.setLineDash([Math.max(5, sR * 0.13), Math.max(4, sR * 0.085)]);
             ctx.beginPath();
-            ctx.arc(center.x, center.y, sR + Math.max(6, Math.min(11, sR * 0.08)), 0, TWO_PI);
-            ctx.stroke();
-            ctx.restore();
-          } else if (isRoot && sR >= 45 && sR < Math.max(width, height) * 2.5) {
-            ctx.save();
-            ctx.strokeStyle = loop.color;
-            ctx.globalAlpha = 0.25;
-            ctx.lineWidth = Math.max(2, Math.min(6, sR * 0.038));
-            ctx.setLineDash([Math.max(4, sR * 0.08), Math.max(6, sR * 0.095)]);
-            ctx.beginPath();
-            ctx.arc(center.x, center.y, sR + Math.max(5, Math.min(12, sR * 0.075)), 0, TWO_PI);
+            ctx.arc(center.x, center.y, sR * WAITING_OUTER_RAIL_FACTOR, 0, TWO_PI);
             ctx.stroke();
             ctx.restore();
           }
@@ -911,8 +926,8 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
           if ((isSelected || rt.ringPulse > 0.04 || rt.isAuditioning || rt.isWaiting) && sR < Math.max(width, height) * 2.5) {
             ctx.beginPath();
             ctx.arc(center.x, center.y, sR + 3 + rt.ringPulse * 5, 0, TWO_PI);
-            ctx.strokeStyle = rt.isWaiting || rt.isAuditioning ? '#f0c96d' : loop.color;
-            ctx.globalAlpha = Math.min(0.7, (isSelected ? 0.35 : 0) + rt.ringPulse * 0.35 + (rt.isWaiting || rt.isAuditioning ? 0.4 : 0));
+            ctx.strokeStyle = rt.isAuditioning ? '#f4f7ef' : nodeColor;
+            ctx.globalAlpha = Math.min(0.75, (isSelected ? 0.38 : 0) + rt.ringPulse * 0.35 + (rt.isWaiting || rt.isAuditioning ? 0.42 : 0));
             ctx.lineWidth = isSelected ? 2 : 1.6;
             ctx.stroke();
             ctx.globalAlpha = 1;
@@ -921,11 +936,58 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
           // Primary circumference ring
           ctx.beginPath();
           ctx.arc(center.x, center.y, sR, 0, TWO_PI);
-          ctx.strokeStyle = loop.color;
-          ctx.globalAlpha = isSelected || isHovered || rt.isRootPlaying || rt.isTriggeredRunning || rt.isAuditioning || rt.isWaiting ? 0.96 : 0.68;
-          ctx.lineWidth = isRoot ? 2.4 : isSelected ? 2.2 : 1.7;
+          ctx.strokeStyle = nodeColor;
+          ctx.globalAlpha = isSelected || isHovered || rt.isRootPlaying || rt.isTriggeredRunning || rt.isAuditioning || rt.isWaiting ? 0.98 : 0.78;
+          ctx.lineWidth = isSelected ? 2.4 : 1.9;
           ctx.stroke();
           ctx.globalAlpha = 1;
+
+          // Unique visual ring interior for AUDIO loops: radial waveform envelope
+          if (loop.kind === 'audio' && loop.audio?.waveformPeaks && loop.audio.waveformPeaks.length > 0 && sR >= 24 && sR < Math.max(width, height) * 2.5) {
+            const peaks = loop.audio.waveformPeaks;
+            const innerR = sR * 0.74;
+            const maxBar = sR * 0.16;
+            const count = Math.min(peaks.length, 64);
+            ctx.save();
+            ctx.lineWidth = Math.max(1, Math.min(2.2, sR * 0.03));
+            for (let wi = 0; wi < count; wi++) {
+              const norm = wi / count;
+              const srcIdx = Math.floor((loop.audio.reverse ? 1 - norm : norm) * peaks.length);
+              const amp = peaks[Math.max(0, Math.min(peaks.length - 1, srcIdx))] ?? 0;
+              const ang = norm * TWO_PI - Math.PI / 2;
+              const inSel = norm >= loop.audio.trimStart && norm <= loop.audio.trimEnd;
+              const r0 = innerR;
+              const r1 = innerR + Math.max(1.5, amp * maxBar);
+              ctx.strokeStyle = inSel ? '#7bd3e8' : 'rgba(123,211,232,0.22)';
+              ctx.beginPath();
+              ctx.moveTo(center.x + Math.cos(ang) * r0, center.y + Math.sin(ang) * r0);
+              ctx.lineTo(center.x + Math.cos(ang) * r1, center.y + Math.sin(ang) * r1);
+              ctx.stroke();
+            }
+            ctx.restore();
+          }
+
+          // Unique visual ring interior for MIDI loops: radial note arcs
+          if (loop.kind === 'midi' && loop.midi && loop.midi.notes.length > 0 && sR >= 24 && sR < Math.max(width, height) * 2.5) {
+            const len = Math.max(0.25, loop.midi.lengthBeats);
+            const activeSet = new Set(rt.activeMidiNotes);
+            ctx.save();
+            ctx.lineCap = 'round';
+            for (const note of loop.midi.notes) {
+              const a0 = ((note.startBeat / len) % 1) * TWO_PI - Math.PI / 2;
+              const a1 = a0 + Math.max(0.06, (note.durationBeats / len) * TWO_PI * 0.92);
+              const pitchNorm = Math.max(0, Math.min(1, (note.pitch - 36) / 48));
+              const arcR = sR * (0.58 + pitchNorm * 0.24);
+              const isSounding = activeSet.has(Math.max(0, Math.min(127, note.pitch + loop.midi.transpose)));
+              ctx.strokeStyle = isSounding ? '#ffffff' : '#c9a6f7';
+              ctx.globalAlpha = isSounding ? 0.98 : 0.6;
+              ctx.lineWidth = isSounding ? Math.max(2.6, sR * 0.045) : Math.max(1.8, sR * 0.032);
+              ctx.beginPath();
+              ctx.arc(center.x, center.y, arcR, a0, a1);
+              ctx.stroke();
+            }
+            ctx.restore();
+          }
 
           // Active playhead sweep
           const showGlobalSweep =
@@ -937,10 +999,10 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
             const trailLen = rt.isWaiting ? 0.14 : Math.min(0.85, 0.45);
             ctx.beginPath();
             ctx.arc(center.x, center.y, sR, headAngle - trailLen, headAngle);
-            ctx.strokeStyle = rt.isWaiting ? '#f0c96d' : loop.color;
-            ctx.lineWidth = isRoot ? 4.5 : 3.2;
+            ctx.strokeStyle = nodeColor;
+            ctx.lineWidth = 3.8;
             ctx.lineCap = 'round';
-            ctx.globalAlpha = 0.88;
+            ctx.globalAlpha = 0.9;
             ctx.stroke();
 
             const armInner = Math.min(sR * 0.36, 30);
@@ -954,13 +1016,13 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
             const hx = center.x + Math.cos(headAngle) * sR;
             const hy = center.y + Math.sin(headAngle) * sR;
             ctx.beginPath();
-            ctx.arc(hx, hy, isRoot ? 10 : 7.5, 0, TWO_PI);
-            ctx.fillStyle = rt.isWaiting ? '#f0c96d' : loop.color;
+            ctx.arc(hx, hy, 8.5, 0, TWO_PI);
+            ctx.fillStyle = nodeColor;
             ctx.globalAlpha = 0.32;
             ctx.fill();
             ctx.beginPath();
-            ctx.arc(hx, hy, isRoot ? 5.2 : 4, 0, TWO_PI);
-            ctx.fillStyle = rt.isWaiting ? '#fff1c4' : '#f6ffea';
+            ctx.arc(hx, hy, 4.4, 0, TWO_PI);
+            ctx.fillStyle = isWaitingMode ? '#fff1c4' : '#f6ffea';
             ctx.globalAlpha = 1;
             ctx.fill();
           }
@@ -969,17 +1031,17 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
             const headAngle = rt.auditionPhase * TWO_PI - Math.PI / 2;
             ctx.beginPath();
             ctx.arc(center.x, center.y, Math.max(6, sR - 6), headAngle - 0.55, headAngle);
-            ctx.strokeStyle = '#f0c96d';
-            ctx.lineWidth = 2.6;
+            ctx.strokeStyle = '#f4f7ef';
+            ctx.lineWidth = 2.4;
             ctx.lineCap = 'round';
-            ctx.globalAlpha = 0.9;
+            ctx.globalAlpha = 0.92;
             ctx.stroke();
 
             const hx = center.x + Math.cos(headAngle) * Math.max(6, sR - 6);
             const hy = center.y + Math.sin(headAngle) * Math.max(6, sR - 6);
             ctx.beginPath();
             ctx.arc(hx, hy, 3.6, 0, TWO_PI);
-            ctx.fillStyle = '#f0c96d';
+            ctx.fillStyle = '#f4f7ef';
             ctx.globalAlpha = 1;
             ctx.fill();
           }
@@ -1015,7 +1077,7 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
                 ctx.beginPath();
                 ctx.moveTo(center.x + Math.cos(angle) * (sR - tickLen), center.y + Math.sin(angle) * (sR - tickLen));
                 ctx.lineTo(center.x + Math.cos(angle) * sR, center.y + Math.sin(angle) * sR);
-                ctx.strokeStyle = loop.color;
+                ctx.strokeStyle = nodeColor;
                 ctx.globalAlpha = p === 0 ? 0.65 : isMajor ? 0.42 : 0.2;
                 ctx.lineWidth = p === 0 ? 1.8 : isMajor ? 1.3 : 0.8;
                 ctx.stroke();
@@ -1030,7 +1092,7 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
               if (hasBranch) {
                 ctx.beginPath();
                 ctx.arc(px, py, nodeRadius + 4.5, 0, TWO_PI);
-                ctx.strokeStyle = isWaitingHere ? '#f0c96d' : branchColors![0];
+                ctx.strokeStyle = isWaitingHere ? WAITING_COLOR : branchColors![0];
                 ctx.globalAlpha = isWaitingHere ? 0.95 : 0.72;
                 ctx.lineWidth = isWaitingHere ? 2 : 1.4;
                 ctx.stroke();
@@ -1040,7 +1102,7 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
               if (isPtHovered || isDraggingThis || ptPulse > 0.08) {
                 ctx.beginPath();
                 ctx.arc(px, py, nodeRadius + 5 + ptPulse * 5, 0, TWO_PI);
-                ctx.strokeStyle = isDraggingThis ? '#ffffff' : loop.color;
+                ctx.strokeStyle = isDraggingThis ? '#ffffff' : nodeColor;
                 ctx.globalAlpha = isPtHovered || isDraggingThis ? 0.9 : ptPulse * 0.7;
                 ctx.lineWidth = 1.5;
                 ctx.stroke();
@@ -1051,14 +1113,14 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
               ctx.beginPath();
               ctx.arc(px, py, dotR, 0, TWO_PI);
               if (isActive || isDraggingThis || isWaitingHere) {
-                ctx.fillStyle = isWaitingHere ? '#f0c96d' : ptPulse > 0.4 ? '#f7ffea' : loop.color;
+                ctx.fillStyle = isWaitingHere ? WAITING_COLOR : ptPulse > 0.4 ? '#f7ffea' : nodeColor;
                 ctx.strokeStyle = '#101310';
                 ctx.lineWidth = 1.5;
                 ctx.fill();
                 ctx.stroke();
               } else {
                 ctx.fillStyle = '#181e17';
-                ctx.strokeStyle = isPtHovered ? loop.color : 'rgba(200, 214, 190, 0.58)';
+                ctx.strokeStyle = isPtHovered ? nodeColor : 'rgba(200, 214, 190, 0.58)';
                 ctx.lineWidth = isPtHovered ? 2 : 1.4;
                 ctx.fill();
                 ctx.stroke();
@@ -1070,9 +1132,7 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
           const btn = buttonRefs.current.get(loop.id);
           if (btn) {
             if (sR >= 28 && center.x > -40 && center.x < width + 40 && center.y > -40 && center.y < height + 40) {
-              const btnSize = isRoot
-                ? Math.max(40, Math.min(58, sR * 0.46))
-                : Math.max(22, Math.min(42, sR * 0.5));
+              const btnSize = Math.max(22, Math.min(54, sR * 0.46));
               btn.style.display = 'flex';
               btn.style.width = `${btnSize}px`;
               btn.style.height = `${btnSize}px`;
@@ -1085,7 +1145,7 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
           const lbl = labelRefs.current.get(loop.id);
           if (lbl) {
             if (sR >= 30 && sR <= Math.max(width, height) * 0.9 && center.x > -80 && center.x < width + 80 && center.y > -80 && center.y < height + 80) {
-              const yOffset = isRoot || isWaitingMode ? sR + 19 : sR + 12;
+              const yOffset = isWaitingMode ? sR * WAITING_OUTER_RAIL_FACTOR + 13 : sR + 13;
               lbl.style.display = 'flex';
               lbl.style.transform = `translate(${center.x.toFixed(1)}px, ${(center.y + yOffset).toFixed(1)}px) translate(-50%, 0)`;
             } else {
@@ -1246,16 +1306,23 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
                 onToggleAudition(slot.loopId);
               }
             }}
+            {...bindHover(
+              slot.isRoot
+                ? isRootPlaying
+                  ? `Stop ${slot.name}`
+                  : `Play ${slot.name}`
+                : isChildAuditioning
+                  ? `Stop preview ${slot.name}`
+                  : `Preview ${slot.name}`,
+            )}
             style={{
               display: 'none',
-              backgroundColor: slot.isRoot
-                ? isRootPlaying
-                  ? slot.color
-                  : '#222b1e'
+              backgroundColor: isRootPlaying
+                ? slot.color
                 : isChildAuditioning
-                  ? '#f0c96d'
+                  ? '#f4f7ef'
                   : '#1d241c',
-              borderColor: isChildAuditioning ? '#f0c96d' : slot.color,
+              borderColor: isChildAuditioning ? '#f4f7ef' : slot.color,
               color: isRootPlaying || isChildAuditioning ? '#131910' : slot.color,
             }}
             className="absolute top-0 left-0 z-20 items-center justify-center rounded-full border-[1.5px] shadow-[0_0_24px_rgba(0,0,0,0.45)] transition-colors duration-150 hover:brightness-110 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#b7ef70] cursor-pointer"
@@ -1279,7 +1346,11 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
       {loops.map((loop) => {
         const isSelected = selectedLoopIds.includes(loop.id);
         const isWaitingNow = waitingLoopIds.includes(loop.id);
-        const isWaitingType = loop.mode === 'waiting';
+        const durText = formatDurationCompact(
+          getEffectiveDurationBeats(loop, bpm),
+          loop.durationMode,
+          getEffectiveDurationSeconds(loop, bpm),
+        );
         return (
           <div
             key={`lbl-${loop.id}`}
@@ -1291,12 +1362,15 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
             className="pointer-events-none absolute top-0 left-0 z-10 flex-col items-center gap-0.5 text-center whitespace-nowrap"
           >
             <span
-              className="font-mono text-[10px] tracking-[0.11em]"
-              style={{ color: isWaitingNow ? '#f0c96d' : isSelected ? '#f1f6ea' : '#cfd8c8' }}
+              className="font-mono text-[10px] tracking-[0.08em]"
+              style={{
+                color: isWaitingNow ? '#f0c96d' : isSelected ? '#f1f6ea' : '#cfd8c8',
+                textShadow: '0 1px 4px rgba(10, 14, 10, 0.96), 0 0 10px rgba(10, 14, 10, 0.92)',
+              }}
             >
-              {loop.name.toUpperCase()}
-              <span className="ml-1.5 opacity-65">
-                {isWaitingNow ? 'waiting' : isWaitingType ? `wait · ${loop.numPoints}` : `${loop.voice} · ${loop.numPoints}`}
+              {loop.name}
+              <span className="ml-1.5 opacity-60">
+                {isWaitingNow ? 'waiting' : `${getNodeKindLabel(loop.kind, loop.mode)} · ${durText}`}
               </span>
             </span>
           </div>
@@ -1338,7 +1412,7 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
           type="button"
           onClick={() => handleZoomButton(0.68)}
           aria-label="Zoom out"
-          title="Zoom out"
+          {...bindHover('Zoom out')}
           className="w-7 h-7 flex items-center justify-center rounded-md text-[#b2bda9] hover:text-[#b7ef70] hover:bg-[#222a20] transition-colors cursor-pointer"
         >
           <ZoomOut className="w-3.5 h-3.5" />
@@ -1353,7 +1427,7 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
           type="button"
           onClick={() => handleZoomButton(1.48)}
           aria-label="Zoom in"
-          title="Zoom in"
+          {...bindHover('Zoom in')}
           className="w-7 h-7 flex items-center justify-center rounded-md text-[#b2bda9] hover:text-[#b7ef70] hover:bg-[#222a20] transition-colors cursor-pointer"
         >
           <ZoomIn className="w-3.5 h-3.5" />
@@ -1363,7 +1437,7 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
           type="button"
           onClick={handleFitAll}
           aria-label="Fit all loops"
-          title="Fit all loops"
+          {...bindHover('Fit all')}
           className="w-7 h-7 flex items-center justify-center rounded-md text-[#b2bda9] hover:text-[#b7ef70] hover:bg-[#222a20] transition-colors cursor-pointer"
         >
           <Maximize2 className="w-3.5 h-3.5" />
@@ -1375,39 +1449,58 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
         <div
           data-canvas-ui="true"
           data-testid="canvas-context-menu"
-          className="absolute z-50 w-56 bg-[#171d17] border border-[#374433] rounded-xl shadow-2xl py-1.5 text-xs text-[#e5ebe0]"
+          className="absolute z-50 w-52 bg-[#171d17] border border-[#374433] rounded-xl shadow-2xl py-1.5 text-xs text-[#e5ebe0]"
           style={{
-            top: `${Math.max(8, Math.min(contextMenu.y, sizeRef.current.height - 230))}px`,
-            left: `${Math.max(8, Math.min(contextMenu.x, sizeRef.current.width - 232))}px`,
+            top: `${Math.max(8, Math.min(contextMenu.y, sizeRef.current.height - 260))}px`,
+            left: `${Math.max(8, Math.min(contextMenu.x, sizeRef.current.width - 220))}px`,
           }}
           onClick={(e) => e.stopPropagation()}
         >
           {contextMenu.type === 'canvas' ? (
             <>
-              <div className="px-3 py-1.5 font-mono text-[10px] text-[#818f7a] border-b border-[#252f23]">
-                Spawn on canvas
-              </div>
               <button
                 type="button"
                 onClick={() => {
-                  onSpawnRootRef.current(contextMenu.worldX, contextMenu.worldY, 'continuous');
+                  onSpawnRootRef.current(contextMenu.worldX, contextMenu.worldY, 'continuous', 'loop');
                   setContextMenu(null);
                 }}
                 className="w-full flex items-center gap-2 px-3 py-2 hover:bg-[#212b1e] text-[#d6e2cc] transition-colors cursor-pointer"
               >
                 <Plus className="w-3.5 h-3.5 text-[#b7ef70]" />
-                New root loop
+                Loop
               </button>
               <button
                 type="button"
                 onClick={() => {
-                  onSpawnRootRef.current(contextMenu.worldX, contextMenu.worldY, 'waiting');
+                  onSpawnRootRef.current(contextMenu.worldX, contextMenu.worldY, 'waiting', 'loop');
                   setContextMenu(null);
                 }}
                 className="w-full flex items-center gap-2 px-3 py-2 hover:bg-[#2b2416] text-[#f0d998] transition-colors cursor-pointer"
               >
                 <Hourglass className="w-3.5 h-3.5 text-[#f0c96d]" />
-                New waiting root (show)
+                Waiting loop
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onSpawnRootRef.current(contextMenu.worldX, contextMenu.worldY, 'continuous', 'audio');
+                  setContextMenu(null);
+                }}
+                className="w-full flex items-center gap-2 px-3 py-2 hover:bg-[#192c31] text-[#b9e6f0] transition-colors cursor-pointer"
+              >
+                <AudioWaveform className="w-3.5 h-3.5 text-[#7bd3e8]" />
+                Audio loop
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onSpawnRootRef.current(contextMenu.worldX, contextMenu.worldY, 'continuous', 'midi');
+                  setContextMenu(null);
+                }}
+                className="w-full flex items-center gap-2 px-3 py-2 hover:bg-[#281f34] text-[#dfd0f5] transition-colors cursor-pointer"
+              >
+                <Music className="w-3.5 h-3.5 text-[#c9a6f7]" />
+                MIDI loop
               </button>
               <div className="my-1 border-t border-[#252f23]" />
               <button
@@ -1419,14 +1512,14 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
                 className="w-full flex items-center gap-2 px-3 py-2 hover:bg-[#212b1e] text-[#d6e2cc] transition-colors cursor-pointer"
               >
                 <RotateCcw className="w-3.5 h-3.5 text-[#9fb196]" />
-                Fit all loops
+                Fit all
               </button>
             </>
           ) : (
             contextNode && (
               <>
                 <div className="px-3 py-1.5 font-mono text-[10px] text-[#818f7a] border-b border-[#252f23] truncate">
-                  {contextNode.name} · {contextNode.mode}
+                  {contextNode.name}
                 </div>
                 <button
                   type="button"
@@ -1439,7 +1532,7 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
                   className="w-full flex items-center gap-2 px-3 py-2 hover:bg-[#212b1e] text-[#d6e2cc] transition-colors cursor-pointer"
                 >
                   <Crosshair className="w-3.5 h-3.5 text-[#b7ef70]" />
-                  Zoom into loop
+                  Zoom in
                 </button>
                 <button
                   type="button"
@@ -1452,12 +1545,12 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
                   {contextNode.mode === 'waiting' ? (
                     <>
                       <Repeat className="w-3.5 h-3.5 text-[#b7ef70]" />
-                      Switch to non-waiting
+                      Non-waiting
                     </>
                   ) : (
                     <>
                       <Hourglass className="w-3.5 h-3.5 text-[#f0c96d]" />
-                      Switch to waiting loop
+                      Waiting
                     </>
                   )}
                 </button>
@@ -1465,25 +1558,49 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
                   type="button"
                   onClick={() => {
                     const wp = getPointWorldPosition(contextNode, 0);
-                    onSpawnRef.current(contextNode.id, 0, wp.x + contextNode.radius * 0.9, wp.y - contextNode.radius * 0.85, 'continuous');
+                    onSpawnRef.current(contextNode.id, 0, wp.x + contextNode.radius * 0.9, wp.y - contextNode.radius * 0.85, 'continuous', 'loop');
                     setContextMenu(null);
                   }}
                   className="w-full flex items-center gap-2 px-3 py-2 hover:bg-[#212b1e] text-[#d6e2cc] transition-colors cursor-pointer"
                 >
                   <GitBranch className="w-3.5 h-3.5 text-[#b7ef70]" />
-                  Add child branch
+                  Add loop
                 </button>
                 <button
                   type="button"
                   onClick={() => {
                     const wp = getPointWorldPosition(contextNode, 0);
-                    onSpawnRef.current(contextNode.id, 0, wp.x + contextNode.radius * 1.1, wp.y + contextNode.radius * 0.8, 'waiting');
+                    onSpawnRef.current(contextNode.id, 0, wp.x + contextNode.radius * 1.1, wp.y + contextNode.radius * 0.8, 'waiting', 'loop');
                     setContextMenu(null);
                   }}
                   className="w-full flex items-center gap-2 px-3 py-2 hover:bg-[#2b2416] text-[#f0d998] transition-colors cursor-pointer"
                 >
                   <Hourglass className="w-3.5 h-3.5 text-[#f0c96d]" />
-                  Add waiting child
+                  Add waiting
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const wp = getPointWorldPosition(contextNode, 0);
+                    onSpawnRef.current(contextNode.id, 0, wp.x + contextNode.radius * 1.1, wp.y - contextNode.radius * 0.3, 'continuous', 'audio');
+                    setContextMenu(null);
+                  }}
+                  className="w-full flex items-center gap-2 px-3 py-2 hover:bg-[#192c31] text-[#b9e6f0] transition-colors cursor-pointer"
+                >
+                  <AudioWaveform className="w-3.5 h-3.5 text-[#7bd3e8]" />
+                  Add audio
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const wp = getPointWorldPosition(contextNode, 0);
+                    onSpawnRef.current(contextNode.id, 0, wp.x + contextNode.radius * 1.1, wp.y + contextNode.radius * 0.3, 'continuous', 'midi');
+                    setContextMenu(null);
+                  }}
+                  className="w-full flex items-center gap-2 px-3 py-2 hover:bg-[#281f34] text-[#dfd0f5] transition-colors cursor-pointer"
+                >
+                  <Music className="w-3.5 h-3.5 text-[#c9a6f7]" />
+                  Add MIDI
                 </button>
                 {canDeleteContextNode && (
                   <>
@@ -1497,7 +1614,7 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
                       className="w-full flex items-center gap-2 px-3 py-2 hover:bg-[#2c1e1a] text-[#f2a291] transition-colors cursor-pointer"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
-                      Delete {contextNode.parentId === null ? 'root' : 'branch'}
+                      Delete
                     </button>
                   </>
                 )}
@@ -1506,16 +1623,6 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
           )}
         </div>
       )}
-
-      {/* Subtle bottom instruction / live hover cue */}
-      <div
-        data-canvas-ui="true"
-        className="pointer-events-none absolute bottom-3 left-4 right-4 z-20 flex items-center text-[11px] font-mono text-[#94a08e]"
-      >
-        <span className="truncate bg-[#121611]/86 px-2.5 py-1 rounded-md border border-[#242c23]">
-          {activeHoverInfo ?? 'Middle-drag pan · Left-drag marquee select · Right-click spawn root or waiting show · Rim drag snaps up to 128 divs'}
-        </span>
-      </div>
     </div>
   );
 };

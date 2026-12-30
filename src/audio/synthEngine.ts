@@ -1,23 +1,40 @@
-import type { LoopNode } from '../types/loop';
-import { noteToFrequency } from '../utils/loopMath';
+import type { AudioLoopData, LoopNode, MidiWaveType } from '../types/loop';
+import { midiPitchToFrequency } from '../utils/midiCodec';
+import {
+  encodeWavPcm16,
+  extractWaveformPeaks,
+  reverseSamples,
+  trimSamples,
+} from '../utils/wavCodec';
+import { getCanvasAssetUrl, uploadCanvasAssetBytes } from '../utils/workspaceApi';
+
+interface ActiveAudioHandle {
+  source: AudioBufferSourceNode;
+  gain: GainNode;
+}
 
 class SynthEngine {
   private ctx: AudioContext | null = null;
   private masterGain: GainNode | null = null;
-  private noiseBuffer: AudioBuffer | null = null;
   private masterVolume = 0.72;
+  private bufferCache = new Map<string, AudioBuffer>();
+  private reversedCache = new Map<string, AudioBuffer>();
+  private pendingLoads = new Map<string, Promise<AudioBuffer | null>>();
+  private activeSources = new Map<string, ActiveAudioHandle>();
+  private activeMidiOscs = new Set<OscillatorNode>();
 
   public ensureContext(): AudioContext | null {
     if (typeof window === 'undefined') return null;
     try {
       if (!this.ctx) {
-        const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+        const AudioCtx =
+          window.AudioContext ||
+          (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
         if (!AudioCtx) return null;
         this.ctx = new AudioCtx();
         this.masterGain = this.ctx.createGain();
         this.masterGain.gain.value = this.masterVolume;
 
-        // Gentle limiter so stacked recursive loops stay warm and never clip
         const comp = this.ctx.createDynamicsCompressor();
         comp.threshold.value = -10;
         comp.knee.value = 18;
@@ -27,7 +44,6 @@ class SynthEngine {
 
         this.masterGain.connect(comp);
         comp.connect(this.ctx.destination);
-        this.noiseBuffer = this.createNoiseBuffer(this.ctx);
       }
       if (this.ctx.state === 'suspended') {
         void this.ctx.resume();
@@ -45,222 +61,321 @@ class SynthEngine {
     }
   }
 
-  private createNoiseBuffer(ctx: AudioContext): AudioBuffer {
-    const length = Math.floor(ctx.sampleRate * 0.5);
-    const buffer = ctx.createBuffer(1, length, ctx.sampleRate);
-    const data = buffer.getChannelData(0);
-    for (let i = 0; i < length; i++) {
-      data[i] = Math.random() * 2 - 1;
-    }
-    return buffer;
+  /** Soft neutral click/pulse when a generic loop node has an active unmuted step. */
+  public triggerLoopPulse(loop: LoopNode, accent = 1) {
+    const ctx = this.ensureContext();
+    if (!ctx || !this.masterGain) return;
+    const now = ctx.currentTime;
+    const level = Math.max(0.01, Math.min(1, loop.volume * accent));
+
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(520, now);
+    osc.frequency.exponentialRampToValueAtTime(280, now + 0.045);
+
+    gain.gain.setValueAtTime(0.0001, now);
+    gain.gain.linearRampToValueAtTime(level * 0.22, now + 0.004);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.085);
+
+    osc.connect(gain);
+    gain.connect(this.masterGain);
+    osc.start(now);
+    osc.stop(now + 0.095);
   }
 
-  public triggerLoop(loop: LoopNode, stepIndex = 0, accent = 1) {
+  /** Polyphonic neutral MIDI note synth playback. */
+  public triggerMidiNote(
+    pitch: number,
+    durationSec: number,
+    velocity: number,
+    wave: MidiWaveType,
+    volume: number,
+  ) {
     const ctx = this.ensureContext();
     if (!ctx || !this.masterGain) return;
 
     const now = ctx.currentTime;
-    const baseFreq = noteToFrequency(loop.note);
-    const level = Math.max(0.01, Math.min(1, loop.volume * accent));
-    const decay = Math.max(0.05, Math.min(1.6, loop.decay));
-    const cutoff = Math.max(120, Math.min(12000, loop.cutoff));
+    const freq = midiPitchToFrequency(Math.max(0, Math.min(127, pitch)));
+    const dur = Math.max(0.05, Math.min(8, durationSec));
+    const level = Math.max(0.01, Math.min(1, velocity * volume * 0.32));
 
-    // Gentle melodic variation across circumference steps for pitched voices
-    const pentatonicRatios = [1, 1.125, 1.2, 1.5, 1.6, 2, 1.5, 1.2];
-    const ratio = pentatonicRatios[stepIndex % pentatonicRatios.length];
+    const osc = ctx.createOscillator();
+    const filter = ctx.createBiquadFilter();
+    const gain = ctx.createGain();
 
-    switch (loop.voice) {
-      case 'kick': {
-        const osc = ctx.createOscillator();
-        const gain = ctx.createGain();
-        osc.type = 'sine';
-        osc.frequency.setValueAtTime(Math.max(95, baseFreq * 2.2), now);
-        osc.frequency.exponentialRampToValueAtTime(Math.max(36, baseFreq * 0.65), now + 0.09);
-        gain.gain.setValueAtTime(level * 0.9, now);
-        gain.gain.exponentialRampToValueAtTime(0.0001, now + decay);
-        osc.connect(gain);
-        gain.connect(this.masterGain);
-        osc.start(now);
-        osc.stop(now + decay + 0.03);
-        break;
-      }
+    osc.type = wave;
+    osc.frequency.setValueAtTime(freq, now);
 
-      case 'snare': {
-        if (this.noiseBuffer) {
-          const noise = ctx.createBufferSource();
-          noise.buffer = this.noiseBuffer;
-          const filter = ctx.createBiquadFilter();
-          filter.type = 'bandpass';
-          filter.frequency.setValueAtTime(cutoff * 0.6, now);
-          filter.Q.value = 1.1;
-          const nGain = ctx.createGain();
-          nGain.gain.setValueAtTime(level * 0.55, now);
-          nGain.gain.exponentialRampToValueAtTime(0.0001, now + decay);
-          noise.connect(filter);
-          filter.connect(nGain);
-          nGain.connect(this.masterGain);
-          noise.start(now);
-          noise.stop(now + decay + 0.03);
-        }
+    filter.type = 'lowpass';
+    filter.frequency.setValueAtTime(wave === 'sawtooth' || wave === 'square' ? Math.min(6000, freq * 6) : 9000, now);
 
-        const body = ctx.createOscillator();
-        const bGain = ctx.createGain();
-        body.type = 'triangle';
-        body.frequency.setValueAtTime(Math.max(140, baseFreq * 1.2), now);
-        body.frequency.exponentialRampToValueAtTime(85, now + 0.06);
-        bGain.gain.setValueAtTime(level * 0.35, now);
-        bGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.09);
-        body.connect(bGain);
-        bGain.connect(this.masterGain);
-        body.start(now);
-        body.stop(now + 0.11);
-        break;
-      }
+    gain.gain.setValueAtTime(0.0001, now);
+    gain.gain.linearRampToValueAtTime(level, now + 0.008);
+    gain.gain.setValueAtTime(level * 0.85, now + Math.max(0.012, dur * 0.72));
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + dur + 0.04);
 
-      case 'hat': {
-        if (!this.noiseBuffer) return;
-        const noise = ctx.createBufferSource();
-        noise.buffer = this.noiseBuffer;
-        const hp = ctx.createBiquadFilter();
-        hp.type = 'highpass';
-        hp.frequency.setValueAtTime(Math.max(4000, cutoff * 0.78), now);
-        const gain = ctx.createGain();
-        gain.gain.setValueAtTime(level * 0.28, now);
-        gain.gain.exponentialRampToValueAtTime(0.0001, now + Math.max(0.03, decay));
-        noise.connect(hp);
-        hp.connect(gain);
-        gain.connect(this.masterGain);
-        noise.start(now);
-        noise.stop(now + Math.max(0.04, decay) + 0.02);
-        break;
-      }
+    osc.connect(filter);
+    filter.connect(gain);
+    gain.connect(this.masterGain);
 
-      case 'sub': {
-        const osc = ctx.createOscillator();
-        const filter = ctx.createBiquadFilter();
-        const gain = ctx.createGain();
-        osc.type = 'triangle';
-        osc.frequency.setValueAtTime(baseFreq * (stepIndex === 0 ? 1 : ratio * 0.5), now);
-        filter.type = 'lowpass';
-        filter.frequency.setValueAtTime(Math.min(1200, cutoff), now);
-        gain.gain.setValueAtTime(0.0001, now);
-        gain.gain.linearRampToValueAtTime(level * 0.55, now + 0.012);
-        gain.gain.exponentialRampToValueAtTime(0.0001, now + decay);
-        osc.connect(filter);
-        filter.connect(gain);
-        gain.connect(this.masterGain);
-        osc.start(now);
-        osc.stop(now + decay + 0.03);
-        break;
-      }
+    this.activeMidiOscs.add(osc);
+    osc.onended = () => {
+      this.activeMidiOscs.delete(osc);
+    };
 
-      case 'pluck': {
-        const osc = ctx.createOscillator();
-        const filter = ctx.createBiquadFilter();
-        const gain = ctx.createGain();
-        osc.type = 'sawtooth';
-        osc.frequency.setValueAtTime(baseFreq * (stepIndex === 0 ? 1 : ratio), now);
-        filter.type = 'lowpass';
-        filter.frequency.setValueAtTime(Math.min(9000, cutoff * 1.4), now);
-        filter.frequency.exponentialRampToValueAtTime(Math.max(220, cutoff * 0.25), now + decay * 0.8);
-        filter.Q.value = 3;
-        gain.gain.setValueAtTime(0.0001, now);
-        gain.gain.linearRampToValueAtTime(level * 0.34, now + 0.006);
-        gain.gain.exponentialRampToValueAtTime(0.0001, now + decay);
-        osc.connect(filter);
-        filter.connect(gain);
-        gain.connect(this.masterGain);
-        osc.start(now);
-        osc.stop(now + decay + 0.03);
-        break;
-      }
+    osc.start(now);
+    osc.stop(now + dur + 0.06);
+  }
 
-      case 'bell': {
-        const carrier = ctx.createOscillator();
-        const mod = ctx.createOscillator();
-        const modGain = ctx.createGain();
-        const gain = ctx.createGain();
-        const freq = baseFreq * (stepIndex === 0 ? 1 : ratio);
-
-        carrier.type = 'sine';
-        carrier.frequency.setValueAtTime(freq, now);
-        mod.type = 'sine';
-        mod.frequency.setValueAtTime(freq * 2.01, now);
-        modGain.gain.setValueAtTime(freq * 1.15, now);
-        modGain.gain.exponentialRampToValueAtTime(1, now + decay * 0.5);
-
-        gain.gain.setValueAtTime(0.0001, now);
-        gain.gain.linearRampToValueAtTime(level * 0.28, now + 0.004);
-        gain.gain.exponentialRampToValueAtTime(0.0001, now + decay);
-
-        mod.connect(modGain);
-        modGain.connect(carrier.frequency);
-        carrier.connect(gain);
-        gain.connect(this.masterGain);
-
-        carrier.start(now);
-        mod.start(now);
-        carrier.stop(now + decay + 0.03);
-        mod.stop(now + decay + 0.03);
-        break;
-      }
-
-      case 'chord': {
-        const intervals = [1, 1.189, 1.498, 1.782]; // minor 7th
-        const filter = ctx.createBiquadFilter();
-        filter.type = 'lowpass';
-        filter.frequency.setValueAtTime(cutoff, now);
-        filter.frequency.exponentialRampToValueAtTime(Math.max(300, cutoff * 0.35), now + decay);
-        const gain = ctx.createGain();
-        gain.gain.setValueAtTime(0.0001, now);
-        gain.gain.linearRampToValueAtTime(level * 0.16, now + 0.025);
-        gain.gain.exponentialRampToValueAtTime(0.0001, now + decay);
-        filter.connect(gain);
-        gain.connect(this.masterGain);
-
-        intervals.forEach((mul) => {
-          const osc = ctx.createOscillator();
-          osc.type = 'triangle';
-          osc.frequency.setValueAtTime(baseFreq * mul, now);
-          osc.connect(filter);
-          osc.start(now);
-          osc.stop(now + decay + 0.04);
-        });
-        break;
-      }
-
-      case 'lead': {
-        const osc1 = ctx.createOscillator();
-        const osc2 = ctx.createOscillator();
-        const filter = ctx.createBiquadFilter();
-        const gain = ctx.createGain();
-        const freq = baseFreq * (stepIndex === 0 ? 1 : ratio);
-
-        osc1.type = 'sawtooth';
-        osc2.type = 'triangle';
-        osc1.frequency.setValueAtTime(freq, now);
-        osc2.frequency.setValueAtTime(freq * 1.006, now);
-
-        filter.type = 'lowpass';
-        filter.frequency.setValueAtTime(cutoff, now);
-        filter.Q.value = 2.2;
-
-        gain.gain.setValueAtTime(0.0001, now);
-        gain.gain.linearRampToValueAtTime(level * 0.22, now + 0.015);
-        gain.gain.exponentialRampToValueAtTime(0.0001, now + decay);
-
-        osc1.connect(filter);
-        osc2.connect(filter);
-        filter.connect(gain);
-        gain.connect(this.masterGain);
-
-        osc1.start(now);
-        osc2.start(now);
-        osc1.stop(now + decay + 0.03);
-        osc2.stop(now + decay + 0.03);
-        break;
+  public stopAllMidiNotes() {
+    for (const osc of this.activeMidiOscs) {
+      try {
+        osc.stop();
+      } catch {
+        // Already stopped
       }
     }
+    this.activeMidiOscs.clear();
+  }
+
+  private getAssetKey(folderName: string, assetPath: string): string {
+    return `${folderName}::${assetPath}`;
+  }
+
+  public getCachedBuffer(folderName: string, assetPath: string): AudioBuffer | null {
+    return this.bufferCache.get(this.getAssetKey(folderName, assetPath)) ?? null;
+  }
+
+  public async loadAudioAsset(folderName: string, assetPath: string): Promise<AudioBuffer | null> {
+    const key = this.getAssetKey(folderName, assetPath);
+    const cached = this.bufferCache.get(key);
+    if (cached) return cached;
+
+    const existing = this.pendingLoads.get(key);
+    if (existing) return existing;
+
+    const promise = (async () => {
+      const ctx = this.ensureContext();
+      if (!ctx) return null;
+      try {
+        const url = getCanvasAssetUrl(folderName, assetPath);
+        const res = await fetch(url);
+        if (!res.ok) return null;
+        const arrayBuf = await res.arrayBuffer();
+        const decoded = await ctx.decodeAudioData(arrayBuf);
+        this.bufferCache.set(key, decoded);
+        return decoded;
+      } catch (err) {
+        console.warn('Failed to decode audio asset:', assetPath, err);
+        return null;
+      } finally {
+        this.pendingLoads.delete(key);
+      }
+    })();
+
+    this.pendingLoads.set(key, promise);
+    return promise;
+  }
+
+  public cacheDecodedBuffer(folderName: string, assetPath: string, buffer: AudioBuffer) {
+    const key = this.getAssetKey(folderName, assetPath);
+    this.bufferCache.set(key, buffer);
+    this.reversedCache.delete(key);
+  }
+
+  private getReversedBuffer(key: string, buffer: AudioBuffer): AudioBuffer {
+    const cached = this.reversedCache.get(key);
+    if (cached) return cached;
+    const ctx = this.ensureContext();
+    if (!ctx) return buffer;
+    const rev = ctx.createBuffer(buffer.numberOfChannels, buffer.length, buffer.sampleRate);
+    for (let ch = 0; ch < buffer.numberOfChannels; ch++) {
+      rev.getChannelData(ch).set(reverseSamples(buffer.getChannelData(ch)));
+    }
+    this.reversedCache.set(key, rev);
+    return rev;
+  }
+
+  public stopAudioLoop(loopId: string) {
+    const active = this.activeSources.get(loopId);
+    if (!active) return;
+    try {
+      active.source.stop();
+      active.source.disconnect();
+      active.gain.disconnect();
+    } catch {
+      // Ignore already stopped
+    }
+    this.activeSources.delete(loopId);
+  }
+
+  public stopAllAudioLoops() {
+    for (const id of [...this.activeSources.keys()]) {
+      this.stopAudioLoop(id);
+    }
+    this.stopAllMidiNotes();
+  }
+
+  /**
+   * Starts playback of an audio loop's selected section starting from `offsetPhase` (0..1),
+   * respecting reverse, stretchRatio (elongate), pitchSemitones, and fadeIn/fadeOut.
+   */
+  public startAudioLoop(
+    loopId: string,
+    folderName: string,
+    audio: AudioLoopData,
+    volume: number,
+    offsetPhase = 0,
+  ) {
+    if (!audio.assetPath) return;
+    const ctx = this.ensureContext();
+    if (!ctx || !this.masterGain) return;
+
+    const key = this.getAssetKey(folderName, audio.assetPath);
+    const rawBuffer = this.bufferCache.get(key);
+    if (!rawBuffer) {
+      // Kick off async decode so subsequent cycles play immediately
+      void this.loadAudioAsset(folderName, audio.assetPath);
+      return;
+    }
+
+    this.stopAudioLoop(loopId);
+
+    const playBuffer = audio.reverse ? this.getReversedBuffer(key, rawBuffer) : rawBuffer;
+    const totalDur = playBuffer.duration;
+    const tStart = Math.max(0, Math.min(0.99, audio.trimStart));
+    const tEnd = Math.max(tStart + 0.01, Math.min(1, audio.trimEnd));
+
+    // When reversed, map the selected [trimStart, trimEnd] region symmetrically
+    const regionStartSec = audio.reverse ? (1 - tEnd) * totalDur : tStart * totalDur;
+    const regionDurSec = Math.max(0.02, (tEnd - tStart) * totalDur);
+    const safeOffset = Math.max(0, Math.min(0.98, offsetPhase));
+    const startSec = regionStartSec + safeOffset * regionDurSec;
+    const remainingBufSec = Math.max(0.01, regionDurSec * (1 - safeOffset));
+
+    const stretch = Math.max(0.25, Math.min(8, audio.stretchRatio || 1));
+    const pitchMul = Math.pow(2, (audio.pitchSemitones || 0) / 12);
+    const playbackRate = Math.max(0.125, Math.min(8, pitchMul / stretch));
+    const realRemainingSec = remainingBufSec / playbackRate;
+
+    const source = ctx.createBufferSource();
+    source.buffer = playBuffer;
+    source.playbackRate.setValueAtTime(playbackRate, ctx.currentTime);
+
+    const gain = ctx.createGain();
+    const now = ctx.currentTime;
+    const level = Math.max(0.001, Math.min(1, volume));
+    const fadeIn = safeOffset < 0.02 ? Math.min(realRemainingSec * 0.45, Math.max(0.004, audio.fadeInSec || 0.008)) : 0.008;
+    const fadeOut = Math.min(realRemainingSec * 0.45, Math.max(0.008, audio.fadeOutSec || 0.015));
+
+    gain.gain.setValueAtTime(0.0001, now);
+    gain.gain.linearRampToValueAtTime(level, now + fadeIn);
+    if (realRemainingSec > fadeIn + fadeOut + 0.01) {
+      gain.gain.setValueAtTime(level, now + realRemainingSec - fadeOut);
+    }
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + realRemainingSec);
+
+    source.connect(gain);
+    gain.connect(this.masterGain);
+
+    this.activeSources.set(loopId, { source, gain });
+    source.onended = () => {
+      if (this.activeSources.get(loopId)?.source === source) {
+        this.activeSources.delete(loopId);
+      }
+    };
+
+    try {
+      source.start(now, startSec, remainingBufSec);
+    } catch {
+      this.activeSources.delete(loopId);
+    }
+  }
+
+  /**
+   * Decodes any audio File/Blob uploaded or recorded by the user, computes peaks,
+   * and uploads the file to the canvas workspace asset folder.
+   */
+  public async importAudioBlob(
+    folderName: string,
+    category: 'audio' | 'recordings',
+    fileName: string,
+    blob: Blob,
+  ): Promise<{
+    assetPath: string;
+    fileName: string;
+    originalDurationSec: number;
+    waveformPeaks: number[];
+  }> {
+    const arrayBuf = await blob.arrayBuffer();
+    const bytes = new Uint8Array(arrayBuf);
+    const upload = await uploadCanvasAssetBytes(folderName, category, fileName, bytes);
+
+    const ctx = this.ensureContext();
+    let duration = 2;
+    let peaks: number[] = [];
+    if (ctx) {
+      try {
+        const decoded = await ctx.decodeAudioData(arrayBuf.slice(0));
+        duration = Number(decoded.duration.toFixed(4));
+        peaks = extractWaveformPeaks(decoded.getChannelData(0), 96);
+        this.cacheDecodedBuffer(folderName, upload.assetPath, decoded);
+      } catch (err) {
+        console.warn('Could not decode uploaded audio for waveform:', err);
+      }
+    }
+
+    return {
+      assetPath: upload.assetPath,
+      fileName: upload.fileName,
+      originalDurationSec: duration,
+      waveformPeaks: peaks,
+    };
+  }
+
+  /**
+   * Destructively cuts/crops an audio asset to its current [trimStart, trimEnd] selection
+   * (and bakes reverse if active), saves a new WAV file inside `assets/audio/`, and caches it.
+   */
+  public async cropAudioAsset(
+    folderName: string,
+    audio: AudioLoopData,
+  ): Promise<{
+    assetPath: string;
+    fileName: string;
+    originalDurationSec: number;
+    waveformPeaks: number[];
+  } | null> {
+    if (!audio.assetPath) return null;
+    const buffer = await this.loadAudioAsset(folderName, audio.assetPath);
+    const ctx = this.ensureContext();
+    if (!buffer || !ctx) return null;
+
+    const channels: Float32Array[] = [];
+    for (let ch = 0; ch < buffer.numberOfChannels; ch++) {
+      let sliced = trimSamples(buffer.getChannelData(ch), audio.trimStart, audio.trimEnd);
+      if (audio.reverse) {
+        sliced = reverseSamples(sliced);
+      }
+      channels.push(sliced);
+    }
+
+    const wavBytes = encodeWavPcm16(channels, buffer.sampleRate);
+    const baseName = (audio.fileName || 'sample').replace(/\.[^.]+$/, '').slice(0, 32);
+    const newName = `${baseName}-cut-${Date.now().toString(36)}.wav`;
+    const upload = await uploadCanvasAssetBytes(folderName, 'audio', newName, wavBytes);
+
+    const newBuf = ctx.createBuffer(channels.length, channels[0].length, buffer.sampleRate);
+    channels.forEach((data, ch) => newBuf.getChannelData(ch).set(data));
+    this.cacheDecodedBuffer(folderName, upload.assetPath, newBuf);
+
+    return {
+      assetPath: upload.assetPath,
+      fileName: upload.fileName,
+      originalDurationSec: Number(newBuf.duration.toFixed(4)),
+      waveformPeaks: extractWaveformPeaks(channels[0], 96),
+    };
   }
 }
 

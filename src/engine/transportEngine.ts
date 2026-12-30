@@ -1,10 +1,15 @@
-import type { LoopNode, LoopRuntimeState, SignalPulse } from '../types/loop';
-import { didCrossPhase, getPointPhase } from '../utils/loopMath';
+import type { LoopNode, LoopRuntimeState, SignalPulse, TransportStatus } from '../types/loop';
+import {
+  didCrossPhase,
+  getEffectiveDurationSeconds,
+  getPointPhase,
+} from '../utils/loopMath';
 import { synthEngine } from '../audio/synthEngine';
 
 export interface TransportStepResult {
   beatPosition: number;
-  isPlaying: boolean;
+  elapsedSeconds: number;
+  status: TransportStatus;
   playingRootIds: string[];
   waitingLoopIds: string[];
   auditioningIds: string[];
@@ -22,22 +27,33 @@ function makeInitialRuntime(numPoints: number): LoopRuntimeState {
     auditionPhase: 0,
     ringPulse: 0,
     pointPulses: new Array(Math.max(1, numPoints)).fill(0),
+    activeMidiNotes: [],
   };
 }
 
 /**
- * Real-time multi-root loop transport & recursive waiting-loop clock.
- * Lives outside React state so 60fps sweeps and audio triggers never cause React re-render storms.
+ * Real-time multi-root loop transport supporting:
+ * - True three-state transport: stopped | playing | paused
+ * - Musical (beats/bars) AND wall-clock (hours/minutes/seconds) durations for ALL loops
+ * - Recursive waiting loops
+ * - Audio loop playback with trim/reverse/stretch/pitch/fade
+ * - MIDI loop event scheduling with live active-note tracking
  */
 export class TransportEngine {
-  public isPlaying = false;
+  public status: TransportStatus = 'stopped';
   public bpm = 112;
   public totalBeats = 0;
+  public totalSeconds = 0;
+  public folderName = 'canvas-1';
   public runtime: Map<string, LoopRuntimeState> = new Map();
   public pulses: SignalPulse[] = [];
 
   private pulseSeq = 1;
   private loops: LoopNode[] = [];
+
+  public get isPlaying(): boolean {
+    return this.status === 'playing';
+  }
 
   public setLoops(loops: LoopNode[]) {
     this.loops = loops;
@@ -45,6 +61,7 @@ export class TransportEngine {
 
     for (const id of this.runtime.keys()) {
       if (!validIds.has(id)) {
+        synthEngine.stopAudioLoop(id);
         this.runtime.delete(id);
       }
     }
@@ -61,7 +78,6 @@ export class TransportEngine {
           }
           existing.pointPulses = nextPulses;
         }
-        // Unblock waiting loops if any awaited child was deleted
         if (existing.isWaiting) {
           existing.waitingForChildIds = existing.waitingForChildIds.filter((id) => validIds.has(id));
           if (existing.waitingForChildIds.length === 0) {
@@ -72,7 +88,7 @@ export class TransportEngine {
       }
     }
 
-    this.syncGlobalPlayingFlag();
+    this.syncGlobalStatus();
   }
 
   public getRuntime(loopId: string): LoopRuntimeState {
@@ -84,34 +100,45 @@ export class TransportEngine {
     return state;
   }
 
-  private syncGlobalPlayingFlag() {
-    let anyRoot = false;
+  private syncGlobalStatus() {
+    let anyRootActive = false;
     for (const loop of this.loops) {
       if (loop.parentId === null && this.getRuntime(loop.id).isRootPlaying) {
-        anyRoot = true;
+        anyRootActive = true;
         break;
       }
     }
-    this.isPlaying = anyRoot;
-    if (!anyRoot) {
+    if (!anyRootActive && this.status !== 'paused') {
+      this.status = 'stopped';
       this.totalBeats = 0;
+      this.totalSeconds = 0;
     }
   }
 
-  public startRoot(rootId: string) {
+  public startRoot(rootId: string, resumeFromCurrent = false) {
     const root = this.loops.find((l) => l.id === rootId && l.parentId === null);
     if (!root) return;
     synthEngine.ensureContext();
     const rt = this.getRuntime(root.id);
+
+    if (!resumeFromCurrent) {
+      rt.phase = 0;
+      rt.isWaiting = false;
+      rt.waitingPointIndex = null;
+      rt.waitingForChildIds = [];
+    }
+
     rt.isRootPlaying = true;
     rt.isTriggeredRunning = false;
-    rt.isWaiting = false;
-    rt.waitingPointIndex = null;
-    rt.waitingForChildIds = [];
-    rt.phase = 0;
     rt.ringPulse = 1;
-    this.isPlaying = true;
-    this.fireLoopPoint(root, 0, true);
+    this.status = 'playing';
+
+    if (!resumeFromCurrent) {
+      this.startLoopMedia(root, 0);
+      this.fireLoopPoint(root, 0, true);
+    } else if (root.kind === 'audio' && root.audio && !root.muteSound) {
+      synthEngine.startAudioLoop(root.id, this.folderName, root.audio, root.volume, rt.phase);
+    }
   }
 
   public stopRoot(rootId: string) {
@@ -123,8 +150,9 @@ export class TransportEngine {
     rt.isWaiting = false;
     rt.waitingPointIndex = null;
     rt.waitingForChildIds = [];
+    rt.activeMidiNotes = [];
+    synthEngine.stopAudioLoop(root.id);
 
-    // Also stop triggered descendants belonging to this root's subtree
     const stack = [root.id];
     const visited = new Set<string>();
     while (stack.length > 0) {
@@ -139,21 +167,23 @@ export class TransportEngine {
           crt.waitingPointIndex = null;
           crt.waitingForChildIds = [];
           crt.phase = 0;
+          crt.activeMidiNotes = [];
+          synthEngine.stopAudioLoop(child.id);
           stack.push(child.id);
         }
       }
     }
     this.pulses = this.pulses.filter((p) => !visited.has(p.fromLoopId) && !visited.has(p.toLoopId));
-    this.syncGlobalPlayingFlag();
+    this.syncGlobalStatus();
   }
 
   public toggleRoot(rootId: string): boolean {
     const rt = this.getRuntime(rootId);
-    if (rt.isRootPlaying) {
+    if (rt.isRootPlaying && this.status === 'playing') {
       this.stopRoot(rootId);
       return false;
     }
-    this.startRoot(rootId);
+    this.startRoot(rootId, false);
     return true;
   }
 
@@ -161,17 +191,62 @@ export class TransportEngine {
     synthEngine.ensureContext();
     const roots = this.loops.filter((l) => l.parentId === null);
     if (roots.length === 0) return;
-    this.totalBeats = 0;
-    for (const root of roots) {
-      this.startRoot(root.id);
+
+    if (this.status === 'paused') {
+      this.resumeGlobal();
+      return;
     }
-    this.isPlaying = true;
+
+    this.totalBeats = 0;
+    this.totalSeconds = 0;
+    this.status = 'playing';
+    for (const root of roots) {
+      this.startRoot(root.id, false);
+    }
+  }
+
+  public resumeGlobal() {
+    if (this.status !== 'paused') {
+      this.startGlobal();
+      return;
+    }
+    synthEngine.ensureContext();
+    this.status = 'playing';
+
+    let anyResumed = false;
+    for (const loop of this.loops) {
+      const rt = this.getRuntime(loop.id);
+      if (loop.parentId === null && rt.isRootPlaying) {
+        anyResumed = true;
+        if (loop.kind === 'audio' && loop.audio && !loop.muteSound && !rt.isWaiting) {
+          synthEngine.startAudioLoop(loop.id, this.folderName, loop.audio, loop.volume, rt.phase);
+        }
+      } else if (loop.parentId !== null && rt.isTriggeredRunning && !rt.isWaiting) {
+        anyResumed = true;
+        if (loop.kind === 'audio' && loop.audio && !loop.muteSound) {
+          synthEngine.startAudioLoop(loop.id, this.folderName, loop.audio, loop.volume, rt.phase);
+        }
+      }
+    }
+
+    if (!anyResumed) {
+      this.status = 'stopped';
+      this.startGlobal();
+    }
+  }
+
+  public pauseGlobal() {
+    if (this.status !== 'playing') return;
+    this.status = 'paused';
+    synthEngine.stopAllAudioLoops();
   }
 
   public stopGlobal() {
-    this.isPlaying = false;
+    this.status = 'stopped';
     this.totalBeats = 0;
+    this.totalSeconds = 0;
     this.pulses = [];
+    synthEngine.stopAllAudioLoops();
     for (const loop of this.loops) {
       const rt = this.getRuntime(loop.id);
       rt.isRootPlaying = false;
@@ -180,22 +255,10 @@ export class TransportEngine {
       rt.waitingPointIndex = null;
       rt.waitingForChildIds = [];
       rt.phase = 0;
+      rt.activeMidiNotes = [];
     }
   }
 
-  public toggleGlobal(): boolean {
-    if (this.isPlaying) {
-      this.stopGlobal();
-    } else {
-      this.startGlobal();
-    }
-    return this.isPlaying;
-  }
-
-  /**
-   * Toggle local audition playback for a child loop ONLY.
-   * Does not start or stop any root/global transport and does not cascade to other loops.
-   */
   public toggleAudition(loopId: string): boolean {
     const loop = this.loops.find((l) => l.id === loopId);
     if (!loop) return false;
@@ -204,22 +267,32 @@ export class TransportEngine {
     if (rt.isAuditioning) {
       rt.isAuditioning = false;
       rt.auditionPhase = 0;
+      rt.activeMidiNotes = [];
+      synthEngine.stopAudioLoop(loopId);
       return false;
     }
     rt.isAuditioning = true;
     rt.auditionPhase = 0;
     rt.ringPulse = 0.9;
     if (rt.pointPulses.length > 0) rt.pointPulses[0] = 1;
-    if (!loop.muteSound) {
-      synthEngine.triggerLoop(loop, 0, 1);
+    this.startLoopMedia(loop, 0);
+    if (loop.kind === 'loop' && !loop.muteSound) {
+      synthEngine.triggerLoopPulse(loop, 1);
+    } else if (loop.kind === 'midi') {
+      const durSec = getEffectiveDurationSeconds(loop, this.bpm);
+      this.fireMidiNotesInWindow(loop, 0, 0.0005, false, durSec);
     }
     return true;
   }
 
   public stopAllAuditions() {
-    for (const rt of this.runtime.values()) {
-      rt.isAuditioning = false;
-      rt.auditionPhase = 0;
+    for (const [id, rt] of this.runtime.entries()) {
+      if (rt.isAuditioning) {
+        rt.isAuditioning = false;
+        rt.auditionPhase = 0;
+        rt.activeMidiNotes = [];
+        synthEngine.stopAudioLoop(id);
+      }
     }
   }
 
@@ -255,8 +328,57 @@ export class TransportEngine {
       rt.pointPulses[pointIndex] = 0.95;
     }
     rt.ringPulse = Math.max(rt.ringPulse, 0.45);
-    if (!loop.muteSound) {
-      synthEngine.triggerLoop(loop, pointIndex, 0.85);
+    if (loop.kind === 'loop' && !loop.muteSound) {
+      synthEngine.triggerLoopPulse(loop, 0.85);
+    }
+  }
+
+  private startLoopMedia(loop: LoopNode, offsetPhase: number) {
+    if (loop.muteSound) return;
+    if (loop.kind === 'audio' && loop.audio?.assetPath) {
+      synthEngine.startAudioLoop(loop.id, this.folderName, loop.audio, loop.volume, offsetPhase);
+    }
+  }
+
+  private updateActiveMidiNotes(loop: LoopNode, phase: number) {
+    const rt = this.getRuntime(loop.id);
+    if (loop.kind !== 'midi' || !loop.midi) {
+      rt.activeMidiNotes = [];
+      return;
+    }
+    const len = Math.max(0.25, loop.midi.lengthBeats);
+    const beatPos = phase * len;
+    const active: number[] = [];
+    for (const n of loop.midi.notes) {
+      const start = ((n.startBeat % len) + len) % len;
+      const end = start + Math.max(0.0625, n.durationBeats);
+      if (beatPos >= start && beatPos < end) {
+        active.push(Math.max(0, Math.min(127, n.pitch + loop.midi.transpose)));
+      }
+    }
+    rt.activeMidiNotes = active;
+  }
+
+  private fireMidiNotesInWindow(
+    loop: LoopNode,
+    prevPhase: number,
+    nextPhase: number,
+    wrapped: boolean,
+    loopDurationSec: number,
+  ) {
+    if (loop.kind !== 'midi' || !loop.midi || loop.muteSound) return;
+    const len = Math.max(0.25, loop.midi.lengthBeats);
+    const stretch = Math.max(0.25, loop.midi.stretchRatio || 1);
+    const secPerBeat = (loopDurationSec / len) * stretch;
+
+    for (const note of loop.midi.notes) {
+      const normStart = ((note.startBeat / len) % 1 + 1) % 1;
+      if (didCrossPhase(prevPhase, nextPhase, normStart, wrapped)) {
+        const pitch = Math.max(0, Math.min(127, note.pitch + loop.midi.transpose));
+        const durSec = Math.max(0.05, note.durationBeats * secPerBeat);
+        synthEngine.triggerMidiNote(pitch, durSec, note.velocity, loop.midi.wave, loop.volume);
+        this.getRuntime(loop.id).ringPulse = Math.max(this.getRuntime(loop.id).ringPulse, 0.52);
+      }
     }
   }
 
@@ -270,19 +392,14 @@ export class TransportEngine {
     return rt.isTriggeredRunning || rt.isWaiting;
   }
 
-  /**
-   * Fires a circumference point on `loop`.
-   * If `loop.mode === 'waiting'` and child branch(es) exist on `pointIndex`,
-   * the loop pauses at `pointIndex` until all those child branches (and their nested waits) finish!
-   */
   private fireLoopPoint(loop: LoopNode, pointIndex: number, isGlobalSource: boolean) {
     const rt = this.getRuntime(loop.id);
     if (pointIndex >= 0 && pointIndex < rt.pointPulses.length) {
       rt.pointPulses[pointIndex] = 1;
     }
 
-    if (!loop.muteSound && loop.activePoints[pointIndex]) {
-      synthEngine.triggerLoop(loop, pointIndex, 1);
+    if (loop.kind === 'loop' && !loop.muteSound && loop.activePoints[pointIndex]) {
+      synthEngine.triggerLoopPulse(loop, 1);
       rt.ringPulse = Math.max(rt.ringPulse, 0.65);
     }
 
@@ -291,7 +408,6 @@ export class TransportEngine {
     const childBranches = this.getChildBranches(loop.id, pointIndex);
     if (childBranches.length === 0) return;
 
-    // Trigger all child branches connected to this exact subdivision point
     for (const child of childBranches) {
       const childRt = this.getRuntime(child.id);
       childRt.isTriggeredRunning = true;
@@ -311,11 +427,14 @@ export class TransportEngine {
         color: child.color,
       });
 
-      // Recursively fire child's step 0 right away!
+      this.startLoopMedia(child, 0);
+      if (child.kind === 'midi') {
+        const durSec = getEffectiveDurationSeconds(child, this.bpm);
+        this.fireMidiNotesInWindow(child, 0, 0.0005, false, durSec);
+      }
       this.fireLoopPoint(child, 0, true);
     }
 
-    // Waiting loops pin their playhead at this point until ALL spawned children finish!
     if (loop.mode === 'waiting') {
       rt.isWaiting = true;
       rt.waitingPointIndex = pointIndex;
@@ -347,7 +466,7 @@ export class TransportEngine {
     const dt = Math.min(0.1, Math.max(0, deltaSec));
     const beatsDelta = dt * (this.bpm / 60);
 
-    // Decay visual pulses smoothly
+    // Smooth visual decay
     for (const rt of this.runtime.values()) {
       rt.ringPulse = Math.max(0, rt.ringPulse - dt * 2.4);
       for (let i = 0; i < rt.pointPulses.length; i++) {
@@ -357,21 +476,18 @@ export class TransportEngine {
       }
     }
 
-    // Advance traveling signal pulses along connector lines
-    if (this.pulses.length > 0) {
+    if (this.pulses.length > 0 && this.status === 'playing') {
       for (const pulse of this.pulses) {
         pulse.progress += dt / Math.max(0.08, pulse.durationSec);
       }
       this.pulses = this.pulses.filter((p) => p.progress < 1);
     }
 
-    // Ensure waiting states whose children already completed unblock immediately
-    this.resolveWaitingStates();
-
-    if (this.isPlaying) {
+    if (this.status === 'playing') {
+      this.resolveWaitingStates();
       this.totalBeats += beatsDelta;
+      this.totalSeconds += dt;
 
-      // Snapshot active loops (skip those currently waiting on children)
       const advancing = this.loops.filter((l) => {
         const rt = this.getRuntime(l.id);
         if (rt.isWaiting) return false;
@@ -381,24 +497,25 @@ export class TransportEngine {
 
       for (const loop of advancing) {
         const rt = this.getRuntime(loop.id);
-        // Re-check in case an earlier trigger in this frame caused it to wait
         if (rt.isWaiting) continue;
 
-        const loopBeats = Math.max(0.0625, loop.durationBeats);
+        const loopDurationSec = Math.max(0.05, getEffectiveDurationSeconds(loop, this.bpm));
         const prevPhase = rt.phase;
-        const rawNext = prevPhase + beatsDelta / loopBeats;
+        const rawNext = prevPhase + dt / loopDurationSec;
         const wrapped = rawNext >= 1;
         const nextPhase = wrapped ? rawNext % 1 : rawNext;
 
-        // Collect all circumference points crossed this frame in clockwise order
+        if (loop.kind === 'midi') {
+          this.fireMidiNotesInWindow(loop, prevPhase, nextPhase, wrapped, loopDurationSec);
+          this.updateActiveMidiNotes(loop, nextPhase);
+        }
+
         const crossed: number[] = [];
         for (let i = 0; i < loop.numPoints; i++) {
           const target = getPointPhase(i, loop.numPoints);
-          // Skip exact 0 on start-of-root first frame (already fired in startRoot)
-          if (loop.parentId === null && this.totalBeats <= beatsDelta * 1.1 && i === 0 && prevPhase === 0) {
+          if (loop.parentId === null && this.totalSeconds <= dt * 1.15 && i === 0 && prevPhase === 0) {
             continue;
           }
-          // Skip step 0 for triggered children while progressing forward (already fired when triggered)
           if (loop.parentId !== null && i === 0) {
             continue;
           }
@@ -409,7 +526,6 @@ export class TransportEngine {
           }
         }
 
-        // Fire crossed points sequentially so a waiting loop stops at the VERY FIRST point with children!
         let pausedAtWait = false;
         for (const ptIdx of crossed) {
           this.fireLoopPoint(loop, ptIdx, true);
@@ -419,48 +535,55 @@ export class TransportEngine {
           }
         }
 
-        if (pausedAtWait) {
-          continue;
-        }
+        if (pausedAtWait) continue;
 
         if (wrapped) {
           if (loop.parentId === null) {
-            // Root loop wraps smoothly back to 0 and fires point 0 for the new cycle
             rt.phase = nextPhase;
+            this.startLoopMedia(loop, nextPhase);
             this.fireLoopPoint(loop, 0, true);
           } else {
-            // Triggered child finished its single cycle!
             rt.phase = 0;
             rt.isTriggeredRunning = false;
+            rt.activeMidiNotes = [];
+            synthEngine.stopAudioLoop(loop.id);
           }
         } else {
           rt.phase = nextPhase;
         }
       }
 
-      // Immediately resolve any parents waiting on children that finished during this frame
       this.resolveWaitingStates();
     }
 
-    // Advance local auditions independently of global/root transports
+    // Advance local auditions independently
     for (const loop of this.loops) {
       const rt = this.getRuntime(loop.id);
       if (!rt.isAuditioning) continue;
 
-      const loopBeats = Math.max(0.0625, loop.durationBeats);
+      const loopDurationSec = Math.max(0.05, getEffectiveDurationSeconds(loop, this.bpm));
       const prevPhase = rt.auditionPhase;
-      let nextPhase = prevPhase + beatsDelta / loopBeats;
+      let nextPhase = prevPhase + dt / loopDurationSec;
       const wrapped = nextPhase >= 1;
       if (wrapped) nextPhase = nextPhase % 1;
       rt.auditionPhase = nextPhase;
+
+      if (loop.kind === 'audio' && wrapped && !loop.muteSound) {
+        this.startLoopMedia(loop, nextPhase);
+      }
+
+      if (loop.kind === 'midi') {
+        this.fireMidiNotesInWindow(loop, prevPhase, nextPhase, wrapped, loopDurationSec);
+        this.updateActiveMidiNotes(loop, nextPhase);
+      }
 
       for (let i = 0; i < loop.numPoints; i++) {
         const target = getPointPhase(i, loop.numPoints);
         if (didCrossPhase(prevPhase, nextPhase, target, wrapped)) {
           if (rt.pointPulses[i] !== undefined) rt.pointPulses[i] = 1;
-          rt.ringPulse = Math.max(rt.ringPulse, 0.55);
-          if (!loop.muteSound && (loop.activePoints[i] || i === 0)) {
-            synthEngine.triggerLoop(loop, i, 1);
+          rt.ringPulse = Math.max(rt.ringPulse, 0.5);
+          if (loop.kind === 'loop' && !loop.muteSound && (loop.activePoints[i] || i === 0)) {
+            synthEngine.triggerLoopPulse(loop, 1);
           }
         }
       }
@@ -468,7 +591,8 @@ export class TransportEngine {
 
     return {
       beatPosition: this.totalBeats,
-      isPlaying: this.isPlaying,
+      elapsedSeconds: this.totalSeconds,
+      status: this.status,
       playingRootIds: this.getPlayingRootIds(),
       waitingLoopIds: this.getWaitingLoopIds(),
       auditioningIds: this.getAuditioningIds(),

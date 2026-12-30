@@ -1,0 +1,303 @@
+import { parse as parseYaml, stringify as stringifyYaml } from 'yaml';
+import type {
+  AudioLoopData,
+  DurationMode,
+  LoopKind,
+  LoopMode,
+  LoopNode,
+  MidiLoopData,
+  MidiNoteEvent,
+  MidiWaveType,
+  StudioCanvas,
+} from '../types/loop';
+import { getNodeVisualColor, clampDivisions, clampDurationBeats } from './loopMath';
+
+export interface YamlLoopNode {
+  id: string;
+  name: string;
+  kind: LoopKind;
+  mode: LoopMode;
+  parentPointIndex?: number;
+  position: { x: number; y: number };
+  radius: number;
+  duration: {
+    mode: DurationMode;
+    beats: number;
+    seconds: number;
+  };
+  divisions: number;
+  activePoints: boolean[];
+  muteSound: boolean;
+  volume: number;
+  audio?: {
+    assetPath: string | null;
+    fileName: string | null;
+    originalDurationSec: number;
+    trimStart: number;
+    trimEnd: number;
+    reverse: boolean;
+    stretchRatio: number;
+    pitchSemitones: number;
+    fadeInSec: number;
+    fadeOutSec: number;
+    waveformPeaks?: number[];
+  };
+  midi?: {
+    assetPath: string | null;
+    fileName: string | null;
+    wave: MidiWaveType;
+    transpose: number;
+    stretchRatio: number;
+    lengthBeats: number;
+    notes: MidiNoteEvent[];
+  };
+  children?: YamlLoopNode[];
+}
+
+export interface YamlCanvasFile {
+  schema: 'qwnsr/1';
+  id: string;
+  name: string;
+  bpm: number;
+  masterVolume: number;
+  updatedAt: number;
+  loops: YamlLoopNode[];
+}
+
+function buildTreeNode(loop: LoopNode, childrenMap: Map<string, LoopNode[]>): YamlLoopNode {
+  const node: YamlLoopNode = {
+    id: loop.id,
+    name: loop.name,
+    kind: loop.kind,
+    mode: loop.mode,
+    ...(loop.parentId !== null && loop.parentPointIndex !== null
+      ? { parentPointIndex: loop.parentPointIndex }
+      : {}),
+    position: {
+      x: Number(loop.x.toFixed(2)),
+      y: Number(loop.y.toFixed(2)),
+    },
+    radius: Number(loop.radius.toFixed(2)),
+    duration: {
+      mode: loop.durationMode,
+      beats: Number(loop.durationBeats.toFixed(4)),
+      seconds: Number(loop.durationSeconds.toFixed(4)),
+    },
+    divisions: loop.numPoints,
+    activePoints: loop.activePoints.map(Boolean),
+    muteSound: loop.muteSound,
+    volume: Number(loop.volume.toFixed(3)),
+  };
+
+  if (loop.kind === 'audio' && loop.audio) {
+    node.audio = {
+      assetPath: loop.audio.assetPath,
+      fileName: loop.audio.fileName,
+      originalDurationSec: Number(loop.audio.originalDurationSec.toFixed(4)),
+      trimStart: Number(loop.audio.trimStart.toFixed(4)),
+      trimEnd: Number(loop.audio.trimEnd.toFixed(4)),
+      reverse: Boolean(loop.audio.reverse),
+      stretchRatio: Number(loop.audio.stretchRatio.toFixed(4)),
+      pitchSemitones: loop.audio.pitchSemitones,
+      fadeInSec: Number(loop.audio.fadeInSec.toFixed(4)),
+      fadeOutSec: Number(loop.audio.fadeOutSec.toFixed(4)),
+      ...(loop.audio.waveformPeaks ? { waveformPeaks: loop.audio.waveformPeaks } : {}),
+    };
+  }
+
+  if (loop.kind === 'midi' && loop.midi) {
+    node.midi = {
+      assetPath: loop.midi.assetPath,
+      fileName: loop.midi.fileName,
+      wave: loop.midi.wave,
+      transpose: loop.midi.transpose,
+      stretchRatio: Number(loop.midi.stretchRatio.toFixed(4)),
+      lengthBeats: Number(loop.midi.lengthBeats.toFixed(4)),
+      notes: loop.midi.notes.map((n) => ({
+        id: n.id,
+        pitch: n.pitch,
+        startBeat: Number(n.startBeat.toFixed(4)),
+        durationBeats: Number(n.durationBeats.toFixed(4)),
+        velocity: Number(n.velocity.toFixed(3)),
+      })),
+    };
+  }
+
+  const children = childrenMap.get(loop.id) ?? [];
+  if (children.length > 0) {
+    node.children = children
+      .slice()
+      .sort((a, b) => (a.parentPointIndex ?? 0) - (b.parentPointIndex ?? 0))
+      .map((child) => buildTreeNode(child, childrenMap));
+  }
+
+  return node;
+}
+
+/**
+ * Converts a StudioCanvas (flat LoopNode[]) into a nested YAML document where
+ * `children:` directly reflects the hierarchy of nodes on the canvas.
+ */
+export function canvasToYamlObject(canvas: StudioCanvas): YamlCanvasFile {
+  const childrenMap = new Map<string, LoopNode[]>();
+  const validIds = new Set(canvas.loops.map((l) => l.id));
+  const roots: LoopNode[] = [];
+
+  for (const loop of canvas.loops) {
+    if (!loop.parentId || !validIds.has(loop.parentId)) {
+      roots.push(loop);
+    } else {
+      const list = childrenMap.get(loop.parentId) ?? [];
+      list.push(loop);
+      childrenMap.set(loop.parentId, list);
+    }
+  }
+
+  return {
+    schema: 'qwnsr/1',
+    id: canvas.id,
+    name: canvas.name,
+    bpm: canvas.bpm,
+    masterVolume: Number(canvas.masterVolume.toFixed(3)),
+    updatedAt: canvas.updatedAt,
+    loops: roots.map((r) => buildTreeNode(r, childrenMap)),
+  };
+}
+
+export function serializeCanvasToYaml(canvas: StudioCanvas): string {
+  const obj = canvasToYamlObject(canvas);
+  return stringifyYaml(obj, {
+    indent: 2,
+    lineWidth: 110,
+  });
+}
+
+function flattenYamlNode(
+  node: Partial<YamlLoopNode>,
+  parentId: string | null,
+  out: LoopNode[],
+  idxRef: { value: number },
+) {
+  const index = idxRef.value++;
+  const mode: LoopMode = node.mode === 'waiting' ? 'waiting' : 'continuous';
+  const kind: LoopKind =
+    node.kind === 'audio' || node.kind === 'midi' ? node.kind : 'loop';
+  const numPoints = clampDivisions(node.divisions ?? 8);
+  const activePoints = Array.from({ length: numPoints }, (_, i) => Boolean(node.activePoints?.[i]));
+  const durationMode: DurationMode =
+    node.duration?.mode === 'time' ? 'time' : 'musical';
+  const durationBeats = clampDurationBeats(node.duration?.beats ?? 4);
+  const durationSeconds =
+    typeof node.duration?.seconds === 'number' && Number.isFinite(node.duration.seconds) && node.duration.seconds > 0
+      ? Number(node.duration.seconds.toFixed(4))
+      : 2;
+
+  const id = typeof node.id === 'string' && node.id.trim() ? node.id : `loop-${index}`;
+
+  const loop: LoopNode = {
+    id,
+    name: typeof node.name === 'string' ? node.name : `Loop ${index + 1}`,
+    x: typeof node.position?.x === 'number' ? node.position.x : 0,
+    y: typeof node.position?.y === 'number' ? node.position.y : 0,
+    radius: typeof node.radius === 'number' && node.radius > 0 ? node.radius : 120,
+    parentId,
+    parentPointIndex: parentId !== null && typeof node.parentPointIndex === 'number' ? node.parentPointIndex : null,
+    kind,
+    mode,
+    numPoints,
+    activePoints,
+    durationMode,
+    durationBeats,
+    durationSeconds,
+    muteSound: Boolean(node.muteSound),
+    volume: typeof node.volume === 'number' ? Math.max(0, Math.min(1, node.volume)) : 0.78,
+    color: getNodeVisualColor(mode, kind),
+  };
+
+  if (kind === 'audio' && node.audio) {
+    const audio: AudioLoopData = {
+      assetPath: node.audio.assetPath ?? null,
+      fileName: node.audio.fileName ?? null,
+      originalDurationSec: Math.max(0, Number(node.audio.originalDurationSec) || 0),
+      trimStart: Math.max(0, Math.min(0.99, Number(node.audio.trimStart) || 0)),
+      trimEnd: Math.max(0.01, Math.min(1, Number(node.audio.trimEnd ?? 1) || 1)),
+      reverse: Boolean(node.audio.reverse),
+      stretchRatio: Math.max(0.25, Math.min(8, Number(node.audio.stretchRatio) || 1)),
+      pitchSemitones: Math.max(-24, Math.min(24, Math.round(Number(node.audio.pitchSemitones) || 0))),
+      fadeInSec: Math.max(0, Number(node.audio.fadeInSec) || 0),
+      fadeOutSec: Math.max(0, Number(node.audio.fadeOutSec) || 0),
+      ...(Array.isArray(node.audio.waveformPeaks)
+        ? { waveformPeaks: node.audio.waveformPeaks.slice(0, 256).map((v) => Math.max(0, Math.min(1, Number(v) || 0))) }
+        : {}),
+    };
+    loop.audio = audio;
+  }
+
+  if (kind === 'midi' && node.midi) {
+    const wave: MidiWaveType =
+      node.midi.wave === 'sine' || node.midi.wave === 'sawtooth' || node.midi.wave === 'square'
+        ? node.midi.wave
+        : 'triangle';
+    const midi: MidiLoopData = {
+      assetPath: node.midi.assetPath ?? null,
+      fileName: node.midi.fileName ?? null,
+      wave,
+      transpose: Math.max(-24, Math.min(24, Math.round(Number(node.midi.transpose) || 0))),
+      stretchRatio: Math.max(0.25, Math.min(8, Number(node.midi.stretchRatio) || 1)),
+      lengthBeats: Math.max(0.25, Number(node.midi.lengthBeats) || 4),
+      notes: Array.isArray(node.midi.notes)
+        ? node.midi.notes.map((n, ni) => ({
+            id: typeof n.id === 'string' ? n.id : `n-${ni}`,
+            pitch: Math.max(0, Math.min(127, Math.round(Number(n.pitch) || 60))),
+            startBeat: Math.max(0, Number(n.startBeat) || 0),
+            durationBeats: Math.max(0.0625, Number(n.durationBeats) || 0.5),
+            velocity: Math.max(0.05, Math.min(1, Number(n.velocity) || 0.8)),
+          }))
+        : [],
+    };
+    loop.midi = midi;
+  }
+
+  out.push(loop);
+
+  if (Array.isArray(node.children)) {
+    for (const child of node.children) {
+      if (child && typeof child === 'object') {
+        flattenYamlNode(child, id, out, idxRef);
+      }
+    }
+  }
+}
+
+/**
+ * Parses a nested `canvas.yaml` string back into a StudioCanvas object.
+ */
+export function deserializeCanvasFromYaml(yamlText: string, folderName: string): StudioCanvas {
+  const doc = parseYaml(yamlText) as Partial<YamlCanvasFile> | null;
+  if (!doc || typeof doc !== 'object') {
+    throw new Error('Invalid canvas.yaml structure');
+  }
+
+  const loops: LoopNode[] = [];
+  const idxRef = { value: 0 };
+  if (Array.isArray(doc.loops)) {
+    for (const root of doc.loops) {
+      if (root && typeof root === 'object') {
+        flattenYamlNode(root, null, loops, idxRef);
+      }
+    }
+  }
+
+  return {
+    id: typeof doc.id === 'string' && doc.id.trim() ? doc.id : folderName,
+    folderName,
+    name: typeof doc.name === 'string' && doc.name.trim() ? doc.name : folderName,
+    bpm: typeof doc.bpm === 'number' && doc.bpm >= 40 && doc.bpm <= 240 ? doc.bpm : 112,
+    masterVolume:
+      typeof doc.masterVolume === 'number'
+        ? Math.max(0, Math.min(1, doc.masterVolume))
+        : 0.72,
+    updatedAt: typeof doc.updatedAt === 'number' ? doc.updatedAt : Date.now(),
+    loops,
+  };
+}
