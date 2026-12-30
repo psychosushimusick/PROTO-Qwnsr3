@@ -1,0 +1,8 @@
+{
+  "name": "PROTOQWNSR - Quantum Protocol & Neural Workspace",
+  "description": "Advanced futuristic task orchestration, protocol matrix, and neural workflow analytics system.",
+  "request_id": "PROTO-Qwnsr3",
+  "capabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
