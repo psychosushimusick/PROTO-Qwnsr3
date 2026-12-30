@@ -120,7 +120,6 @@ export default function App() {
     [loops],
   );
 
-  // Spawn child loop from right click spawn menu on canvas background (attached to root or nearest node)
   const handleSpawnRootChildAtCoords = useCallback((worldX: number, worldY: number) => {
     let created: LoopNode | null = null;
     setLoops((prev) => {
@@ -182,10 +181,22 @@ export default function App() {
     );
   }, []);
 
-  const handleMoveLoop = useCallback((loopId: string, worldX: number, worldY: number) => {
-    setLoops((prev) =>
-      prev.map((loop) => (loop.id === loopId ? { ...loop, x: worldX, y: worldY } : loop)),
-    );
+  const handleMoveSelectedLoops = useCallback((loopIds: string[], dx: number, dy: number) => {
+    setLoops((prev) => {
+      const idSet = new Set(loopIds);
+      return prev.map((loop) => {
+        // Base root node / origin node is never moved
+        if (loop.parentId === null || loop.id === ROOT_LOOP_ID) return loop;
+        if (idSet.has(loop.id)) {
+          return {
+            ...loop,
+            x: loop.x + dx,
+            y: loop.y + dy,
+          };
+        }
+        return loop;
+      });
+    });
   }, []);
 
   const handleUpdateLoop = useCallback((loopId: string, patch: Partial<LoopNode>) => {
@@ -301,7 +312,7 @@ export default function App() {
           onTogglePoint={handleTogglePoint}
           onSpawnChildLoop={handleSpawnChildLoop}
           onSpawnRootChildAtCoords={handleSpawnRootChildAtCoords}
-          onMoveLoop={handleMoveLoop}
+          onMoveSelectedLoops={handleMoveSelectedLoops}
           onDeleteLoop={handleDeleteBranch}
           onBeatReadout={setBeatPosition}
         />

@@ -34,7 +34,7 @@ interface LoopCanvasProps {
   onTogglePoint: (loopId: string, pointIndex: number) => void;
   onSpawnChildLoop: (parentId: string, pointIndex: number, worldX: number, worldY: number) => void;
   onSpawnRootChildAtCoords: (worldX: number, worldY: number) => void;
-  onMoveLoop: (loopId: string, worldX: number, worldY: number) => void;
+  onMoveSelectedLoops: (loopIds: string[], dx: number, dy: number) => void;
   onDeleteLoop: (loopId: string) => void;
   onZoomDisplayChange?: (zoom: number) => void;
   onBeatReadout?: (beats: number) => void;
@@ -111,7 +111,7 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
   onTogglePoint,
   onSpawnChildLoop,
   onSpawnRootChildAtCoords,
-  onMoveLoop,
+  onMoveSelectedLoops,
   onDeleteLoop,
   onBeatReadout,
 }) => {
@@ -131,7 +131,7 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
   const onTogglePointRef = useRef(onTogglePoint);
   const onSpawnRef = useRef(onSpawnChildLoop);
   const onSpawnRootRef = useRef(onSpawnRootChildAtCoords);
-  const onMoveRef = useRef(onMoveLoop);
+  const onMoveSelectedLoopsRef = useRef(onMoveSelectedLoops);
   const onDeleteRef = useRef(onDeleteLoop);
   const onBeatRef = useRef(onBeatReadout);
 
@@ -141,7 +141,7 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
   onTogglePointRef.current = onTogglePoint;
   onSpawnRef.current = onSpawnChildLoop;
   onSpawnRootRef.current = onSpawnRootChildAtCoords;
-  onMoveRef.current = onMoveLoop;
+  onMoveSelectedLoopsRef.current = onMoveSelectedLoops;
   onDeleteRef.current = onDeleteLoop;
   onBeatRef.current = onBeatReadout;
 
@@ -154,7 +154,7 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
 
   const dragSpawnRef = useRef<DragSpawnState | null>(null);
   const panDragRef = useRef<{ startX: number; startY: number; camX: number; camY: number; moved: boolean } | null>(null);
-  const moveLoopRef = useRef<{ loopId: string; offsetX: number; offsetY: number; startX: number; startY: number; moved: boolean } | null>(null);
+  const moveLoopRef = useRef<{ primaryId: string; startX: number; startY: number; initialWorldX: number; initialWorldY: number; moved: boolean } | null>(null);
   const hoverHandleRef = useRef<{ loopId: string; pointIndex: number } | null>(null);
   const hoverLoopIdRef = useRef<string | null>(null);
   const pinchRef = useRef<{ dist: number; midX: number; midY: number } | null>(null);
@@ -296,7 +296,6 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
     return { x: clientX - rect.left, y: clientY - rect.top };
   };
 
-  // Mouse wheel zoom-to-cursor
   useEffect(() => {
     const wrapper = wrapperRef.current;
     if (!wrapper) return;
@@ -314,13 +313,11 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
     return () => wrapper.removeEventListener('wheel', onWheel);
   }, [syncZoomReadout]);
 
-  // Handle pointer down (supports middle click pan, left click selection box or drag spawn, right click context menu prevention)
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (contextMenu) {
       setContextMenu(null);
     }
 
-    // Ignore UI controls inside canvas
     if ((e.target as HTMLElement).closest('button, [data-canvas-ui="true"]')) {
       return;
     }
@@ -329,7 +326,7 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
     const { x, y } = getLocalCoords(e.clientX, e.clientY);
     activePointersRef.current.set(e.pointerId, { x, y });
 
-    // Middle click (e.button === 1) or middle mouse button -> pan canvas
+    // Middle click pan
     if (e.button === 1 || e.buttons === 4) {
       e.preventDefault();
       panDragRef.current = {
@@ -343,12 +340,8 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
       return;
     }
 
-    // Right click (e.button === 2) -> handled by onContextMenu
-    if (e.button === 2) {
-      return;
-    }
+    if (e.button === 2) return;
 
-    // Multi-touch pinch
     if (activePointersRef.current.size === 2) {
       const pts = [...activePointersRef.current.values()];
       pinchRef.current = {
@@ -363,7 +356,7 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
       return;
     }
 
-    // 1. Check circumference point handle -> drag to spawn child loop
+    // 1. Circumference point handle -> drag spawn
     const handle = hitTestPointHandle(x, y);
     if (handle) {
       e.preventDefault();
@@ -383,7 +376,7 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
       return;
     }
 
-    // 2. Check loop body
+    // 2. Loop body
     const loop = hitTestLoopBody(x, y);
     if (loop) {
       e.preventDefault();
@@ -398,15 +391,16 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
         onSelectRef.current([loop.id]);
       }
 
+      // If loop is not root, allow group dragging all selected nodes together!
       if (loop.parentId !== null) {
         const { width, height } = sizeRef.current;
         const wp = screenToWorld(x, y, cameraRef.current, width, height);
         moveLoopRef.current = {
-          loopId: loop.id,
-          offsetX: loop.x - wp.x,
-          offsetY: loop.y - wp.y,
+          primaryId: loop.id,
           startX: x,
           startY: y,
+          initialWorldX: wp.x,
+          initialWorldY: wp.y,
           moved: false,
         };
         setCursorStyle('move');
@@ -414,7 +408,7 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
       return;
     }
 
-    // 3. Left click on empty canvas background -> create selection area (marquee multi-select)
+    // 3. Left click empty canvas background -> selection marquee
     if (e.button === 0) {
       if (!e.shiftKey) {
         onSelectRef.current([]);
@@ -429,14 +423,12 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
     }
   };
 
-  // Right click (ContextMenu)
   const handleContextMenu = (e: React.MouseEvent<HTMLDivElement>) => {
     e.preventDefault();
     const { x, y } = getLocalCoords(e.clientX, e.clientY);
     const { width, height } = sizeRef.current;
     const worldCoord = screenToWorld(x, y, cameraRef.current, width, height);
 
-    // Check if right-clicked directly on a loop node
     const clickedLoop = hitTestLoopBody(x, y);
     if (clickedLoop) {
       if (!selectedIdsRef.current.includes(clickedLoop.id)) {
@@ -490,13 +482,19 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
         return;
       }
 
+      // Move group of selected nodes together (excluding base root node)
       if (moveLoopRef.current) {
         const ml = moveLoopRef.current;
         if (Math.hypot(x - ml.startX, y - ml.startY) > 4) ml.moved = true;
         if (ml.moved) {
           const { width, height } = sizeRef.current;
           const wp = screenToWorld(x, y, cameraRef.current, width, height);
-          onMoveRef.current(ml.loopId, wp.x + ml.offsetX, wp.y + ml.offsetY);
+          const dx = wp.x - ml.initialWorldX;
+          const dy = wp.y - ml.initialWorldY;
+          // Update initial reference point so delta accumulates smoothly
+          ml.initialWorldX = wp.x;
+          ml.initialWorldY = wp.y;
+          onMoveSelectedLoopsRef.current(selectedIdsRef.current, dx, dy);
         }
         return;
       }
@@ -1131,8 +1129,6 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
     cameraTargetRef.current = cameraToFocusLoop(loop, width, height);
   };
 
-  const primarySelectedLoop = loops.find((l) => l.id === selectedLoopIds[0]) ?? loops[0];
-
   return (
     <div
       ref={wrapperRef}
@@ -1406,7 +1402,7 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
         </div>
       )}
 
-      {/* Subtle bottom instruction / live hover cue */}
+      {/* Subtle bottom instruction */}
       <div
         data-canvas-ui="true"
         className="pointer-events-none absolute bottom-3 left-4 right-4 z-20 flex items-center text-[11px] font-mono text-[#94a08e]"
