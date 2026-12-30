@@ -1,67 +1,87 @@
 import React, { useState, useEffect, useCallback, useMemo } from 'react';
-import type { LoopNode, PresetId } from './types/loop';
+import type { LoopMode, LoopNode, StudioCanvas } from './types/loop';
 import {
-  ROOT_LOOP_ID,
+  clampDivisions,
   collectSubtreeIds,
+  createBlankCanvas,
   createChildLoop,
-  createPresetLoops,
-  createStarterLoops,
+  createRootLoop,
+  createStarterCanvases,
   getLoopDepth,
+  getRootLoops,
   getSuggestedChildPosition,
+  normalizeLoopNode,
   resizeLoopPoints,
 } from './utils/loopMath';
 import { transportEngine } from './engine/transportEngine';
 import { synthEngine } from './audio/synthEngine';
+import { CanvasLobby } from './components/CanvasLobby';
 import { TopBar } from './components/TopBar';
 import { LoopCanvas } from './components/LoopCanvas';
 import { InspectorPanel } from './components/InspectorPanel';
 import { TransportBar } from './components/TransportBar';
 
-const STORAGE_KEY = 'loopform.studio.v3';
+const WORKSPACE_STORAGE_KEY = 'loopform.workspace.v4';
 
-interface SavedSession {
-  loops: LoopNode[];
-  bpm: number;
-  masterVolume: number;
-  preset: PresetId;
-}
-
-function loadSession(): SavedSession {
+function loadCanvases(): StudioCanvas[] {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
+    const raw = localStorage.getItem(WORKSPACE_STORAGE_KEY);
     if (raw) {
-      const parsed = JSON.parse(raw) as Partial<SavedSession>;
-      if (Array.isArray(parsed.loops) && parsed.loops.length > 0 && parsed.loops.some((l) => l.id === ROOT_LOOP_ID)) {
-        return {
-          loops: parsed.loops,
-          bpm: typeof parsed.bpm === 'number' && parsed.bpm >= 40 && parsed.bpm <= 240 ? parsed.bpm : 112,
-          masterVolume: typeof parsed.masterVolume === 'number' ? Math.max(0, Math.min(1, parsed.masterVolume)) : 0.72,
-          preset: parsed.preset ?? 'starter',
-        };
+      const parsed = JSON.parse(raw) as StudioCanvas[];
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        return parsed.map((c, idx) => ({
+          id: c.id || `canvas-${idx}`,
+          name: c.name || `Canvas ${idx + 1}`,
+          description: c.description || 'Custom loop workspace.',
+          bpm: typeof c.bpm === 'number' && c.bpm >= 40 && c.bpm <= 240 ? c.bpm : 112,
+          masterVolume: typeof c.masterVolume === 'number' ? Math.max(0, Math.min(1, c.masterVolume)) : 0.72,
+          updatedAt: typeof c.updatedAt === 'number' ? c.updatedAt : Date.now(),
+          loops: Array.isArray(c.loops) && c.loops.length > 0
+            ? c.loops.map((l, li) => normalizeLoopNode(l, li))
+            : createBlankCanvas('Temp').loops,
+        }));
       }
     }
   } catch {
-    // Ignore storage read errors
+    // Ignore storage parse errors
   }
-  return {
-    loops: createStarterLoops(),
-    bpm: 112,
-    masterVolume: 0.72,
-    preset: 'starter',
-  };
+  return createStarterCanvases();
 }
 
 export default function App() {
-  const initial = useMemo(() => loadSession(), []);
+  const initialCanvases = useMemo(() => loadCanvases(), []);
 
-  const [loops, setLoops] = useState<LoopNode[]>(initial.loops);
-  const [selectedLoopIds, setSelectedLoopIds] = useState<string[]>([ROOT_LOOP_ID]);
-  const [activePreset, setActivePreset] = useState<PresetId>(initial.preset);
+  const [canvases, setCanvases] = useState<StudioCanvas[]>(initialCanvases);
+  const [activeCanvasId, setActiveCanvasId] = useState<string | null>(() => {
+    if (typeof window !== 'undefined') {
+      const params = new URLSearchParams(window.location.search);
+      const requested = params.get('canvas');
+      if (requested && initialCanvases.some((c) => c.id === requested)) {
+        return requested;
+      }
+      if (params.get('autostart') === '1') {
+        return initialCanvases[0]?.id ?? null;
+      }
+    }
+    return null;
+  });
+
+  const activeCanvas = useMemo(
+    () => (activeCanvasId ? canvases.find((c) => c.id === activeCanvasId) ?? null : null),
+    [canvases, activeCanvasId],
+  );
+
+  const [selectedLoopIds, setSelectedLoopIds] = useState<string[]>(() =>
+    activeCanvas?.loops[0] ? [activeCanvas.loops[0].id] : [],
+  );
   const [isPlaying, setIsPlaying] = useState(false);
+  const [playingRootIds, setPlayingRootIds] = useState<string[]>([]);
   const [auditioningIds, setAuditioningIds] = useState<string[]>([]);
-  const [bpm, setBpm] = useState(initial.bpm);
-  const [masterVolume, setMasterVolume] = useState(initial.masterVolume);
+  const [waitingLoopIds, setWaitingLoopIds] = useState<string[]>([]);
   const [beatPosition, setBeatPosition] = useState(0);
+  const [isDesktop, setIsDesktop] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 1024 : true,
+  );
   const [inspectorOpen, setInspectorOpen] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth >= 1024 : true,
   );
@@ -69,30 +89,139 @@ export default function App() {
   const [resetViewNonce, setResetViewNonce] = useState(0);
 
   useEffect(() => {
-    transportEngine.setLoops(loops);
-  }, [loops]);
+    if (typeof window === 'undefined' || !window.matchMedia) return;
+    const mq = window.matchMedia('(min-width: 1024px)');
+    const onChange = (e: MediaQueryListEvent) => setIsDesktop(e.matches);
+    setIsDesktop(mq.matches);
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
 
-  useEffect(() => {
-    transportEngine.bpm = bpm;
-  }, [bpm]);
-
-  useEffect(() => {
-    synthEngine.setMasterVolume(masterVolume);
-  }, [masterVolume]);
-
+  // Persist entire canvas library to localStorage
   useEffect(() => {
     try {
-      const payload: SavedSession = { loops, bpm, masterVolume, preset: activePreset };
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+      localStorage.setItem(WORKSPACE_STORAGE_KEY, JSON.stringify(canvases));
     } catch {
       // Ignore quota errors
     }
-  }, [loops, bpm, masterVolume, activePreset]);
+  }, [canvases]);
 
+  // Keep transport & audio engine synchronized with the active canvas
+  useEffect(() => {
+    if (!activeCanvas) return;
+    transportEngine.setLoops(activeCanvas.loops);
+    transportEngine.bpm = activeCanvas.bpm;
+    synthEngine.setMasterVolume(activeCanvas.masterVolume);
+  }, [activeCanvas]);
+
+  // Lightweight polling to keep waiting indicator badges synced while transport runs
+  useEffect(() => {
+    if (!activeCanvas || (!isPlaying && playingRootIds.length === 0)) {
+      setWaitingLoopIds([]);
+      return;
+    }
+    const timer = window.setInterval(() => {
+      const nextWaiting = transportEngine.getWaitingLoopIds();
+      setWaitingLoopIds((prev) =>
+        prev.length === nextWaiting.length && prev.every((id, i) => id === nextWaiting[i])
+          ? prev
+          : nextWaiting,
+      );
+    }, 100);
+    return () => window.clearInterval(timer);
+  }, [activeCanvas, isPlaying, playingRootIds.length]);
+
+  const stopAllAudio = useCallback(() => {
+    transportEngine.stopGlobal();
+    transportEngine.stopAllAuditions();
+    setIsPlaying(false);
+    setPlayingRootIds([]);
+    setAuditioningIds([]);
+    setWaitingLoopIds([]);
+    setBeatPosition(0);
+  }, []);
+
+  const updateActiveCanvas = useCallback(
+    (updater: (canvas: StudioCanvas) => StudioCanvas) => {
+      if (!activeCanvasId) return;
+      setCanvases((prev) =>
+        prev.map((c) => (c.id === activeCanvasId ? { ...updater(c), updatedAt: Date.now() } : c)),
+      );
+    },
+    [activeCanvasId],
+  );
+
+  // Lobby actions
+  const handleOpenCanvas = useCallback(
+    (canvasId: string) => {
+      stopAllAudio();
+      const target = canvases.find((c) => c.id === canvasId);
+      if (!target) return;
+      setActiveCanvasId(canvasId);
+      setSelectedLoopIds(target.loops[0] ? [target.loops[0].id] : []);
+      setResetViewNonce((n) => n + 1);
+    },
+    [canvases, stopAllAudio],
+  );
+
+  const handleCreateCanvas = useCallback(() => {
+    stopAllAudio();
+    const created = createBlankCanvas(`Canvas ${canvases.length + 1}`);
+    setCanvases((prev) => [created, ...prev]);
+    setActiveCanvasId(created.id);
+    setSelectedLoopIds([created.loops[0].id]);
+    setResetViewNonce((n) => n + 1);
+  }, [canvases.length, stopAllAudio]);
+
+  const handleDuplicateCanvas = useCallback((canvasId: string) => {
+    setCanvases((prev) => {
+      const source = prev.find((c) => c.id === canvasId);
+      if (!source) return prev;
+      const copy: StudioCanvas = {
+        ...source,
+        id: `canvas-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+        name: `${source.name} copy`,
+        updatedAt: Date.now(),
+        loops: source.loops.map((l) => ({ ...l, activePoints: [...l.activePoints] })),
+      };
+      return [copy, ...prev];
+    });
+  }, []);
+
+  const handleDeleteCanvas = useCallback(
+    (canvasId: string) => {
+      setCanvases((prev) => {
+        if (prev.length <= 1) return prev;
+        return prev.filter((c) => c.id !== canvasId);
+      });
+      if (activeCanvasId === canvasId) {
+        stopAllAudio();
+        setActiveCanvasId(null);
+      }
+    },
+    [activeCanvasId, stopAllAudio],
+  );
+
+  const handleBackToLobby = useCallback(() => {
+    stopAllAudio();
+    setActiveCanvasId(null);
+  }, [stopAllAudio]);
+
+  // Transport actions
   const handleToggleGlobalPlay = useCallback(() => {
     const next = transportEngine.toggleGlobal();
     setIsPlaying(next);
+    setPlayingRootIds(transportEngine.getPlayingRootIds());
+    setWaitingLoopIds(transportEngine.getWaitingLoopIds());
     if (!next) setBeatPosition(0);
+  }, []);
+
+  const handleToggleRootPlay = useCallback((rootId: string) => {
+    transportEngine.toggleRoot(rootId);
+    const roots = transportEngine.getPlayingRootIds();
+    setPlayingRootIds(roots);
+    setIsPlaying(roots.length > 0);
+    setWaitingLoopIds(transportEngine.getWaitingLoopIds());
   }, []);
 
   const handleToggleAudition = useCallback((loopId: string) => {
@@ -100,50 +229,49 @@ export default function App() {
     setAuditioningIds(transportEngine.getAuditioningIds());
   }, []);
 
+  // Loop editing actions
   const handleSpawnChildLoop = useCallback(
-    (parentId: string, pointIndex: number, worldX: number, worldY: number) => {
-      let created: LoopNode | null = null;
-      setLoops((prev) => {
-        const parent = prev.find((l) => l.id === parentId);
-        if (!parent) return prev;
-        const nextChild = createChildLoop(parent, pointIndex, worldX, worldY, prev.length);
-        created = nextChild;
-        return [...prev, nextChild];
-      });
-      if (created) {
-        const node = created as LoopNode;
-        setSelectedLoopIds([node.id]);
-        transportEngine.setLoops([...loops, node]);
-        transportEngine.pulsePointPreview(node, 0);
-      }
+    (parentId: string, pointIndex: number, worldX: number, worldY: number, mode: LoopMode = 'continuous') => {
+      if (!activeCanvas) return;
+      const parent = activeCanvas.loops.find((l) => l.id === parentId);
+      if (!parent) return;
+      const nextChild = createChildLoop(parent, pointIndex, worldX, worldY, activeCanvas.loops.length, undefined, mode);
+      const nextLoops = [...activeCanvas.loops, nextChild];
+      updateActiveCanvas((c) => ({ ...c, loops: nextLoops }));
+      setSelectedLoopIds([nextChild.id]);
+      transportEngine.setLoops(nextLoops);
+      transportEngine.pulsePointPreview(nextChild, 0);
     },
-    [loops],
+    [activeCanvas, updateActiveCanvas],
   );
 
-  const handleSpawnRootChildAtCoords = useCallback((worldX: number, worldY: number) => {
-    let created: LoopNode | null = null;
-    setLoops((prev) => {
-      const root = prev.find((l) => l.id === ROOT_LOOP_ID) ?? prev[0];
-      if (!root) return prev;
-      const nextChild = createChildLoop(root, 0, worldX, worldY, prev.length);
-      created = nextChild;
-      return [...prev, nextChild];
-    });
-    if (created) {
-      const node = created as LoopNode;
-      setSelectedLoopIds([node.id]);
-      transportEngine.setLoops([...loops, node]);
-      transportEngine.pulsePointPreview(node, 0);
-    }
-  }, [loops]);
+  const handleSpawnRootLoopAtCoords = useCallback(
+    (worldX: number, worldY: number, mode: LoopMode = 'continuous') => {
+      if (!activeCanvas) return;
+      const rootCount = getRootLoops(activeCanvas.loops).length;
+      const newRoot = createRootLoop(worldX, worldY, rootCount, mode, undefined, false);
+      const nextLoops = [...activeCanvas.loops, newRoot];
+      updateActiveCanvas((c) => ({ ...c, loops: nextLoops }));
+      setSelectedLoopIds([newRoot.id]);
+      transportEngine.setLoops(nextLoops);
+      transportEngine.pulsePointPreview(newRoot, 0);
+    },
+    [activeCanvas, updateActiveCanvas],
+  );
 
-  const handleAddChildByButton = useCallback((parentId: string) => {
-    let created: LoopNode | null = null;
-    setLoops((prev) => {
-      const parent = prev.find((l) => l.id === parentId);
-      if (!parent) return prev;
+  const handleAddRootFromToolbar = useCallback(() => {
+    if (!activeCanvas) return;
+    const roots = getRootLoops(activeCanvas.loops);
+    const rightmost = roots.reduce((max, r) => Math.max(max, r.x + r.radius), 0);
+    handleSpawnRootLoopAtCoords(rightmost + 280, 0, 'waiting');
+  }, [activeCanvas, handleSpawnRootLoopAtCoords]);
 
-      const children = prev.filter((l) => l.parentId === parentId);
+  const handleAddChildByButton = useCallback(
+    (parentId: string, mode: LoopMode = 'continuous') => {
+      if (!activeCanvas) return;
+      const parent = activeCanvas.loops.find((l) => l.id === parentId);
+      if (!parent) return;
+      const children = activeCanvas.loops.filter((l) => l.parentId === parentId);
       let chosenPoint = 0;
       for (let i = 0; i < parent.numPoints; i++) {
         if (!children.some((c) => c.parentPointIndex === i)) {
@@ -153,97 +281,116 @@ export default function App() {
       }
       const siblingsAtPoint = children.filter((c) => c.parentPointIndex === chosenPoint).length;
       const pos = getSuggestedChildPosition(parent, chosenPoint, siblingsAtPoint);
-      const nextChild = createChildLoop(parent, chosenPoint, pos.x, pos.y, prev.length);
-      created = nextChild;
-      return [...prev, nextChild];
-    });
-    if (created) {
-      const node = created as LoopNode;
-      setSelectedLoopIds([node.id]);
-      setFocusRequest((prev) => ({ loopId: node.id, nonce: (prev?.nonce ?? 0) + 1 }));
-      transportEngine.setLoops([...loops, node]);
-      transportEngine.pulsePointPreview(node, 0);
-    }
-  }, [loops]);
+      handleSpawnChildLoop(parentId, chosenPoint, pos.x, pos.y, mode);
+    },
+    [activeCanvas, handleSpawnChildLoop],
+  );
 
-  const handleTogglePoint = useCallback((loopId: string, pointIndex: number) => {
-    setLoops((prev) =>
-      prev.map((loop) => {
-        if (loop.id !== loopId) return loop;
-        const nextActive = [...loop.activePoints];
-        nextActive[pointIndex] = !nextActive[pointIndex];
-        const updated = { ...loop, activePoints: nextActive };
-        if (nextActive[pointIndex]) {
-          transportEngine.pulsePointPreview(updated, pointIndex);
-        }
-        return updated;
-      }),
-    );
-  }, []);
+  const handleTogglePoint = useCallback(
+    (loopId: string, pointIndex: number) => {
+      updateActiveCanvas((c) => ({
+        ...c,
+        loops: c.loops.map((loop) => {
+          if (loop.id !== loopId) return loop;
+          const nextActive = [...loop.activePoints];
+          nextActive[pointIndex] = !nextActive[pointIndex];
+          const updated = { ...loop, activePoints: nextActive };
+          if (nextActive[pointIndex]) {
+            transportEngine.pulsePointPreview(updated, pointIndex);
+          }
+          return updated;
+        }),
+      }));
+    },
+    [updateActiveCanvas],
+  );
 
-  const handleMoveSelectedLoops = useCallback((loopIds: string[], dx: number, dy: number) => {
-    setLoops((prev) => {
+  const handleMoveSelectedLoops = useCallback(
+    (loopIds: string[], dx: number, dy: number) => {
       const idSet = new Set(loopIds);
-      return prev.map((loop) => {
-        // Base root node / origin node is never moved
-        if (loop.parentId === null || loop.id === ROOT_LOOP_ID) return loop;
-        if (idSet.has(loop.id)) {
-          return {
-            ...loop,
-            x: loop.x + dx,
-            y: loop.y + dy,
-          };
-        }
-        return loop;
+      updateActiveCanvas((c) => ({
+        ...c,
+        loops: c.loops.map((loop) => {
+          // Primary origin node stays anchored during multi-select group moves
+          if (loop.isOrigin) return loop;
+          if (idSet.has(loop.id)) {
+            return { ...loop, x: loop.x + dx, y: loop.y + dy };
+          }
+          return loop;
+        }),
+      }));
+    },
+    [updateActiveCanvas],
+  );
+
+  const handleUpdateLoop = useCallback(
+    (loopId: string, patch: Partial<LoopNode>) => {
+      updateActiveCanvas((c) => ({
+        ...c,
+        loops: c.loops.map((loop) => (loop.id === loopId ? { ...loop, ...patch } : loop)),
+      }));
+    },
+    [updateActiveCanvas],
+  );
+
+  const handleToggleLoopMode = useCallback(
+    (loopId: string) => {
+      updateActiveCanvas((c) => ({
+        ...c,
+        loops: c.loops.map((loop) => {
+          if (loop.id !== loopId) return loop;
+          const nextMode: LoopMode = loop.mode === 'waiting' ? 'continuous' : 'waiting';
+          return { ...loop, mode: nextMode };
+        }),
+      }));
+    },
+    [updateActiveCanvas],
+  );
+
+  const handleResizePoints = useCallback(
+    (loopId: string, nextCount: number) => {
+      const clamped = clampDivisions(nextCount);
+      updateActiveCanvas((c) => {
+        const target = c.loops.find((l) => l.id === loopId);
+        const prevCount = target?.numPoints ?? 8;
+        return {
+          ...c,
+          loops: c.loops.map((loop) => {
+            if (loop.id === loopId) {
+              return resizeLoopPoints(loop, clamped);
+            }
+            if (loop.parentId === loopId && loop.parentPointIndex !== null) {
+              const mapped = Math.min(clamped - 1, Math.round((loop.parentPointIndex / Math.max(1, prevCount)) * clamped));
+              return { ...loop, parentPointIndex: mapped };
+            }
+            return loop;
+          }),
+        };
       });
-    });
-  }, []);
+    },
+    [updateActiveCanvas],
+  );
 
-  const handleUpdateLoop = useCallback((loopId: string, patch: Partial<LoopNode>) => {
-    setLoops((prev) =>
-      prev.map((loop) => (loop.id === loopId ? { ...loop, ...patch } : loop)),
-    );
-  }, []);
+  const handleDeleteBranch = useCallback(
+    (loopId: string) => {
+      if (!activeCanvas || activeCanvas.loops.length <= 1) return;
+      const removeIds = collectSubtreeIds(activeCanvas.loops, loopId);
+      const remaining = activeCanvas.loops.filter((l) => !removeIds.has(l.id));
+      if (remaining.length === 0) return;
 
-  const handleResizePoints = useCallback((loopId: string, nextCount: number) => {
-    setLoops((prev) => {
-      const clamped = Math.min(16, Math.max(2, Math.round(nextCount)));
-      return prev.map((loop) => {
-        if (loop.id === loopId) {
-          return resizeLoopPoints(loop, clamped);
-        }
-        if (loop.parentId === loopId && loop.parentPointIndex !== null && loop.parentPointIndex >= clamped) {
-          return { ...loop, parentPointIndex: loop.parentPointIndex % clamped };
-        }
-        return loop;
-      });
-    });
-  }, []);
+      const target = activeCanvas.loops.find((l) => l.id === loopId);
+      const fallbackSelection = target?.parentId && remaining.some((l) => l.id === target.parentId)
+        ? target.parentId
+        : remaining[0].id;
 
-  const handleDeleteBranch = useCallback((loopId: string) => {
-    if (loopId === ROOT_LOOP_ID) return;
-    setLoops((prev) => {
-      const removeIds = collectSubtreeIds(prev, loopId);
-      const target = prev.find((l) => l.id === loopId);
-      const next = prev.filter((l) => !removeIds.has(l.id));
-      setSelectedLoopIds([target?.parentId ?? ROOT_LOOP_ID]);
-      return next;
-    });
-    setAuditioningIds((prev) => prev.filter((id) => !id.startsWith(loopId)));
-  }, []);
-
-  const handleSelectPreset = useCallback((preset: PresetId) => {
-    transportEngine.stopGlobal();
-    transportEngine.stopAllAuditions();
-    setIsPlaying(false);
-    setAuditioningIds([]);
-    setBeatPosition(0);
-    setActivePreset(preset);
-    const nextLoops = createPresetLoops(preset);
-    setLoops(nextLoops);
-    setSelectedLoopIds([ROOT_LOOP_ID]);
-    setResetViewNonce((n) => n + 1);
-  }, []);
+      updateActiveCanvas((c) => ({ ...c, loops: remaining }));
+      setSelectedLoopIds([fallbackSelection]);
+      setAuditioningIds((prev) => prev.filter((id) => !removeIds.has(id)));
+      setPlayingRootIds((prev) => prev.filter((id) => !removeIds.has(id)));
+      transportEngine.setLoops(remaining);
+    },
+    [activeCanvas, updateActiveCanvas],
+  );
 
   const handleFocusLoop = useCallback((loopId: string) => {
     setSelectedLoopIds([loopId]);
@@ -252,6 +399,7 @@ export default function App() {
 
   // Keyboard shortcuts
   useEffect(() => {
+    if (!activeCanvas) return;
     const onKeyDown = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
@@ -262,7 +410,7 @@ export default function App() {
       } else if ((e.key === 'Delete' || e.key === 'Backspace') && selectedLoopIds.length > 0) {
         e.preventDefault();
         for (const id of selectedLoopIds) {
-          if (id !== ROOT_LOOP_ID) {
+          if (activeCanvas.loops.length > 1) {
             handleDeleteBranch(id);
           }
         }
@@ -270,28 +418,42 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleToggleGlobalPlay, handleDeleteBranch, selectedLoopIds]);
+  }, [activeCanvas, handleToggleGlobalPlay, handleDeleteBranch, selectedLoopIds]);
 
-  const primarySelectedLoop = useMemo(
-    () => loops.find((l) => l.id === selectedLoopIds[0]) ?? loops[0],
-    [loops, selectedLoopIds],
-  );
+  // Starting page: Canvas Tiles Lobby
+  if (!activeCanvas) {
+    return (
+      <CanvasLobby
+        canvases={canvases}
+        onOpenCanvas={handleOpenCanvas}
+        onCreateCanvas={handleCreateCanvas}
+        onDuplicateCanvas={handleDuplicateCanvas}
+        onDeleteCanvas={handleDeleteCanvas}
+      />
+    );
+  }
 
-  const maxDepth = useMemo(
-    () => loops.reduce((max, loop) => Math.max(max, getLoopDepth(loops, loop.id)), 0),
-    [loops],
-  );
+  const loops = activeCanvas.loops;
+  const primarySelectedLoop = loops.find((l) => l.id === selectedLoopIds[0]) ?? loops[0];
+  const rootCount = getRootLoops(loops).length;
+  const maxDepth = loops.reduce((max, loop) => Math.max(max, getLoopDepth(loops, loop.id)), 0);
+  const selectedRuntime = transportEngine.getRuntime(primarySelectedLoop.id);
 
   return (
     <div
       className="h-screen w-screen flex flex-col overflow-hidden bg-[#101310] text-[#eaf0e5]"
       data-transport={isPlaying ? 'playing' : 'stopped'}
       data-loop-count={loops.length}
+      data-root-count={rootCount}
+      data-waiting-count={waitingLoopIds.length}
     >
       <TopBar
-        activePreset={activePreset}
-        onSelectPreset={handleSelectPreset}
+        canvasName={activeCanvas.name}
+        onRenameCanvas={(name) => updateActiveCanvas((c) => ({ ...c, name }))}
+        onBackToLobby={handleBackToLobby}
+        onAddRootLoop={handleAddRootFromToolbar}
         loopCount={loops.length}
+        rootCount={rootCount}
         maxDepth={maxDepth}
         inspectorOpen={inspectorOpen}
         onToggleInspector={() => setInspectorOpen((o) => !o)}
@@ -299,55 +461,60 @@ export default function App() {
 
       <main className="relative flex-1 min-h-0 flex overflow-hidden">
         <LoopCanvas
+          canvasId={activeCanvas.id}
           loops={loops}
           selectedLoopIds={selectedLoopIds}
-          isPlaying={isPlaying}
+          playingRootIds={playingRootIds}
           auditioningIds={auditioningIds}
+          waitingLoopIds={waitingLoopIds}
           focusRequest={focusRequest}
           resetViewNonce={resetViewNonce}
           zoomCommand={null}
           onSelectLoops={setSelectedLoopIds}
-          onToggleGlobalPlay={handleToggleGlobalPlay}
+          onToggleRootPlay={handleToggleRootPlay}
           onToggleAudition={handleToggleAudition}
           onTogglePoint={handleTogglePoint}
           onSpawnChildLoop={handleSpawnChildLoop}
-          onSpawnRootChildAtCoords={handleSpawnRootChildAtCoords}
+          onSpawnRootLoopAtCoords={handleSpawnRootLoopAtCoords}
+          onToggleLoopMode={handleToggleLoopMode}
           onMoveSelectedLoops={handleMoveSelectedLoops}
           onDeleteLoop={handleDeleteBranch}
           onBeatReadout={setBeatPosition}
         />
 
-        {inspectorOpen && (
-          <div className="hidden lg:flex h-full shrink-0">
+        {inspectorOpen && isDesktop && (
+          <div className="flex h-full shrink-0">
             <InspectorPanel
               loops={loops}
               selectedLoop={primarySelectedLoop}
-              isGlobalPlaying={isPlaying}
+              isRootPlaying={playingRootIds.includes(primarySelectedLoop.id)}
               isAuditioning={auditioningIds.includes(primarySelectedLoop.id)}
-              activePreset={activePreset}
-              onSelectPreset={handleSelectPreset}
+              isWaiting={waitingLoopIds.includes(primarySelectedLoop.id)}
+              waitingPointIndex={selectedRuntime.waitingPointIndex}
+              canDeleteLoop={loops.length > 1}
               onUpdateLoop={handleUpdateLoop}
               onResizePoints={handleResizePoints}
               onTogglePoint={handleTogglePoint}
               onAddChild={handleAddChildByButton}
               onFocusLoop={handleFocusLoop}
               onDeleteBranch={handleDeleteBranch}
-              onToggleGlobalPlay={handleToggleGlobalPlay}
+              onToggleRootPlay={handleToggleRootPlay}
               onToggleAudition={handleToggleAudition}
             />
           </div>
         )}
 
-        {inspectorOpen && (
-          <div className="lg:hidden fixed inset-0 z-50 flex justify-end bg-black/55 backdrop-blur-[2px]">
-            <div className="w-[min(320px,90vw)] h-full shadow-2xl">
+        {inspectorOpen && !isDesktop && (
+          <div className="fixed inset-0 z-50 flex justify-end bg-black/55 backdrop-blur-[2px]">
+            <div className="w-[min(320px,92vw)] h-full shadow-2xl">
               <InspectorPanel
                 loops={loops}
                 selectedLoop={primarySelectedLoop}
-                isGlobalPlaying={isPlaying}
+                isRootPlaying={playingRootIds.includes(primarySelectedLoop.id)}
                 isAuditioning={auditioningIds.includes(primarySelectedLoop.id)}
-                activePreset={activePreset}
-                onSelectPreset={handleSelectPreset}
+                isWaiting={waitingLoopIds.includes(primarySelectedLoop.id)}
+                waitingPointIndex={selectedRuntime.waitingPointIndex}
+                canDeleteLoop={loops.length > 1}
                 onCloseMobile={() => setInspectorOpen(false)}
                 onUpdateLoop={handleUpdateLoop}
                 onResizePoints={handleResizePoints}
@@ -355,7 +522,7 @@ export default function App() {
                 onAddChild={handleAddChildByButton}
                 onFocusLoop={handleFocusLoop}
                 onDeleteBranch={handleDeleteBranch}
-                onToggleGlobalPlay={handleToggleGlobalPlay}
+                onToggleRootPlay={handleToggleRootPlay}
                 onToggleAudition={handleToggleAudition}
               />
             </div>
@@ -365,13 +532,13 @@ export default function App() {
 
       <TransportBar
         isPlaying={isPlaying}
-        bpm={bpm}
-        masterVolume={masterVolume}
+        bpm={activeCanvas.bpm}
+        masterVolume={activeCanvas.masterVolume}
         beatPosition={beatPosition}
         auditionCount={auditioningIds.length}
         onTogglePlay={handleToggleGlobalPlay}
-        onChangeBpm={setBpm}
-        onChangeVolume={setMasterVolume}
+        onChangeBpm={(bpm) => updateActiveCanvas((c) => ({ ...c, bpm }))}
+        onChangeVolume={(masterVolume) => updateActiveCanvas((c) => ({ ...c, masterVolume }))}
       />
     </div>
   );

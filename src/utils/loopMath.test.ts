@@ -2,17 +2,27 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   CHILD_SCALE_RATIO,
+  MAX_DIVISIONS,
   ROOT_LOOP_ID,
   cameraToFocusLoop,
+  clampDivisions,
+  clampDurationBeats,
   collectSubtreeIds,
   createChildLoop,
+  createRootLoop,
+  createShowArchitectureLoops,
   createStarterLoops,
   didCrossPhase,
+  formatDurationCompact,
   formatZoomPercent,
   getAncestorChain,
   getLoopDepth,
+  getNearestPointIndex,
+  getPointAngle,
   getPointWorldPosition,
+  getRootLoops,
   noteToFrequency,
+  resizeLoopPoints,
   screenToWorld,
   worldToScreen,
   zoomAtScreenPoint,
@@ -26,6 +36,33 @@ test('point 0 sits at 12 oclock and point 2 sits at 3 oclock', () => {
   assert.ok(Math.abs(p0.y + 100) < 1e-6);
   assert.ok(Math.abs(p2.x - 100) < 1e-6);
   assert.ok(Math.abs(p2.y) < 1e-6);
+});
+
+test('supports up to 128 circumference divisions and exact angle snapping', () => {
+  assert.equal(clampDivisions(128), 128);
+  assert.equal(clampDivisions(256), MAX_DIVISIONS);
+  assert.equal(clampDivisions(0), 1);
+
+  const root = createRootLoop(0, 0, 0, 'continuous', 'HiRes', true);
+  const res128 = resizeLoopPoints(root, 128);
+  assert.equal(res128.numPoints, 128);
+  assert.equal(res128.activePoints.length, 128);
+  // Original active steps 0 and 4 map proportionally to 0 and 64
+  assert.equal(res128.activePoints[0], true);
+  assert.equal(res128.activePoints[64], true);
+
+  // Angle for subdivision 37 snaps straight back to 37
+  const a37 = getPointAngle(37, 128);
+  assert.equal(getNearestPointIndex(a37, 128), 37);
+});
+
+test('arbitrary loop duration beats clamp and format cleanly', () => {
+  assert.equal(clampDurationBeats(3.5), 3.5);
+  assert.equal(clampDurationBeats(17), 17);
+  assert.equal(clampDurationBeats(0.25), 0.25);
+  assert.equal(formatDurationCompact(8), '2 bars');
+  assert.equal(formatDurationCompact(3.5), '3.5 beats');
+  assert.equal(formatDurationCompact(1), '1 beat');
 });
 
 test('zoom-to-cursor preserves the exact world coordinate under the pointer even at deep zoom', () => {
@@ -60,13 +97,23 @@ test('didCrossPhase handles normal progression and wrap-around cleanly', () => {
   assert.equal(didCrossPhase(0.95, 0.05, 0.5, true), false);
 });
 
+test('show architecture contains multiple independent roots and recursive waiting hierarchy', () => {
+  const showLoops = createShowArchitectureLoops();
+  const roots = getRootLoops(showLoops);
+  assert.equal(roots.length, 2);
+  assert.equal(roots[0].mode, 'waiting');
+  assert.equal(roots[1].mode, 'continuous');
+  assert.equal(getLoopDepth(showLoops, 'part-hat'), 3);
+});
+
 test('recursive child loop inherits proportional radius and forms proper tree ancestry', () => {
   const starter = createStarterLoops();
   const root = starter[0];
-  const child = createChildLoop(root, 4, 0, 260, 4, 'test-child');
-  const grandChild = createChildLoop(child, 2, 100, 260, 5, 'test-grand');
+  const child = createChildLoop(root, 4, 0, 260, 4, 'test-child', 'waiting');
+  const grandChild = createChildLoop(child, 2, 100, 260, 5, 'test-grand', 'continuous');
 
   assert.equal(child.parentId, ROOT_LOOP_ID);
+  assert.equal(child.mode, 'waiting');
   assert.equal(child.parentPointIndex, 4);
   assert.ok(Math.abs(child.radius - root.radius * CHILD_SCALE_RATIO) < 1e-9);
   assert.ok(Math.abs(grandChild.radius - child.radius * CHILD_SCALE_RATIO) < 1e-9);
