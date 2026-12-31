@@ -431,17 +431,54 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             {!nonLoop && (
               <button
                 type="button"
-                aria-label={isRoot ? (isRootPlaying ? 'Stop root' : 'Play root') : isAuditioning ? 'Stop preview' : 'Preview loop'}
-                onClick={() => (isRoot ? onToggleRootPlay(selectedLoop.id) : onToggleAudition(selectedLoop.id))}
-                {...bindHover(isRoot ? (isRootPlaying ? 'Stop root' : 'Play root') : isAuditioning ? 'Stop preview' : 'Preview')}
-                className="w-8 h-8 rounded-md border flex items-center justify-center cursor-pointer transition-colors shrink-0"
+                aria-label={
+                  isReceivingInput
+                    ? `Recording incoming signal on ${selectedLoop.name}`
+                    : isRoot
+                      ? isRootPlaying
+                        ? 'Stop root'
+                        : 'Play root'
+                      : isAuditioning
+                        ? 'Stop preview'
+                        : 'Preview loop'
+                }
+                aria-pressed={isReceivingInput ? true : isRoot ? isRootPlaying : isAuditioning}
+                data-recording={isReceivingInput ? 'true' : 'false'}
+                onClick={() => {
+                  if (isReceivingInput) return;
+                  if (isRoot) onToggleRootPlay(selectedLoop.id);
+                  else onToggleAudition(selectedLoop.id);
+                }}
+                {...bindHover(
+                  isReceivingInput
+                    ? 'Recording incoming signal'
+                    : isRoot
+                      ? isRootPlaying
+                        ? 'Stop root'
+                        : 'Play root'
+                      : isAuditioning
+                        ? 'Stop preview'
+                        : 'Preview',
+                )}
+                className="w-8 h-8 rounded-md border flex items-center justify-center transition-colors shrink-0"
                 style={{
-                  backgroundColor: isRootPlaying || isAuditioning ? nodeColor : '#1d241c',
-                  borderColor: nodeColor,
-                  color: isRootPlaying || isAuditioning ? '#131910' : nodeColor,
+                  cursor: isReceivingInput ? 'default' : 'pointer',
+                  backgroundColor: isReceivingInput
+                    ? '#2f1415'
+                    : isRootPlaying || isAuditioning
+                      ? nodeColor
+                      : '#1d241c',
+                  borderColor: isReceivingInput ? '#ff5a5f' : nodeColor,
+                  color: isReceivingInput
+                    ? '#ff5a5f'
+                    : isRootPlaying || isAuditioning
+                      ? '#131910'
+                      : nodeColor,
                 }}
               >
-                {isRoot ? (
+                {isReceivingInput ? (
+                  <span className="w-3 h-3 rounded-full bg-current shadow-[0_0_8px_rgba(255,90,95,0.7)]" />
+                ) : isRoot ? (
                   isRootPlaying ? <Square className="w-3.5 h-3.5 fill-current" /> : <Play className="w-3.5 h-3.5 fill-current translate-x-[0.5px]" />
                 ) : isAuditioning ? (
                   <Pause className="w-3.5 h-3.5 fill-current" />

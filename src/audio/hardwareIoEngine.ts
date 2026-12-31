@@ -498,6 +498,32 @@ class HardwareIoEngine {
     const rms = Math.sqrt(sum / handle.data.length);
     return Math.min(1, rms * 3.2);
   }
+
+  public getInputSourceNode(busId: string): AudioNode | null {
+    return this.inputMeters.get(busId)?.source ?? null;
+  }
+
+  /** Returns real low-resolution bipolar waveform samples [-1, 1] from an active hardware audio input analyser. */
+  public getInputWaveformBins(busId: string | null | undefined, binCount = 16): number[] {
+    if (!busId) return [];
+    const handle = this.inputMeters.get(busId);
+    if (!handle) return [];
+    handle.analyser.getFloatTimeDomainData(handle.data);
+    const count = Math.max(4, Math.min(32, binCount));
+    const step = Math.max(1, Math.floor(handle.data.length / count));
+    const bins: number[] = new Array(count);
+    for (let b = 0; b < count; b++) {
+      let peak = 0;
+      const start = b * step;
+      const end = Math.min(handle.data.length, start + step);
+      for (let i = start; i < end; i++) {
+        const s = handle.data[i];
+        if (Math.abs(s) > Math.abs(peak)) peak = s;
+      }
+      bins[b] = Math.max(-1, Math.min(1, peak * 1.8));
+    }
+    return bins;
+  }
 }
 
 export const hardwareIoEngine = new HardwareIoEngine();

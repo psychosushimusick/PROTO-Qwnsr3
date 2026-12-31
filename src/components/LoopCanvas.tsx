@@ -56,6 +56,7 @@ import {
   zoomAtScreenPoint,
 } from '../utils/loopMath';
 import {
+  PROXIMITY_FULL_EDGE_DIST,
   PROXIMITY_MAX_EDGE_DIST,
   computeProximityBeams,
   getBeamColor,
@@ -67,6 +68,8 @@ import {
   isNonLoopKind,
   radiusToGain,
 } from '../utils/proximityMath';
+import { synthEngine } from '../audio/synthEngine';
+import { hardwareIoEngine } from '../audio/hardwareIoEngine';
 import { transportEngine } from '../engine/transportEngine';
 import { useHoverLabel } from './HoverLabelContext';
 
@@ -106,6 +109,7 @@ interface ButtonOverlaySlot {
   color: string;
   isRootPlaying: boolean;
   isAuditioning: boolean;
+  isReceivingInput: boolean;
 }
 
 interface ContextMenuState {
@@ -230,6 +234,121 @@ function traceChamferedSquare(
   ctx.closePath();
 }
 
+/**
+ * Draws subtle magnetic north/south polarity glows radiating out of the left (input = blue)
+ * and right (output = red) sides of every node (loop and non-loop).
+ */
+function drawMagneticPolarityGlows(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  sR: number,
+  inActive: number,
+  outActive: number,
+) {
+  if (sR < 10) return;
+  const glowR = Math.max(14, sR * 0.62);
+  const inAlpha = Math.min(0.42, 0.16 + inActive * 0.24);
+  const outAlpha = Math.min(0.42, 0.16 + outActive * 0.24);
+
+  ctx.save();
+  // Left pole — cool blue (Input side)
+  const leftX = cx - sR * 0.94;
+  const blueGrad = ctx.createRadialGradient(leftX, cy, 0, leftX, cy, glowR);
+  blueGrad.addColorStop(0, `rgba(74, 158, 255, ${inAlpha.toFixed(3)})`);
+  blueGrad.addColorStop(0.5, `rgba(74, 158, 255, ${(inAlpha * 0.36).toFixed(3)})`);
+  blueGrad.addColorStop(1, 'rgba(74, 158, 255, 0)');
+  ctx.fillStyle = blueGrad;
+  ctx.beginPath();
+  ctx.arc(leftX, cy, glowR, 0, TWO_PI);
+  ctx.fill();
+
+  // Subtle blue rim tint on left side
+  ctx.beginPath();
+  ctx.arc(cx, cy, sR + 1.4, Math.PI * 0.72, Math.PI * 1.28);
+  ctx.strokeStyle = `rgba(96, 174, 255, ${(0.28 + inActive * 0.38).toFixed(3)})`;
+  ctx.lineWidth = Math.max(1.2, Math.min(2.6, sR * 0.032));
+  ctx.lineCap = 'round';
+  ctx.stroke();
+
+  // Right pole — warm red (Output side)
+  const rightX = cx + sR * 0.94;
+  const redGrad = ctx.createRadialGradient(rightX, cy, 0, rightX, cy, glowR);
+  redGrad.addColorStop(0, `rgba(255, 92, 96, ${outAlpha.toFixed(3)})`);
+  redGrad.addColorStop(0.5, `rgba(255, 92, 96, ${(outAlpha * 0.36).toFixed(3)})`);
+  redGrad.addColorStop(1, 'rgba(255, 92, 96, 0)');
+  ctx.fillStyle = redGrad;
+  ctx.beginPath();
+  ctx.arc(rightX, cy, glowR, 0, TWO_PI);
+  ctx.fill();
+
+  // Subtle red rim tint on right side
+  ctx.beginPath();
+  ctx.arc(cx, cy, sR + 1.4, -Math.PI * 0.28, Math.PI * 0.28);
+  ctx.strokeStyle = `rgba(255, 110, 114, ${(0.28 + outActive * 0.38).toFixed(3)})`;
+  ctx.lineWidth = Math.max(1.2, Math.min(2.6, sR * 0.032));
+  ctx.lineCap = 'round';
+  ctx.stroke();
+  ctx.restore();
+}
+
+/**
+ * Renders a real, low-resolution bipolar waveform inside a node.
+ * Shows a calm flat baseline when there is no live audio signal (never placeholder animations).
+ */
+function drawLowResWaveform(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  width: number,
+  maxHalfH: number,
+  bins: number[],
+  color: string,
+  barCount = 16,
+  baseAlpha = 0.85,
+) {
+  const count = bins.length > 0 ? bins.length : barCount;
+  const slotW = width / count;
+  const barW = Math.max(1.5, slotW * 0.56);
+  const startX = cx - width / 2 + slotW / 2;
+
+  ctx.save();
+  // Quiet zero-crossing baseline
+  ctx.beginPath();
+  ctx.moveTo(cx - width / 2, cy);
+  ctx.lineTo(cx + width / 2, cy);
+  ctx.strokeStyle = hexToRgba(color, 0.24);
+  ctx.lineWidth = 1;
+  ctx.stroke();
+
+  let hasSignal = false;
+  for (let i = 0; i < bins.length; i++) {
+    if (Math.abs(bins[i]) > 0.015) {
+      hasSignal = true;
+      break;
+    }
+  }
+
+  ctx.fillStyle = color;
+  if (!hasSignal) {
+    // Stationary flat tick marks — zero placeholder animation
+    ctx.globalAlpha = baseAlpha * 0.42;
+    for (let i = 0; i < count; i++) {
+      const bx = startX + i * slotW - barW / 2;
+      ctx.fillRect(bx, cy - 1, barW, 2);
+    }
+  } else {
+    ctx.globalAlpha = baseAlpha;
+    for (let i = 0; i < count; i++) {
+      const v = Math.max(-1, Math.min(1, bins[i] ?? 0));
+      const amp = Math.max(1.5, Math.abs(v) * maxHalfH);
+      const bx = startX + i * slotW - barW / 2;
+      ctx.fillRect(bx, cy - amp, barW, amp * 2);
+    }
+  }
+  ctx.restore();
+}
+
 function getResizeGripScreenPos(
   loop: LoopNode,
   cam: CameraState,
@@ -349,6 +468,7 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
       color: getNodeVisualColor(loop.mode, loop.kind),
       isRootPlaying: playingRootIds.includes(loop.id),
       isAuditioning: auditioningIds.includes(loop.id),
+      isReceivingInput: receivingInputIds.includes(loop.id),
     }));
 
   const syncZoomReadout = useCallback((zoom: number) => {
@@ -1049,6 +1169,20 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
           ctx.lineWidth = 1.1;
           ctx.setLineDash([6, 8]);
           ctx.stroke();
+
+          // Inner comfort zone ring where proximity reaches 100% without touching/sticking
+          if (moveLoopRef.current?.moved || resizeDragRef.current) {
+            const fullR = (focusNode.radius + PROXIMITY_FULL_EDGE_DIST) * cam.zoom;
+            if (fullR < Math.max(width, height) * 2.8) {
+              ctx.beginPath();
+              ctx.arc(center.x, center.y, fullR, 0, TWO_PI);
+              ctx.strokeStyle = haloColor;
+              ctx.globalAlpha = 0.24;
+              ctx.lineWidth = 1;
+              ctx.setLineDash([2, 5]);
+              ctx.stroke();
+            }
+          }
           ctx.restore();
         }
 
@@ -1107,6 +1241,7 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
         }
 
         // Volumetric Spatial Proximity Beams (NO wires — signal beams scaled by distance & source size)
+        const pendingBeamLabels: Array<{ mx: number; my: number; text: string; beamColor: string; bright: boolean }> = [];
         for (const beam of activeBeams) {
           const src = loopMap.get(beam.fromId);
           const dst = loopMap.get(beam.toId);
@@ -1135,7 +1270,7 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
           const dstRt = transportEngine.getRuntime(dst.id);
           const isArmedHw =
             (src.kind === 'audioInput' || src.kind === 'midiInput') && Boolean(src.hardwareInput?.liveEnabled);
-          const isLive = srcRt.isOutputActive || srcRt.outgoingPulse > 0.08 || isArmedHw || (srcRt.meterLevel ?? 0) > 0.05;
+          const isLive = srcRt.isOutputActive || srcRt.outgoingPulse > 0.08 || (isArmedHw && (srcRt.meterLevel ?? 0) > 0.02) || (srcRt.meterLevel ?? 0) > 0.05;
           const beamColor = getBeamColor(beam.dataType);
           const isEndpointFocused =
             selIds.includes(src.id) ||
@@ -1151,12 +1286,14 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
           const dstHalfW = Math.max(2.2, srcHalfW * (0.58 + (dst.kind === 'fx' || dst.kind === 'masterOut' ? 0.24 : 0)));
 
           ctx.save();
-          // Outer volumetric beam trapezoid
+          // Outer volumetric beam trapezoid (calmer & static when no active signal flows)
           const grad = ctx.createLinearGradient(pStart.x, pStart.y, pEnd.x, pEnd.y);
-          const baseAlpha = (0.09 + intensity * 0.28) * (0.45 + gainWeight * 0.65) + (isLive ? 0.14 : 0) + (isEndpointFocused ? 0.06 : 0);
-          grad.addColorStop(0, hexToRgba(beamColor, Math.min(0.68, baseAlpha * 1.18)));
-          grad.addColorStop(0.55, hexToRgba(beamColor, Math.min(0.52, baseAlpha * 0.78)));
-          grad.addColorStop(1, hexToRgba(beamColor, Math.min(0.62, baseAlpha * 0.96)));
+          const baseAlpha = isLive
+            ? (0.14 + intensity * 0.3) * (0.45 + gainWeight * 0.65) + 0.16 + (isEndpointFocused ? 0.06 : 0)
+            : (0.055 + intensity * 0.14) * (0.45 + gainWeight * 0.55) + (isEndpointFocused ? 0.05 : 0);
+          grad.addColorStop(0, hexToRgba(beamColor, Math.min(0.68, baseAlpha * 1.15)));
+          grad.addColorStop(0.55, hexToRgba(beamColor, Math.min(0.52, baseAlpha * 0.76)));
+          grad.addColorStop(1, hexToRgba(beamColor, Math.min(0.62, baseAlpha * 0.94)));
 
           ctx.beginPath();
           ctx.moveTo(pStart.x + nx * srcHalfW, pStart.y + ny * srcHalfW);
@@ -1168,7 +1305,9 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
           ctx.fill();
 
           // Soft side edge rays (so it clearly reads as a directional beam cone, not a wire)
-          const edgeAlpha = Math.min(0.62, 0.14 + intensity * 0.34 + (isLive ? 0.15 : 0));
+          const edgeAlpha = isLive
+            ? Math.min(0.66, 0.2 + intensity * 0.36 + 0.14)
+            : Math.min(0.32, 0.08 + intensity * 0.18 + (isEndpointFocused ? 0.06 : 0));
           ctx.strokeStyle = hexToRgba(beamColor, edgeAlpha);
           ctx.lineWidth = Math.max(0.8, 1.1 * cam.zoom);
           ctx.beginPath();
@@ -1181,10 +1320,12 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
           // Luminous inner energy shaft
           const coreHalfW = srcHalfW * 0.28;
           const coreGrad = ctx.createLinearGradient(pStart.x, pStart.y, pEnd.x, pEnd.y);
-          const coreAlpha = Math.min(0.92, (0.18 + beam.effectiveGain * 0.56) + (isLive ? 0.24 : 0));
-          coreGrad.addColorStop(0, hexToRgba('#ffffff', coreAlpha * 0.65));
+          const coreAlpha = isLive
+            ? Math.min(0.92, (0.24 + beam.effectiveGain * 0.56) + 0.22)
+            : Math.min(0.28, 0.07 + beam.effectiveGain * 0.16);
+          coreGrad.addColorStop(0, hexToRgba('#ffffff', coreAlpha * 0.58));
           coreGrad.addColorStop(0.5, hexToRgba(beamColor, coreAlpha));
-          coreGrad.addColorStop(1, hexToRgba(beamColor, coreAlpha * 0.72));
+          coreGrad.addColorStop(1, hexToRgba(beamColor, coreAlpha * 0.7));
           ctx.beginPath();
           ctx.moveTo(pStart.x + nx * coreHalfW, pStart.y + ny * coreHalfW);
           ctx.lineTo(pEnd.x + nx * (coreHalfW * 0.7), pEnd.y + ny * (coreHalfW * 0.7));
@@ -1194,49 +1335,44 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
           ctx.fillStyle = coreGrad;
           ctx.fill();
 
-          // Animated wave crests traveling from source -> target along the beam cone
-          const crestCount = isLive ? 4 : 2;
-          const crestSpeed = isLive ? 0.95 : 0.28;
-          for (let ci = 0; ci < crestCount; ci++) {
-            const t = (nowSec * crestSpeed + ci / crestCount) % 1;
-            const cx = pStart.x + (pEnd.x - pStart.x) * t;
-            const cy = pStart.y + (pEnd.y - pStart.y) * t;
-            const halfWAtT = (srcHalfW + (dstHalfW - srcHalfW) * t) * 0.88;
-            const envelope = Math.sin(t * Math.PI);
-            const crestAlpha = envelope * (isLive ? 0.85 : 0.26) * (0.45 + intensity * 0.55);
-            ctx.beginPath();
-            ctx.moveTo(cx + nx * halfWAtT, cy + ny * halfWAtT);
-            ctx.lineTo(cx - nx * halfWAtT, cy - ny * halfWAtT);
-            ctx.strokeStyle = isLive ? hexToRgba('#f4fff6', crestAlpha) : hexToRgba(beamColor, crestAlpha);
-            ctx.lineWidth = Math.max(1.5, (isLive ? 2.8 : 1.6) * cam.zoom);
-            ctx.lineCap = 'round';
-            ctx.stroke();
+          // Flowing wave crests ONLY animate when an active signal is passing through the beam
+          if (isLive) {
+            const crestCount = 4;
+            const crestSpeed = 0.95;
+            for (let ci = 0; ci < crestCount; ci++) {
+              const t = (nowSec * crestSpeed + ci / crestCount) % 1;
+              const cx = pStart.x + (pEnd.x - pStart.x) * t;
+              const cy = pStart.y + (pEnd.y - pStart.y) * t;
+              const halfWAtT = (srcHalfW + (dstHalfW - srcHalfW) * t) * 0.88;
+              const envelope = Math.sin(t * Math.PI);
+              const crestAlpha = envelope * 0.85 * (0.45 + intensity * 0.55);
+              ctx.beginPath();
+              ctx.moveTo(cx + nx * halfWAtT, cy + ny * halfWAtT);
+              ctx.lineTo(cx - nx * halfWAtT, cy - ny * halfWAtT);
+              ctx.strokeStyle = hexToRgba('#f4fff6', crestAlpha);
+              ctx.lineWidth = Math.max(1.5, 2.8 * cam.zoom);
+              ctx.lineCap = 'round';
+              ctx.stroke();
+            }
           }
 
-          // Floating intensity readout at beam midpoint when focused/hovered/dragging
-          if (isEndpointFocused && spanPx >= 36) {
+          // Queue floating intensity readout to render cleanly ABOVE node edges
+          if (isEndpointFocused && spanPx >= 18) {
             const isDiagonal = Math.abs(uy) > 0.25;
+            const isShort = spanPx < 110;
             const normSign = ny <= 0 ? 1 : -1;
-            const labelOffset = isDiagonal ? 20 : 0;
-            const mx = (pStart.x + pEnd.x) / 2 + (isDiagonal ? nx * normSign * labelOffset : 0);
-            const my = (pStart.y + pEnd.y) / 2 + (isDiagonal ? ny * normSign * labelOffset : 0);
+            const labelOffset = isDiagonal || isShort ? Math.max(22, srcHalfW + 14) : 0;
+            const mx = (pStart.x + pEnd.x) / 2 + (labelOffset > 0 ? nx * normSign * labelOffset : 0);
+            const my = (pStart.y + pEnd.y) / 2 + (labelOffset > 0 ? ny * normSign * labelOffset : 0);
             const pct = Math.round(beam.effectiveGain * 100);
             const proxPct = Math.round(beam.proximity * 100);
-            const text = `${pct}% · ${proxPct}% prox`;
-            ctx.font = '500 9.5px "DM Mono", monospace';
-            const tw = ctx.measureText(text).width;
-            const pw = tw + 10;
-            const ph = 16;
-            ctx.fillStyle = 'rgba(13, 17, 13, 0.92)';
-            ctx.strokeStyle = hexToRgba(beamColor, 0.62);
-            ctx.lineWidth = 1;
-            traceRoundedRect(ctx, mx, my, pw / 2, ph / 2, 4);
-            ctx.fill();
-            ctx.stroke();
-            ctx.fillStyle = dstRt.meterLevel && dstRt.meterLevel > 0.08 ? '#f4f7ef' : beamColor;
-            ctx.textAlign = 'center';
-            ctx.textBaseline = 'middle';
-            ctx.fillText(text, mx, my + 0.5);
+            pendingBeamLabels.push({
+              mx,
+              my,
+              text: `${pct}% · ${proxPct}% prox`,
+              beamColor,
+              bright: Boolean(dstRt.meterLevel && dstRt.meterLevel > 0.08),
+            });
           }
 
           ctx.restore();
@@ -1357,6 +1493,16 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
               ctx.restore();
             }
 
+            // Magnetic polarity glows: blue left (input), red right (output)
+            drawMagneticPolarityGlows(
+              ctx,
+              center.x,
+              center.y,
+              sR,
+              rt.isReceivingInput ? Math.max(0.7, rt.incomingPulse) : rt.incomingPulse,
+              rt.isOutputActive || meter > 0.04 ? Math.max(0.6, rt.outgoingPulse) : rt.outgoingPulse,
+            );
+
             // Distinct body silhouette + fill
             if (loop.kind === 'masterOut') {
               tracePolygon(ctx, center.x, center.y, sR, 8, Math.PI / 8);
@@ -1417,6 +1563,12 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
                 }
               }
 
+              // Low-res real waveform readout inside Master Out (flat baseline when silent)
+              if (sR >= 36) {
+                const moBins = synthEngine.getNodeWaveformBins(loop.id, 14);
+                drawLowResWaveform(ctx, center.x, center.y + sR * 0.26, sR * 0.92, sR * 0.14, moBins, '#ffd59c', 14, 0.8);
+              }
+
               // Center channel config tag positioned cleanly below speaker dots
               if (sR >= 36) {
                 ctx.font = `700 ${Math.max(8.5, Math.min(11.5, sR * 0.14)).toFixed(1)}px "DM Mono", monospace`;
@@ -1424,7 +1576,7 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
                 ctx.textAlign = 'center';
                 ctx.textBaseline = 'middle';
                 const tag = config === 'custom' ? `${channelCount}CH` : config.toUpperCase();
-                ctx.fillText(tag, center.x, center.y + sR * 0.54);
+                ctx.fillText(tag, center.x, center.y + sR * 0.56);
               }
             } else if (loop.kind === 'fx') {
               const fxType = loop.fx?.fxType ?? 'reverb';
@@ -1514,12 +1666,17 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
                 ctx.fillText(semi >= 0 ? `+${semi}` : `${semi}`, center.x, center.y - sR * 0.06);
               }
 
+              if (loop.kind === 'fx' && loop.fx?.signalType === 'audio' && sR >= 36) {
+                const fxBins = synthEngine.getNodeWaveformBins(loop.id, 12);
+                drawLowResWaveform(ctx, center.x, center.y + sR * 0.26, sR * 0.72, sR * 0.11, fxBins, nodeColor, 12, 0.78);
+              }
+
               if (sR >= 36) {
                 ctx.globalAlpha = 0.9;
                 ctx.font = `600 ${Math.max(8, Math.min(11, sR * 0.14)).toFixed(1)}px "DM Mono", monospace`;
                 ctx.textAlign = 'center';
                 ctx.textBaseline = 'middle';
-                ctx.fillText(getFxLabel(fxType).toUpperCase(), center.x, center.y + sR * 0.48);
+                ctx.fillText(getFxLabel(fxType).toUpperCase(), center.x, center.y + sR * 0.5);
               }
             } else {
               // audioInput / midiInput chamfered hardware module
@@ -1531,42 +1688,38 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
               ctx.lineWidth = isSelected ? 2.6 : 2;
               ctx.stroke();
 
-              // Armed live pulse dot
+              // Armed indicator dot (steady when armed, zero fake sine blinking)
               if (isArmed) {
-                const pulseA = 0.55 + Math.sin(nowSec * 5) * 0.35;
                 ctx.beginPath();
                 ctx.arc(center.x + sR * 0.52, center.y - sR * 0.52, Math.max(3, sR * 0.075), 0, TWO_PI);
-                ctx.fillStyle = hexToRgba(nodeColor, pulseA);
+                ctx.fillStyle = nodeColor;
                 ctx.fill();
               }
 
               if (loop.kind === 'audioInput') {
-                // Clean vertical signal bars motif
-                const bars = [-0.42, -0.14, 0.14, 0.42];
-                const baseH = [0.32, 0.62, 0.48, 0.26];
-                ctx.fillStyle = nodeColor;
-                bars.forEach((bxNorm, bi) => {
-                  const amp = baseH[bi] * (0.72 + (isArmed ? Math.abs(Math.sin(nowSec * 6 + bi)) * 0.42 : 0));
-                  const bh = sR * amp;
-                  const bw = Math.max(2.4, sR * 0.11);
-                  ctx.globalAlpha = isArmed ? 0.95 : 0.68;
-                  ctx.fillRect(center.x + bxNorm * sR - bw / 2, center.y - bh / 2 - sR * 0.06, bw, bh);
-                });
+                // Real low-resolution live waveform from the hardware input analyser (flat baseline when standby/silent)
+                const busId = loop.hardwareInput?.busId || 'bus-in-stereo-1';
+                const liveBins = isArmed ? hardwareIoEngine.getInputWaveformBins(busId, 16) : [];
+                drawLowResWaveform(ctx, center.x, center.y - sR * 0.06, sR * 1.12, sR * 0.36, liveBins, nodeColor, 16, isArmed ? 0.95 : 0.7);
               } else {
-                // 5-pin DIN MIDI connector arc motif
+                // 5-pin DIN MIDI connector arc motif illuminated by real incoming MIDI activity only
+                const activeNotes = rt.activeMidiNotes;
                 ctx.strokeStyle = nodeColor;
                 ctx.lineWidth = Math.max(1.5, sR * 0.032);
+                ctx.globalAlpha = activeNotes.length > 0 ? 1 : 0.78;
                 ctx.beginPath();
                 ctx.arc(center.x, center.y - sR * 0.06, sR * 0.38, 0, TWO_PI);
                 ctx.stroke();
-                ctx.fillStyle = nodeColor;
                 for (let pi = 0; pi < 5; pi++) {
                   const ang = Math.PI * 0.12 + (pi / 4) * Math.PI * 0.76;
+                  const pinActive = activeNotes.some((pitch) => pitch % 5 === pi);
+                  ctx.fillStyle = pinActive ? '#ffffff' : nodeColor;
+                  ctx.globalAlpha = pinActive ? 1 : activeNotes.length > 0 ? 0.45 : 0.65;
                   ctx.beginPath();
                   ctx.arc(
                     center.x + Math.cos(ang) * sR * 0.21,
                     center.y - sR * 0.06 + Math.sin(ang) * sR * 0.21,
-                    Math.max(2, sR * 0.045),
+                    Math.max(2, sR * (pinActive ? 0.058 : 0.045)),
                     0,
                     TWO_PI,
                   );
@@ -1649,6 +1802,18 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
               ? 'rgba(42, 34, 18, 0.54)'
               : 'rgba(24, 34, 21, 0.54)';
             ctx.fill();
+          }
+
+          // Magnetic polarity glows on every loop node: blue left (input), red right (output)
+          if (sR < Math.max(width, height) * 2.5) {
+            drawMagneticPolarityGlows(
+              ctx,
+              center.x,
+              center.y,
+              sR,
+              rt.isReceivingInput ? Math.max(0.7, rt.incomingPulse) : rt.incomingPulse,
+              rt.isOutputActive ? Math.max(0.6, rt.outgoingPulse) : rt.outgoingPulse,
+            );
           }
 
           // Primary visual distinction: ONLY waiting loops carry the outer dashed rail
@@ -2014,6 +2179,28 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
           }
         }
 
+        // Render queued beam intensity pills on top so they are never clipped by nearby nodes
+        if (pendingBeamLabels.length > 0) {
+          ctx.save();
+          ctx.font = '500 9.5px "DM Mono", monospace';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          for (const lbl of pendingBeamLabels) {
+            const tw = ctx.measureText(lbl.text).width;
+            const pw = tw + 10;
+            const ph = 16;
+            ctx.fillStyle = 'rgba(13, 17, 13, 0.94)';
+            ctx.strokeStyle = hexToRgba(lbl.beamColor, 0.68);
+            ctx.lineWidth = 1;
+            traceRoundedRect(ctx, lbl.mx, lbl.my, pw / 2, ph / 2, 4);
+            ctx.fill();
+            ctx.stroke();
+            ctx.fillStyle = lbl.bright ? '#f4f7ef' : lbl.beamColor;
+            ctx.fillText(lbl.text, lbl.mx, lbl.my + 0.5);
+          }
+          ctx.restore();
+        }
+
         // Resize gain floating readout near active node
         if (resizeDragRef.current) {
           const target = loopMap.get(resizeDragRef.current.loopId);
@@ -2115,10 +2302,11 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
         aria-label="Infinite zoomable loop canvas"
       />
 
-      {/* Accessible DOM overlay: center Play/Pause button for every visible loop */}
+      {/* Accessible DOM overlay: center Play/Pause/Record button for every visible loop */}
       {overlaySlots.map((slot) => {
-        const isRootPlaying = slot.isRoot && slot.isRootPlaying;
-        const isChildAuditioning = !slot.isRoot && slot.isAuditioning;
+        const isRecording = slot.isReceivingInput;
+        const isRootPlaying = !isRecording && slot.isRoot && slot.isRootPlaying;
+        const isChildAuditioning = !isRecording && !slot.isRoot && slot.isAuditioning;
 
         return (
           <button
@@ -2132,19 +2320,23 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
             data-root={slot.isRoot ? 'true' : 'false'}
             data-playing={isRootPlaying ? 'true' : 'false'}
             data-auditioning={isChildAuditioning ? 'true' : 'false'}
+            data-recording={isRecording ? 'true' : 'false'}
             aria-label={
-              slot.isRoot
-                ? isRootPlaying
-                  ? `Stop root loop ${slot.name}`
-                  : `Play root loop ${slot.name}`
-                : isChildAuditioning
-                  ? `Stop auditioning ${slot.name}`
-                  : `Audition ${slot.name}`
+              isRecording
+                ? `Recording incoming signal on ${slot.name}`
+                : slot.isRoot
+                  ? isRootPlaying
+                    ? `Stop root loop ${slot.name}`
+                    : `Play root loop ${slot.name}`
+                  : isChildAuditioning
+                    ? `Stop auditioning ${slot.name}`
+                    : `Audition ${slot.name}`
             }
-            aria-pressed={slot.isRoot ? isRootPlaying : isChildAuditioning}
+            aria-pressed={isRecording ? true : slot.isRoot ? isRootPlaying : isChildAuditioning}
             onClick={(e) => {
               e.stopPropagation();
               onSelectLoops([slot.loopId]);
+              if (isRecording) return;
               if (slot.isRoot) {
                 onToggleRootPlay(slot.loopId);
               } else {
@@ -2152,27 +2344,38 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
               }
             }}
             {...bindHover(
-              slot.isRoot
-                ? isRootPlaying
-                  ? `Stop ${slot.name}`
-                  : `Play ${slot.name}`
-                : isChildAuditioning
-                  ? `Stop preview ${slot.name}`
-                  : `Preview ${slot.name}`,
+              isRecording
+                ? `Recording ${slot.name}`
+                : slot.isRoot
+                  ? isRootPlaying
+                    ? `Stop ${slot.name}`
+                    : `Play ${slot.name}`
+                  : isChildAuditioning
+                    ? `Stop preview ${slot.name}`
+                    : `Preview ${slot.name}`,
             )}
             style={{
               display: 'none',
-              backgroundColor: isRootPlaying
-                ? slot.color
-                : isChildAuditioning
-                  ? '#f4f7ef'
-                  : '#1d241c',
-              borderColor: isChildAuditioning ? '#f4f7ef' : slot.color,
-              color: isRootPlaying || isChildAuditioning ? '#131910' : slot.color,
+              backgroundColor: isRecording
+                ? '#2f1415'
+                : isRootPlaying
+                  ? slot.color
+                  : isChildAuditioning
+                    ? '#f4f7ef'
+                    : '#1d241c',
+              borderColor: isRecording ? '#ff5a5f' : isChildAuditioning ? '#f4f7ef' : slot.color,
+              color: isRecording
+                ? '#ff5a5f'
+                : isRootPlaying || isChildAuditioning
+                  ? '#131910'
+                  : slot.color,
+              cursor: isRecording ? 'default' : 'pointer',
             }}
-            className="absolute top-0 left-0 z-20 items-center justify-center rounded-full border-[1.5px] shadow-[0_0_24px_rgba(0,0,0,0.45)] transition-colors duration-150 hover:brightness-110 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#b7ef70] cursor-pointer"
+            className="absolute top-0 left-0 z-20 items-center justify-center rounded-full border-[1.5px] shadow-[0_0_24px_rgba(0,0,0,0.45)] transition-colors duration-150 hover:brightness-110 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#b7ef70]"
           >
-            {slot.isRoot ? (
+            {isRecording ? (
+              <span className="w-[42%] h-[42%] rounded-full bg-current shadow-[0_0_10px_rgba(255,90,95,0.75)]" />
+            ) : slot.isRoot ? (
               isRootPlaying ? (
                 <Square className="w-[40%] h-[40%] fill-current" />
               ) : (

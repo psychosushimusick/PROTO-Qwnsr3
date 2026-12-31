@@ -190,29 +190,48 @@ function QwnsrApp() {
     }, 280);
   }, []);
 
-  // Poll waiting & receiving-input loop ids lightly while active
+  const syncTransportSnapshots = useCallback(() => {
+    const nextWaiting = transportEngine.getWaitingLoopIds();
+    setWaitingLoopIds((prev) =>
+      prev.length === nextWaiting.length && prev.every((id, i) => id === nextWaiting[i])
+        ? prev
+        : nextWaiting,
+    );
+    const nextReceiving = transportEngine.getReceivingInputIds();
+    setReceivingInputIds((prev) =>
+      prev.length === nextReceiving.length && prev.every((id, i) => id === nextReceiving[i])
+        ? prev
+        : nextReceiving,
+    );
+    const nextRoots = transportEngine.getPlayingRootIds();
+    setPlayingRootIds((prev) =>
+      prev.length === nextRoots.length && prev.every((id, i) => id === nextRoots[i])
+        ? prev
+        : nextRoots,
+    );
+    const nextAuditioning = transportEngine.getAuditioningIds();
+    setAuditioningIds((prev) =>
+      prev.length === nextAuditioning.length && prev.every((id, i) => id === nextAuditioning[i])
+        ? prev
+        : nextAuditioning,
+    );
+    const nextStatus = transportEngine.status;
+    setTransportStatus((prev) => (prev === nextStatus ? prev : nextStatus));
+  }, []);
+
+  // Poll transport state lightly while active so button states never drift out of sync with incoming signals
   useEffect(() => {
     if (!activeCanvas) {
       setWaitingLoopIds([]);
       setReceivingInputIds([]);
+      setPlayingRootIds([]);
+      setAuditioningIds([]);
       return;
     }
-    const timer = window.setInterval(() => {
-      const nextWaiting = transportEngine.getWaitingLoopIds();
-      setWaitingLoopIds((prev) =>
-        prev.length === nextWaiting.length && prev.every((id, i) => id === nextWaiting[i])
-          ? prev
-          : nextWaiting,
-      );
-      const nextReceiving = transportEngine.getReceivingInputIds();
-      setReceivingInputIds((prev) =>
-        prev.length === nextReceiving.length && prev.every((id, i) => id === nextReceiving[i])
-          ? prev
-          : nextReceiving,
-      );
-    }, 100);
+    syncTransportSnapshots();
+    const timer = window.setInterval(syncTransportSnapshots, 100);
     return () => window.clearInterval(timer);
-  }, [activeCanvas]);
+  }, [activeCanvas, syncTransportSnapshots]);
 
   const stopAllAudio = useCallback(() => {
     transportEngine.stopGlobal();
@@ -546,6 +565,28 @@ function QwnsrApp() {
 
   const handleToggleHardwareLive = useCallback(
     (loopId: string) => {
+      const current = activeCanvas?.loops.find((l) => l.id === loopId);
+      const willEnable =
+        current && (current.kind === 'audioInput' || current.kind === 'midiInput')
+          ? !current.hardwareInput?.liveEnabled
+          : false;
+      const busId = current?.hardwareInput?.busId || 'bus-in-stereo-1';
+
+      if (current?.kind === 'audioInput') {
+        if (willEnable) {
+          const deviceId = hardwareIoEngine.resolveInputDeviceId(busId) ?? undefined;
+          void hardwareIoEngine.startInputMeter(busId, deviceId).then((ok) => {
+            if (ok) {
+              const srcNode = hardwareIoEngine.getInputSourceNode(busId);
+              if (srcNode) synthEngine.attachExternalSource(loopId, srcNode);
+            }
+          });
+        } else {
+          synthEngine.detachExternalSource(loopId);
+          hardwareIoEngine.stopInputMeter(busId);
+        }
+      }
+
       updateActiveCanvas((c) => {
         const nextLoops = c.loops.map((loop) => {
           if (loop.id !== loopId || (loop.kind !== 'audioInput' && loop.kind !== 'midiInput')) return loop;
@@ -555,8 +596,9 @@ function QwnsrApp() {
         transportEngine.setLoops(nextLoops);
         return { ...c, loops: nextLoops };
       });
+      syncTransportSnapshots();
     },
-    [updateActiveCanvas],
+    [activeCanvas, updateActiveCanvas, syncTransportSnapshots],
   );
 
   const handleTogglePoint = useCallback(
@@ -590,8 +632,9 @@ function QwnsrApp() {
         transportEngine.setLoops(resolved);
         return { ...c, loops: resolved };
       });
+      syncTransportSnapshots();
     },
-    [updateActiveCanvas],
+    [updateActiveCanvas, syncTransportSnapshots],
   );
 
   const handleUpdateLoop = useCallback(
@@ -711,14 +754,21 @@ function QwnsrApp() {
       const nextConns = (activeCanvas.dataConnections ?? []).filter(
         (conn) => !removeIds.has(conn.fromLoopId) && !removeIds.has(conn.toLoopId),
       );
+      for (const removedId of removeIds) {
+        const removedNode = activeCanvas.loops.find((l) => l.id === removedId);
+        if (removedNode?.kind === 'audioInput') {
+          synthEngine.detachExternalSource(removedId);
+          hardwareIoEngine.stopInputMeter(removedNode.hardwareInput?.busId || 'bus-in-stereo-1');
+        }
+      }
+
       updateActiveCanvas((c) => ({ ...c, loops: remaining, dataConnections: nextConns }));
       setSelectedLoopIds([fallbackSelection]);
-      setAuditioningIds((prev) => prev.filter((id) => !removeIds.has(id)));
-      setPlayingRootIds((prev) => prev.filter((id) => !removeIds.has(id)));
       transportEngine.setLoops(remaining);
       transportEngine.setDataConnections(nextConns);
+      syncTransportSnapshots();
     },
-    [activeCanvas, updateActiveCanvas],
+    [activeCanvas, updateActiveCanvas, syncTransportSnapshots],
   );
 
   const handleFocusLoop = useCallback((loopId: string) => {

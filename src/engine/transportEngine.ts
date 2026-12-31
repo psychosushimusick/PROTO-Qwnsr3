@@ -146,6 +146,7 @@ export class TransportEngine {
 
     this.proximityBeams = computeProximityBeams(this.loops);
     synthEngine.syncProximityGraph(this.loops, this.proximityBeams);
+    this.recomputeSignalRouting(0);
     this.syncGlobalStatus();
   }
 
@@ -267,6 +268,9 @@ export class TransportEngine {
       const rt = this.getRuntime(loopId);
       rt.outgoingPulse = 1;
       rt.ringPulse = 0.9;
+      if (!rt.activeMidiNotes.includes(note.pitch)) {
+        rt.activeMidiNotes = [...rt.activeMidiNotes.slice(-7), note.pitch];
+      }
       this.forwardMidiNoteDownstream(loopId, note, new Set([loopId]));
       return;
     }
@@ -369,6 +373,7 @@ export class TransportEngine {
 
   public toggleRoot(rootId: string): boolean {
     const rt = this.getRuntime(rootId);
+    if (rt.isReceivingInput) return false;
     if (rt.isRootPlaying && this.status === 'playing') {
       this.stopRoot(rootId);
       return false;
@@ -618,6 +623,9 @@ export class TransportEngine {
     rt.isReceivingInput = false;
     rt.isPassingThrough = false;
     rt.isOutputActive = false;
+    rt.isRootPlaying = false;
+    rt.isTriggeredRunning = false;
+    rt.isAuditioning = false;
     rt.activeMidiNotes = [];
     rt.currentCurveValue = null;
 
@@ -1101,7 +1109,7 @@ export class TransportEngine {
     const beatsDelta = dt * (this.bpm / 60);
 
     // Smooth visual decay
-    for (const rt of this.runtime.values()) {
+    for (const [id, rt] of this.runtime.entries()) {
       rt.ringPulse = Math.max(0, rt.ringPulse - dt * 2.4);
       rt.incomingPulse = Math.max(0, rt.incomingPulse - dt * 3.0);
       rt.outgoingPulse = Math.max(0, rt.outgoingPulse - dt * 3.0);
@@ -1109,6 +1117,11 @@ export class TransportEngine {
         if (rt.pointPulses[i] > 0) {
           rt.pointPulses[i] = Math.max(0, rt.pointPulses[i] - dt * 3.1);
         }
+      }
+      // Clear transient MIDI activity dots on non-loop midiInput/midi FX nodes once pulse settles
+      const node = this.getLoopById(id);
+      if (node && (node.kind === 'midiInput' || (node.kind === 'fx' && node.fx?.signalType === 'midi')) && rt.outgoingPulse <= 0.02 && rt.incomingPulse <= 0.02 && rt.activeMidiNotes.length > 0) {
+        rt.activeMidiNotes = [];
       }
     }
 

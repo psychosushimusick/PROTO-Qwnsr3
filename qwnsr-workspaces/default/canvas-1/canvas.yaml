@@ -3,16 +3,16 @@ id: canvas-1
 name: Canvas 1
 bpm: 112
 masterVolume: 0.72
-updatedAt: 1798725824658
+updatedAt: 1798744308138
 loops:
   - id: loop-1
     name: Loop 1
-    kind: trigger
+    kind: audio
     mode: continuous
     retriggerOnTrigger: false
     position:
-      x: -589.73
-      y: -9.81
+      x: -590.24
+      y: 14.54
     radius: 120
     refRadius: 120
     duration:
@@ -27,6 +27,18 @@ loops:
       - false
     muteSound: false
     volume: 0.8
+    audio:
+      assetPath: null
+      fileName: null
+      originalDurationSec: 0
+      trimStart: 0
+      trimEnd: 1
+      reverse: false
+      stretchRatio: 1
+      pitchSemitones: 0
+      fadeInSec: 0.01
+      fadeOutSec: 0.02
+      waveformPeaks: []
     children:
       - id: loop-audio-1
         name: Audio 1
@@ -35,8 +47,8 @@ loops:
         retriggerOnTrigger: true
         parentPointIndex: 0
         position:
-          x: -390.5
-          y: -298.18
+          x: -471.38
+          y: -450.12
         radius: 56
         refRadius: 56
         duration:
@@ -52,9 +64,9 @@ loops:
         muteSound: false
         volume: 0.82
         audio:
-          assetPath: assets/audio/sample-1.wav
-          fileName: sample-1.wav
-          originalDurationSec: 2
+          assetPath: null
+          fileName: null
+          originalDurationSec: 0
           trimStart: 0
           trimEnd: 1
           reverse: false
@@ -62,112 +74,16 @@ loops:
           pitchSemitones: 0
           fadeInSec: 0.01
           fadeOutSec: 0.04
-          waveformPeaks:
-            - 0.942
-            - 0.857
-            - 0.709
-            - 0.587
-            - 0.442
-            - 0.366
-            - 0.303
-            - 0.246
-            - 0.189
-            - 0.156
-            - 0.129
-            - 0.097
-            - 0.081
-            - 0.067
-            - 0.054
-            - 0.042
-            - 0.034
-            - 0.028
-            - 0.021
-            - 0.018
-            - 0.015
-            - 0.011
-            - 0.009
-            - 0.008
-            - 0.958
-            - 0.888
-            - 0.708
-            - 0.564
-            - 0.45
-            - 0.381
-            - 0.304
-            - 0.246
-            - 0.196
-            - 0.156
-            - 0.124
-            - 0.099
-            - 0.079
-            - 0.067
-            - 0.054
-            - 0.043
-            - 0.034
-            - 0.027
-            - 0.022
-            - 0.017
-            - 0.015
-            - 0.012
-            - 0.009
-            - 0.008
-            - 1
-            - 0.88
-            - 0.729
-            - 0.567
-            - 0.47
-            - 0.364
-            - 0.302
-            - 0.247
-            - 0.194
-            - 0.159
-            - 0.125
-            - 0.103
-            - 0.08
-            - 0.066
-            - 0.052
-            - 0.043
-            - 0.035
-            - 0.027
-            - 0.023
-            - 0.018
-            - 0.015
-            - 0.011
-            - 0.009
-            - 0.008
-            - 0.998
-            - 0.856
-            - 0.723
-            - 0.562
-            - 0.468
-            - 0.369
-            - 0.307
-            - 0.243
-            - 0.189
-            - 0.159
-            - 0.124
-            - 0.103
-            - 0.081
-            - 0.063
-            - 0.053
-            - 0.042
-            - 0.035
-            - 0.027
-            - 0.023
-            - 0.018
-            - 0.014
-            - 0.012
-            - 0.009
-            - 0.008
+          waveformPeaks: []
       - id: loop-1798704579920-2
         name: Loop 4
-        kind: empty
+        kind: midi
         mode: continuous
         retriggerOnTrigger: true
         parentPointIndex: 1
         position:
-          x: -106.46
-          y: -257.74
+          x: -123.53
+          y: -346.79
         radius: 52.8
         refRadius: 52.8
         duration:
@@ -186,6 +102,14 @@ loops:
           - false
         muteSound: false
         volume: 0.8
+        midi:
+          assetPath: null
+          fileName: null
+          wave: triangle
+          transpose: 0
+          stretchRatio: 1
+          lengthBeats: 4
+          notes: []
       - id: loop-midi-1
         name: MIDI 1
         kind: midi
@@ -193,8 +117,8 @@ loops:
         retriggerOnTrigger: true
         parentPointIndex: 2
         position:
-          x: -55.96
-          y: -45.35
+          x: -145.72
+          y: 241.27
         radius: 56
         refRadius: 56
         duration:
@@ -214,41 +138,60 @@ loops:
         muteSound: false
         volume: 0.75
         midi:
-          assetPath: assets/midi/pattern-1.mid
-          fileName: pattern-1.mid
+          assetPath: null
+          fileName: null
           wave: triangle
           transpose: 0
           stretchRatio: 1
           lengthBeats: 4
-          notes:
-            - id: n1
-              pitch: 60
-              startBeat: 0
-              durationBeats: 0.5
-              velocity: 0.82
-            - id: n2
-              pitch: 64
-              startBeat: 1
-              durationBeats: 0.5
-              velocity: 0.78
-            - id: n3
-              pitch: 67
-              startBeat: 2
-              durationBeats: 0.75
-              velocity: 0.85
-            - id: n4
-              pitch: 72
-              startBeat: 3
-              durationBeats: 0.75
-              velocity: 0.76
+          notes: []
+      - id: loop-1798742005659-1
+        name: Loop 8
+        kind: audio
+        mode: continuous
+        retriggerOnTrigger: true
+        parentPointIndex: 2
+        position:
+          x: 66.67
+          y: -162.16
+        radius: 52.8
+        refRadius: 52.8
+        duration:
+          mode: musical
+          beats: 2
+          seconds: 1.0715
+        divisions: 8
+        activePoints:
+          - false
+          - false
+          - false
+          - false
+          - false
+          - false
+          - false
+          - false
+        muteSound: false
+        volume: 0.46
+        audio:
+          assetPath: null
+          fileName: null
+          originalDurationSec: 0
+          trimStart: 0
+          trimEnd: 1
+          reverse: false
+          stretchRatio: 1
+          pitchSemitones: 0
+          fadeInSec: 0.01
+          fadeOutSec: 0.02
+          waveformPeaks: []
   - id: hw-audio-in-1
     name: Audio In 1
     kind: audioInput
     mode: continuous
     retriggerOnTrigger: false
     position:
-      x: -780
-      y: -330
+      x: -906.6
+      y: -454.37
     radius: 64
     refRadius: 68
     duration:
@@ -261,18 +204,16 @@ loops:
     muteSound: false
     volume: 0.42
     hardwareInput:
-      busId: bus-in-stereo-1
       label: Stereo In
-      channels: stereo
-      liveEnabled: false
+      liveEnabled: true
   - id: fx-reverb-1
     name: Reverb
     kind: fx
     mode: continuous
     retriggerOnTrigger: false
     position:
-      x: -205
-      y: -460
+      x: -165.77
+      y: -550.54
     radius: 66
     refRadius: 70
     duration:
@@ -296,8 +237,8 @@ loops:
     mode: continuous
     retriggerOnTrigger: false
     position:
-      x: 55
-      y: -455
+      x: 157.54
+      y: -442.84
     radius: 80
     refRadius: 84
     duration:

@@ -467,6 +467,41 @@ class SynthEngine {
     }
   }
 
+  private externalSourceAttachments = new Map<string, AudioNode>();
+
+  public attachExternalSource(nodeId: string, audioNode: AudioNode) {
+    const bus = this.getOrCreateSourceBus(nodeId);
+    if (!bus) return;
+    const prev = this.externalSourceAttachments.get(nodeId);
+    if (prev === audioNode) return;
+    if (prev) {
+      try {
+        prev.disconnect(bus);
+      } catch {
+        // Ignore already disconnected
+      }
+    }
+    try {
+      audioNode.connect(bus);
+      this.externalSourceAttachments.set(nodeId, audioNode);
+    } catch {
+      // Ignore cross-context connection issues
+    }
+  }
+
+  public detachExternalSource(nodeId: string) {
+    const prev = this.externalSourceAttachments.get(nodeId);
+    const bus = this.sourceBuses.get(nodeId);
+    if (prev && bus) {
+      try {
+        prev.disconnect(bus);
+      } catch {
+        // Ignore already disconnected
+      }
+    }
+    this.externalSourceAttachments.delete(nodeId);
+  }
+
   public getNodeMeterLevel(nodeId: string): number {
     const master = this.masterBuses.get(nodeId);
     if (master) {
@@ -487,6 +522,30 @@ class SynthEngine {
       return Math.min(1, Math.sqrt(sum / fx.analyserData.length) * 3.6);
     }
     return 0;
+  }
+
+  /** Returns low-res bipolar waveform samples [-1, 1] from a Master Out or FX node's real AnalyserNode. */
+  public getNodeWaveformBins(nodeId: string, binCount = 16): number[] {
+    const master = this.masterBuses.get(nodeId);
+    const fx = this.fxBuses.get(nodeId);
+    const target = master ?? fx;
+    if (!target) return [];
+    target.analyser.getFloatTimeDomainData(target.analyserData);
+    const data = target.analyserData;
+    const count = Math.max(4, Math.min(32, binCount));
+    const step = Math.max(1, Math.floor(data.length / count));
+    const bins: number[] = new Array(count);
+    for (let b = 0; b < count; b++) {
+      let peak = 0;
+      const start = b * step;
+      const end = Math.min(data.length, start + step);
+      for (let i = start; i < end; i++) {
+        const s = data[i];
+        if (Math.abs(s) > Math.abs(peak)) peak = s;
+      }
+      bins[b] = Math.max(-1, Math.min(1, peak * 2.2));
+    }
+    return bins;
   }
 
   private getOutputDestination(sourceId?: string): AudioNode | null {

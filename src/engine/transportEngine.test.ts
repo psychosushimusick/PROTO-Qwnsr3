@@ -226,3 +226,52 @@ test('curve loop plays normalized [0,1] values and forwards them through data co
   assert.ok(capturedPoints >= 2, 'downstream curve loop commits trailing curve samples when upstream stops');
 });
 
+test('removing or disarming a live proximity source cleanly clears recording and playback flags immediately', () => {
+  const engine = new TransportEngine();
+  const [starter] = createStarterCanvases();
+  const audioLoop = {
+    ...starter.loops.find((l) => l.kind === 'audio')!,
+    id: 'audio-target',
+    parentId: null,
+    x: 0,
+    y: 0,
+    radius: 56,
+  };
+  const hwIn = {
+    ...starter.loops[0],
+    id: 'hw-in',
+    name: 'Audio In',
+    kind: 'audioInput' as const,
+    parentId: null,
+    parentPointIndex: null,
+    x: -140,
+    y: 0,
+    radius: 64,
+    hardwareInput: { busId: 'bus-in-stereo-1', label: 'Stereo In', channels: 'stereo' as const, liveEnabled: true },
+  };
+
+  // Start target playing first, then bring armed source nearby
+  engine.setLoops([audioLoop]);
+  engine.startRoot(audioLoop.id);
+  assert.equal(engine.getRuntime(audioLoop.id).isRootPlaying, true);
+  assert.equal(engine.getRuntime(audioLoop.id).isReceivingInput, false);
+
+  // Armed source arrives via proximity -> loop enters recording state & stops playback
+  engine.setLoops([audioLoop, hwIn]);
+  assert.equal(engine.getRuntime(audioLoop.id).isReceivingInput, true);
+  assert.equal(engine.getRuntime(audioLoop.id).isRootPlaying, false);
+  assert.equal(engine.getRuntime(audioLoop.id).isAuditioning, false);
+  assert.equal(engine.toggleRoot(audioLoop.id), false, 'toggleRoot must be ignored while recording');
+
+  // Move source out of proximity -> immediately clears recording AND playback flags (ready for single Play click)
+  engine.setLoops([audioLoop, { ...hwIn, x: -700 }]);
+  assert.equal(engine.getRuntime(audioLoop.id).isReceivingInput, false);
+  assert.equal(engine.getRuntime(audioLoop.id).isRootPlaying, false);
+  assert.equal(engine.getRuntime(audioLoop.id).isAuditioning, false);
+  assert.equal(engine.getPlayingRootIds().includes(audioLoop.id), false);
+
+  // Single toggleRoot click MUST start playing immediately
+  assert.equal(engine.toggleRoot(audioLoop.id), true);
+  assert.equal(engine.getRuntime(audioLoop.id).isRootPlaying, true);
+});
+

@@ -90,6 +90,14 @@ describe('proximityMath routing & beams', () => {
     const midBeam = computeProximityBeams([loopA, mid])[0];
     assert.ok(nearBeam.proximity > midBeam.proximity);
     assert.ok(nearBeam.effectiveGain > midBeam.effectiveGain);
+
+    // Comfort zone plateau: edge distance <= PROXIMITY_FULL_EDGE_DIST gives exact 100% proximity & gain transfer
+    const fullLoopA = makeAudioLoop('full-a', 0, 0, 50, 1);
+    const fullLoopB = makeAudioLoop('full-b', 148, 0, 50, 1); // edgeDist = 48 (not touching!)
+    assert.equal(computeEdgeDistance(fullLoopA, fullLoopB), 48);
+    const fullBeam = computeProximityBeams([fullLoopA, fullLoopB])[0];
+    assert.equal(fullBeam.proximity, 1);
+    assert.equal(fullBeam.effectiveGain, 1);
   });
 });
 

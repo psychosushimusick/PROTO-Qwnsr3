@@ -13,6 +13,8 @@ import type {
 } from '../types/loop';
 
 export const PROXIMITY_MAX_EDGE_DIST = 260;
+/** Edge-to-edge distance within which proximity reaches 100% without nodes touching or sticking. */
+export const PROXIMITY_FULL_EDGE_DIST = 108;
 
 export const MASTER_OUT_COLOR = '#ef9a47';   // warm copper-amber
 export const AUDIO_IN_COLOR = '#58d1b5';     // crisp seafoam-teal
@@ -137,14 +139,18 @@ export function computeEdgeDistance(
  * Computes all active proximity beams between compatible nodes.
  * A node automatically beams to ALL nearby compatible nodes (fan-out),
  * and a single FX or Master Out node receives ALL nearby compatible beams (mixing/fan-in).
- * Distance sets both connection state (beyond maxEdgeDist => disconnected) and intensity (0..1).
+ * Distance sets both connection state (beyond maxEdgeDist => disconnected) and intensity (0..1),
+ * reaching 100% cleanly within `fullEdgeDist` so nodes never need to touch or stick.
  */
 export function computeProximityBeams(
   nodes: LoopNode[],
   maxEdgeDist: number = PROXIMITY_MAX_EDGE_DIST,
+  fullEdgeDist: number = PROXIMITY_FULL_EDGE_DIST,
 ): ProximityBeam[] {
   if (nodes.length <= 1) return [];
   const safeRange = Math.max(10, maxEdgeDist);
+  const safeFull = Math.min(safeRange * 0.6, Math.max(0, fullEdgeDist));
+  const falloffSpan = Math.max(1, safeRange - safeFull);
   const beams: ProximityBeam[] = [];
 
   for (let i = 0; i < nodes.length; i++) {
@@ -160,7 +166,8 @@ export function computeProximityBeams(
       const distance = computeEdgeDistance(src, dst);
       if (distance >= safeRange) continue;
 
-      const proximity = clamp01(1 - distance / safeRange);
+      const proximity =
+        distance <= safeFull ? 1 : clamp01(1 - (distance - safeFull) / falloffSpan);
       const srcGain = clamp01(src.volume);
       const effectiveGain = clamp01(srcGain * proximity);
 
