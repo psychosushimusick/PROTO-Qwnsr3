@@ -190,6 +190,7 @@ export const CanvasLobby: React.FC<CanvasLobbyProps> = ({
             const rootCount = getRootLoops(canvas.loops).length;
             const audioCount = canvas.loops.filter((l) => l.kind === 'audio').length;
             const midiCount = canvas.loops.filter((l) => l.kind === 'midi').length;
+            const curveCount = canvas.loops.filter((l) => l.kind === 'curve').length;
             return (
               <article
                 key={canvas.id}
@@ -231,6 +232,12 @@ export const CanvasLobby: React.FC<CanvasLobbyProps> = ({
                       <>
                         <span aria-hidden="true">·</span>
                         <span className="text-[#c9a6f7]">{midiCount}m</span>
+                      </>
+                    )}
+                    {curveCount > 0 && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span className="text-[#f2a66d]">{curveCount}c</span>
                       </>
                     )}
                     <span aria-hidden="true">·</span>

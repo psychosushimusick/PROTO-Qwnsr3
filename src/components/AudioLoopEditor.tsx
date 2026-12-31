@@ -17,6 +17,7 @@ import {
   secondsToBeats,
 } from '../utils/loopMath';
 import { synthEngine } from '../audio/synthEngine';
+import { hardwareIoEngine } from '../audio/hardwareIoEngine';
 import { transportEngine } from '../engine/transportEngine';
 import { useHoverLabel } from './HoverLabelContext';
 
@@ -38,8 +39,9 @@ export const AudioLoopEditor: React.FC<AudioLoopEditorProps> = ({
   const waveCanvasRef = useRef<HTMLCanvasElement>(null);
   const playheadRef = useRef<HTMLDivElement>(null);
   const dragHandleRef = useRef<'start' | 'end' | null>(null);
-  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
-  const recordChunksRef = useRef<Blob[]>([]);
+  const audioStreamRef = useRef<MediaStream | null>(null);
+  const captureNodeRef = useRef<ScriptProcessorNode | null>(null);
+  const captureSourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
 
   const [isRecording, setIsRecording] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -75,7 +77,6 @@ export const AudioLoopEditor: React.FC<AudioLoopEditorProps> = ({
     void synthEngine.loadAudioAsset(folderName, audio.assetPath).then((buf) => {
       if (!active || !buf) return;
       if (audio.originalDurationSec <= 0 || !audio.waveformPeaks || audio.waveformPeaks.length === 0) {
-        // Defer peak extraction if already stored
         const data = buf.getChannelData(0);
         const bins = 96;
         const step = data.length / bins;
@@ -168,7 +169,7 @@ export const AudioLoopEditor: React.FC<AudioLoopEditorProps> = ({
       const el = playheadRef.current;
       if (el) {
         const rt = transportEngine.getRuntime(loop.id);
-        const active = rt.isRootPlaying || rt.isTriggeredRunning || rt.isAuditioning;
+        const active = (rt.isRootPlaying || rt.isTriggeredRunning || rt.isAuditioning) && !rt.isReceivingInput;
         if (active) {
           const p = rt.isAuditioning ? rt.auditionPhase : rt.phase;
           const pos = audio.trimStart + p * (audio.trimEnd - audio.trimStart);
@@ -183,6 +184,25 @@ export const AudioLoopEditor: React.FC<AudioLoopEditorProps> = ({
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
   }, [loop.id, audio.trimStart, audio.trimEnd]);
+
+  // Cleanup any live mic stream if unmounted while listening
+  useEffect(() => {
+    return () => {
+      if (captureNodeRef.current) {
+        captureNodeRef.current.disconnect();
+        captureNodeRef.current = null;
+      }
+      if (captureSourceRef.current) {
+        captureSourceRef.current.disconnect();
+        captureSourceRef.current = null;
+      }
+      if (audioStreamRef.current) {
+        audioStreamRef.current.getTracks().forEach((t) => t.stop());
+        audioStreamRef.current = null;
+        transportEngine.endExternalInput(loop.id);
+      }
+    };
+  }, [loop.id]);
 
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -217,55 +237,62 @@ export const AudioLoopEditor: React.FC<AudioLoopEditorProps> = ({
     }
   };
 
+  /**
+   * Retrospective audio input capture:
+   * Keeps accepting audio into a rolling ring buffer sized to this loop's duration.
+   * When stopped, the exact trailing loop-duration segment is saved & committed.
+   */
   const handleToggleRecord = async () => {
     if (isRecording) {
-      mediaRecorderRef.current?.stop();
+      if (captureNodeRef.current) {
+        captureNodeRef.current.disconnect();
+        captureNodeRef.current = null;
+      }
+      if (captureSourceRef.current) {
+        captureSourceRef.current.disconnect();
+        captureSourceRef.current = null;
+      }
+      if (audioStreamRef.current) {
+        audioStreamRef.current.getTracks().forEach((t) => t.stop());
+        audioStreamRef.current = null;
+      }
       setIsRecording(false);
+      transportEngine.endExternalInput(loop.id);
       return;
     }
+
     setErrorMsg(null);
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      const recorder = new MediaRecorder(stream);
-      recordChunksRef.current = [];
-      recorder.ondataavailable = (ev) => {
-        if (ev.data.size > 0) recordChunksRef.current.push(ev.data);
+      const ctx = synthEngine.ensureContext();
+      if (!ctx) {
+        setErrorMsg('Audio context unavailable');
+        return;
+      }
+      const selectedDeviceId = hardwareIoEngine.resolveInputDeviceId(loop.audioInputBusId);
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: selectedDeviceId ? { deviceId: { exact: selectedDeviceId } } : true,
+      });
+      const source = ctx.createMediaStreamSource(stream);
+      const processor = ctx.createScriptProcessor(2048, 1, 1);
+
+      transportEngine.beginExternalInput(loop.id, ctx.sampleRate);
+
+      processor.onaudioprocess = (ev) => {
+        const input = ev.inputBuffer.getChannelData(0);
+        // Copy chunk so ring buffer holds immutable samples
+        transportEngine.pushExternalAudioChunk(loop.id, new Float32Array(input), ctx.sampleRate);
       };
-      recorder.onstop = () => {
-        stream.getTracks().forEach((t) => t.stop());
-        const blob = new Blob(recordChunksRef.current, { type: recorder.mimeType || 'audio/webm' });
-        const ext = blob.type.includes('ogg') ? 'ogg' : 'webm';
-        const fileName = `rec-${Date.now().toString(36)}.${ext}`;
-        setBusy(true);
-        void synthEngine
-          .importAudioBlob(folderName, 'recordings', fileName, blob)
-          .then((imported) => {
-            const durSec = clampDurationSeconds(imported.originalDurationSec);
-            onUpdateLoop(loop.id, {
-              durationMode: 'time',
-              durationSeconds: durSec,
-              durationBeats: Number(secondsToBeats(durSec, bpm).toFixed(4)),
-              muteSound: false,
-              audio: {
-                ...audio,
-                assetPath: imported.assetPath,
-                fileName: imported.fileName,
-                originalDurationSec: imported.originalDurationSec,
-                trimStart: 0,
-                trimEnd: 1,
-                reverse: false,
-                stretchRatio: 1,
-                waveformPeaks: imported.waveformPeaks,
-              },
-            });
-          })
-          .catch((err) => {
-            setErrorMsg(err instanceof Error ? err.message : 'Recording save failed');
-          })
-          .finally(() => setBusy(false));
-      };
-      mediaRecorderRef.current = recorder;
-      recorder.start();
+
+      source.connect(processor);
+      // Connect to destination with silent output so onaudioprocess fires without feedback howl
+      const silentGain = ctx.createGain();
+      silentGain.gain.value = 0;
+      processor.connect(silentGain);
+      silentGain.connect(ctx.destination);
+
+      audioStreamRef.current = stream;
+      captureSourceRef.current = source;
+      captureNodeRef.current = processor;
       setIsRecording(true);
     } catch {
       setErrorMsg('Microphone unavailable');

@@ -1,6 +1,9 @@
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml';
 import type {
   AudioLoopData,
+  CurvePoint,
+  DataConnection,
+  DataSignalType,
   DurationMode,
   LoopKind,
   LoopMode,
@@ -10,13 +13,21 @@ import type {
   MidiWaveType,
   StudioCanvas,
 } from '../types/loop';
-import { getNodeVisualColor, clampDivisions, clampDurationBeats } from './loopMath';
+import {
+  clampDivisions,
+  clampDurationBeats,
+  createDefaultCurveData,
+  getNodeVisualColor,
+  normalizeCurvePoints,
+  normalizeLoopKind,
+} from './loopMath';
 
 export interface YamlLoopNode {
   id: string;
   name: string;
   kind: LoopKind;
   mode: LoopMode;
+  retriggerOnTrigger?: boolean;
   parentPointIndex?: number;
   position: { x: number; y: number };
   radius: number;
@@ -29,6 +40,10 @@ export interface YamlLoopNode {
   activePoints: boolean[];
   muteSound: boolean;
   volume: number;
+  audioInputBusId?: string | null;
+  audioOutputBusId?: string | null;
+  midiInputDeviceId?: string | null;
+  midiOutputDeviceId?: string | null;
   audio?: {
     assetPath: string | null;
     fileName: string | null;
@@ -51,6 +66,9 @@ export interface YamlLoopNode {
     lengthBeats: number;
     notes: MidiNoteEvent[];
   };
+  curve?: {
+    points: CurvePoint[];
+  };
   children?: YamlLoopNode[];
 }
 
@@ -62,6 +80,7 @@ export interface YamlCanvasFile {
   masterVolume: number;
   updatedAt: number;
   loops: YamlLoopNode[];
+  dataConnections?: DataConnection[];
 }
 
 function buildTreeNode(loop: LoopNode, childrenMap: Map<string, LoopNode[]>): YamlLoopNode {
@@ -70,6 +89,7 @@ function buildTreeNode(loop: LoopNode, childrenMap: Map<string, LoopNode[]>): Ya
     name: loop.name,
     kind: loop.kind,
     mode: loop.mode,
+    retriggerOnTrigger: loop.retriggerOnTrigger !== false,
     ...(loop.parentId !== null && loop.parentPointIndex !== null
       ? { parentPointIndex: loop.parentPointIndex }
       : {}),
@@ -87,6 +107,10 @@ function buildTreeNode(loop: LoopNode, childrenMap: Map<string, LoopNode[]>): Ya
     activePoints: loop.activePoints.map(Boolean),
     muteSound: loop.muteSound,
     volume: Number(loop.volume.toFixed(3)),
+    ...(loop.audioInputBusId ? { audioInputBusId: loop.audioInputBusId } : {}),
+    ...(loop.audioOutputBusId ? { audioOutputBusId: loop.audioOutputBusId } : {}),
+    ...(loop.midiInputDeviceId ? { midiInputDeviceId: loop.midiInputDeviceId } : {}),
+    ...(loop.midiOutputDeviceId ? { midiOutputDeviceId: loop.midiOutputDeviceId } : {}),
   };
 
   if (loop.kind === 'audio' && loop.audio) {
@@ -123,6 +147,12 @@ function buildTreeNode(loop: LoopNode, childrenMap: Map<string, LoopNode[]>): Ya
     };
   }
 
+  if (loop.kind === 'curve' && loop.curve) {
+    node.curve = {
+      points: normalizeCurvePoints(loop.curve.points),
+    };
+  }
+
   const children = childrenMap.get(loop.id) ?? [];
   if (children.length > 0) {
     node.children = children
@@ -136,7 +166,8 @@ function buildTreeNode(loop: LoopNode, childrenMap: Map<string, LoopNode[]>): Ya
 
 /**
  * Converts a StudioCanvas (flat LoopNode[]) into a nested YAML document where
- * `children:` directly reflects the hierarchy of nodes on the canvas.
+ * `children:` directly reflects the hierarchy of nodes on the canvas and
+ * `dataConnections:` stores central I/O patch cables.
  */
 export function canvasToYamlObject(canvas: StudioCanvas): YamlCanvasFile {
   const childrenMap = new Map<string, LoopNode[]>();
@@ -153,6 +184,10 @@ export function canvasToYamlObject(canvas: StudioCanvas): YamlCanvasFile {
     }
   }
 
+  const validConnections = (canvas.dataConnections ?? []).filter(
+    (conn) => validIds.has(conn.fromLoopId) && validIds.has(conn.toLoopId) && conn.fromLoopId !== conn.toLoopId,
+  );
+
   return {
     schema: 'qwnsr/1',
     id: canvas.id,
@@ -161,6 +196,7 @@ export function canvasToYamlObject(canvas: StudioCanvas): YamlCanvasFile {
     masterVolume: Number(canvas.masterVolume.toFixed(3)),
     updatedAt: canvas.updatedAt,
     loops: roots.map((r) => buildTreeNode(r, childrenMap)),
+    ...(validConnections.length > 0 ? { dataConnections: validConnections } : {}),
   };
 }
 
@@ -180,8 +216,7 @@ function flattenYamlNode(
 ) {
   const index = idxRef.value++;
   const mode: LoopMode = node.mode === 'waiting' ? 'waiting' : 'continuous';
-  const kind: LoopKind =
-    node.kind === 'audio' || node.kind === 'midi' ? node.kind : 'loop';
+  const kind: LoopKind = normalizeLoopKind(node.kind);
   const numPoints = clampDivisions(node.divisions ?? 8);
   const activePoints = Array.from({ length: numPoints }, (_, i) => Boolean(node.activePoints?.[i]));
   const durationMode: DurationMode =
@@ -204,6 +239,7 @@ function flattenYamlNode(
     parentPointIndex: parentId !== null && typeof node.parentPointIndex === 'number' ? node.parentPointIndex : null,
     kind,
     mode,
+    retriggerOnTrigger: typeof node.retriggerOnTrigger === 'boolean' ? node.retriggerOnTrigger : true,
     numPoints,
     activePoints,
     durationMode,
@@ -212,6 +248,18 @@ function flattenYamlNode(
     muteSound: Boolean(node.muteSound),
     volume: typeof node.volume === 'number' ? Math.max(0, Math.min(1, node.volume)) : 0.78,
     color: getNodeVisualColor(mode, kind),
+    ...(typeof node.audioInputBusId === 'string' && node.audioInputBusId.trim()
+      ? { audioInputBusId: node.audioInputBusId }
+      : {}),
+    ...(typeof node.audioOutputBusId === 'string' && node.audioOutputBusId.trim()
+      ? { audioOutputBusId: node.audioOutputBusId }
+      : {}),
+    ...(typeof node.midiInputDeviceId === 'string' && node.midiInputDeviceId.trim()
+      ? { midiInputDeviceId: node.midiInputDeviceId }
+      : {}),
+    ...(typeof node.midiOutputDeviceId === 'string' && node.midiOutputDeviceId.trim()
+      ? { midiOutputDeviceId: node.midiOutputDeviceId }
+      : {}),
   };
 
   if (kind === 'audio' && node.audio) {
@@ -258,6 +306,14 @@ function flattenYamlNode(
     loop.midi = midi;
   }
 
+  if (kind === 'curve') {
+    loop.curve = {
+      points: Array.isArray(node.curve?.points)
+        ? normalizeCurvePoints(node.curve.points)
+        : createDefaultCurveData().points,
+    };
+  }
+
   out.push(loop);
 
   if (Array.isArray(node.children)) {
@@ -267,6 +323,10 @@ function flattenYamlNode(
       }
     }
   }
+}
+
+function isDataSignalType(val: unknown): val is DataSignalType {
+  return val === 'audio' || val === 'midi' || val === 'curve';
 }
 
 /**
@@ -288,6 +348,30 @@ export function deserializeCanvasFromYaml(yamlText: string, folderName: string):
     }
   }
 
+  const validIds = new Set(loops.map((l) => l.id));
+  const dataConnections: DataConnection[] = [];
+  if (Array.isArray(doc.dataConnections)) {
+    for (let i = 0; i < doc.dataConnections.length; i++) {
+      const c = doc.dataConnections[i];
+      if (
+        c &&
+        typeof c.fromLoopId === 'string' &&
+        typeof c.toLoopId === 'string' &&
+        c.fromLoopId !== c.toLoopId &&
+        validIds.has(c.fromLoopId) &&
+        validIds.has(c.toLoopId) &&
+        isDataSignalType(c.dataType)
+      ) {
+        dataConnections.push({
+          id: typeof c.id === 'string' && c.id.trim() ? c.id : `dc-${i}`,
+          fromLoopId: c.fromLoopId,
+          toLoopId: c.toLoopId,
+          dataType: c.dataType,
+        });
+      }
+    }
+  }
+
   return {
     id: typeof doc.id === 'string' && doc.id.trim() ? doc.id : folderName,
     folderName,
@@ -299,5 +383,6 @@ export function deserializeCanvasFromYaml(yamlText: string, folderName: string):
         : 0.72,
     updatedAt: typeof doc.updatedAt === 'number' ? doc.updatedAt : Date.now(),
     loops,
+    dataConnections,
   };
 }

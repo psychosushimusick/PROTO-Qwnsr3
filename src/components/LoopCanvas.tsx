@@ -16,9 +16,14 @@ import {
   Maximize2,
   AudioWaveform,
   Music,
+  Circle,
+  Spline,
 } from 'lucide-react';
 import type {
   CameraState,
+  DataCableDragState,
+  DataConnection,
+  DataHandleHit,
   DragSpawnState,
   LoopKind,
   LoopMode,
@@ -27,6 +32,7 @@ import type {
 } from '../types/loop';
 import {
   CHILD_SCALE_RATIO,
+  CURVE_COLOR,
   TWO_PI,
   WAITING_COLOR,
   WAITING_OUTER_RAIL_FACTOR,
@@ -35,6 +41,7 @@ import {
   formatDurationCompact,
   formatZoomPercent,
   getAncestorChain,
+  getDataHandleWorldPosition,
   getEffectiveDurationBeats,
   getEffectiveDurationSeconds,
   getNearestPointIndex,
@@ -42,6 +49,7 @@ import {
   getNodeVisualColor,
   getPointAngle,
   getPointWorldPosition,
+  isDataLoopKind,
   screenToWorld,
   worldToScreen,
   zoomAtScreenPoint,
@@ -53,10 +61,12 @@ interface LoopCanvasProps {
   canvasId: string;
   bpm: number;
   loops: LoopNode[];
+  dataConnections: DataConnection[];
   selectedLoopIds: string[];
   playingRootIds: string[];
   auditioningIds: string[];
   waitingLoopIds: string[];
+  receivingInputIds: string[];
   focusRequest: { loopId: string; nonce: number } | null;
   resetViewNonce: number;
   zoomCommand: { factor: number; nonce: number } | null;
@@ -69,6 +79,10 @@ interface LoopCanvasProps {
   onToggleLoopMode: (loopId: string) => void;
   onMoveSelectedLoops: (loopIds: string[], dx: number, dy: number) => void;
   onDeleteLoop: (loopId: string) => void;
+  onAddDataConnection: (fromLoopId: string, toLoopId: string) => void;
+  onRemoveDataConnection: (connectionId: string) => void;
+  onNodeClick?: (loopId: string) => void;
+  onEmptyCanvasClick?: () => void;
   onTransportReadout?: (beats: number, seconds: number) => void;
 }
 
@@ -134,10 +148,12 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
   canvasId,
   bpm,
   loops,
+  dataConnections,
   selectedLoopIds,
   playingRootIds,
   auditioningIds,
   waitingLoopIds,
+  receivingInputIds,
   focusRequest,
   resetViewNonce,
   zoomCommand,
@@ -150,6 +166,10 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
   onToggleLoopMode,
   onMoveSelectedLoops,
   onDeleteLoop,
+  onAddDataConnection,
+  onRemoveDataConnection,
+  onNodeClick,
+  onEmptyCanvasClick,
   onTransportReadout,
 }) => {
   const { setLabel, bindHover } = useHoverLabel();
@@ -164,6 +184,7 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
   const lastFittedCanvasIdRef = useRef<string | null>(null);
 
   const loopsRef = useRef<LoopNode[]>(loops);
+  const dataConnectionsRef = useRef<DataConnection[]>(dataConnections);
   const selectedIdsRef = useRef<string[]>(selectedLoopIds);
   const onSelectRef = useRef(onSelectLoops);
   const onTogglePointRef = useRef(onTogglePoint);
@@ -171,9 +192,14 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
   const onSpawnRootRef = useRef(onSpawnRootLoopAtCoords);
   const onMoveSelectedLoopsRef = useRef(onMoveSelectedLoops);
   const onDeleteRef = useRef(onDeleteLoop);
+  const onAddDataConnRef = useRef(onAddDataConnection);
+  const onRemoveDataConnRef = useRef(onRemoveDataConnection);
+  const onNodeClickRef = useRef(onNodeClick);
+  const onEmptyCanvasClickRef = useRef(onEmptyCanvasClick);
   const onTransportRef = useRef(onTransportReadout);
 
   loopsRef.current = loops;
+  dataConnectionsRef.current = dataConnections;
   selectedIdsRef.current = selectedLoopIds;
   onSelectRef.current = onSelectLoops;
   onTogglePointRef.current = onTogglePoint;
@@ -181,6 +207,10 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
   onSpawnRootRef.current = onSpawnRootLoopAtCoords;
   onMoveSelectedLoopsRef.current = onMoveSelectedLoops;
   onDeleteRef.current = onDeleteLoop;
+  onAddDataConnRef.current = onAddDataConnection;
+  onRemoveDataConnRef.current = onRemoveDataConnection;
+  onNodeClickRef.current = onNodeClick;
+  onEmptyCanvasClickRef.current = onEmptyCanvasClick;
   onTransportRef.current = onTransportReadout;
 
   const [zoomLabel, setZoomLabel] = useState('100%');
@@ -190,9 +220,11 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
   const [selectionBoxState, setSelectionBoxState] = useState<{ startX: number; startY: number; currentX: number; currentY: number } | null>(null);
 
   const dragSpawnRef = useRef<DragSpawnState | null>(null);
+  const dragDataCableRef = useRef<DataCableDragState | null>(null);
   const panDragRef = useRef<{ startX: number; startY: number; camX: number; camY: number; moved: boolean } | null>(null);
-  const moveLoopRef = useRef<{ startX: number; startY: number; initialWorldX: number; initialWorldY: number; moved: boolean } | null>(null);
+  const moveLoopRef = useRef<{ startX: number; startY: number; initialWorldX: number; initialWorldY: number; moved: boolean; loopId?: string } | null>(null);
   const hoverHandleRef = useRef<{ loopId: string; pointIndex: number } | null>(null);
+  const hoverDataHandleRef = useRef<{ loopId: string; port: 'in' | 'out' } | null>(null);
   const hoverLoopIdRef = useRef<string | null>(null);
   const lastCanvasHoverTextRef = useRef<string | null>(null);
   const pinchRef = useRef<{ dist: number; midX: number; midY: number } | null>(null);
@@ -323,6 +355,53 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
     };
   }, []);
 
+  /**
+   * Hit-testing for central data Input (left) & Output (right) handles on data loops (audio, midi, curve).
+   */
+  const hitTestDataHandle = useCallback((sx: number, sy: number): DataHandleHit | null => {
+    const cam = cameraRef.current;
+    const { width, height } = sizeRef.current;
+    const list = loopsRef.current;
+    let best: (DataHandleHit & { dist: number }) | null = null;
+
+    for (let idx = list.length - 1; idx >= 0; idx--) {
+      const loop = list[idx];
+      if (!isDataLoopKind(loop.kind)) continue;
+      const sR = loop.radius * cam.zoom;
+      if (sR < 32 || sR > Math.max(width, height) * 4) continue;
+      const hitRadius = Math.max(10, Math.min(16, sR * 0.14));
+
+      for (const port of ['in', 'out'] as const) {
+        const wp = getDataHandleWorldPosition(loop, port);
+        const sp = worldToScreen(wp.x, wp.y, cam, width, height);
+        const dist = Math.hypot(sx - sp.x, sy - sp.y);
+        if (dist <= hitRadius && (!best || dist < best.dist)) {
+          best = {
+            loopId: loop.id,
+            port,
+            dataType: loop.kind,
+            worldX: wp.x,
+            worldY: wp.y,
+            screenX: sp.x,
+            screenY: sp.y,
+            dist,
+          };
+        }
+      }
+    }
+
+    if (!best) return null;
+    return {
+      loopId: best.loopId,
+      port: best.port,
+      dataType: best.dataType,
+      worldX: best.worldX,
+      worldY: best.worldY,
+      screenX: best.screenX,
+      screenY: best.screenY,
+    };
+  }, []);
+
   const hitTestLoopBody = useCallback((sx: number, sy: number): LoopNode | null => {
     const cam = cameraRef.current;
     const { width, height } = sizeRef.current;
@@ -404,7 +483,28 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
       return;
     }
 
-    // 1. Snapped rim subdivision point -> drag to branch, click to toggle
+    // 1. Central Data Output handle -> drag to patch a data cable into another loop's Input handle
+    const dataHandle = hitTestDataHandle(x, y);
+    if (dataHandle) {
+      e.preventDefault();
+      if (!selectedIdsRef.current.includes(dataHandle.loopId)) {
+        onSelectRef.current([dataHandle.loopId]);
+      }
+      if (dataHandle.port === 'out') {
+        dragDataCableRef.current = {
+          fromLoopId: dataHandle.loopId,
+          dataType: dataHandle.dataType,
+          startScreenX: dataHandle.screenX,
+          startScreenY: dataHandle.screenY,
+          currentScreenX: x,
+          currentScreenY: y,
+        };
+        setCursorStyle('crosshair');
+        return;
+      }
+    }
+
+    // 2. Snapped rim subdivision point -> drag to branch, click to toggle
     const handle = hitTestPointHandle(x, y);
     if (handle) {
       e.preventDefault();
@@ -447,6 +547,7 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
         initialWorldX: wp.x,
         initialWorldY: wp.y,
         moved: false,
+        loopId: loop.id,
       };
       setCursorStyle('move');
       return;
@@ -512,6 +613,18 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
         return;
       }
 
+      if (dragDataCableRef.current) {
+        dragDataCableRef.current.currentScreenX = x;
+        dragDataCableRef.current.currentScreenY = y;
+        const hovered = hitTestDataHandle(x, y);
+        hoverDataHandleRef.current =
+          hovered && hovered.port === 'in' && hovered.loopId !== dragDataCableRef.current.fromLoopId
+            ? { loopId: hovered.loopId, port: 'in' }
+            : null;
+        setCursorStyle('crosshair');
+        return;
+      }
+
       if (dragSpawnRef.current) {
         const ds = dragSpawnRef.current;
         ds.currentScreenX = x;
@@ -559,6 +672,7 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
       const rect = wrapper.getBoundingClientRect();
       if (e.clientX < rect.left || e.clientX > rect.right || e.clientY < rect.top || e.clientY > rect.bottom) {
         hoverHandleRef.current = null;
+        hoverDataHandleRef.current = null;
         hoverLoopIdRef.current = null;
         if (lastCanvasHoverTextRef.current !== null) {
           lastCanvasHoverTextRef.current = null;
@@ -566,6 +680,27 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
         }
         return;
       }
+
+      const dh = hitTestDataHandle(x, y);
+      if (dh) {
+        hoverDataHandleRef.current = { loopId: dh.loopId, port: dh.port };
+        hoverHandleRef.current = null;
+        hoverLoopIdRef.current = dh.loopId;
+        setCursorStyle('crosshair');
+        const loop = loopsRef.current.find((l) => l.id === dh.loopId);
+        if (loop) {
+          const info =
+            dh.port === 'in'
+              ? `${loop.name} · ${dh.dataType} input`
+              : `${loop.name} · ${dh.dataType} output (drag to patch)`;
+          if (lastCanvasHoverTextRef.current !== info) {
+            lastCanvasHoverTextRef.current = info;
+            setLabel(info);
+          }
+        }
+        return;
+      }
+      hoverDataHandleRef.current = null;
 
       const handle = hitTestPointHandle(x, y);
       if (handle) {
@@ -607,6 +742,24 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
       activePointersRef.current.delete(e.pointerId);
       if (activePointersRef.current.size < 2) pinchRef.current = null;
 
+      if (dragDataCableRef.current) {
+        const dc = dragDataCableRef.current;
+        const { x, y } = getLocalCoords(e.clientX, e.clientY);
+        dragDataCableRef.current = null;
+        hoverDataHandleRef.current = null;
+        const dropHandle = hitTestDataHandle(x, y);
+        if (
+          dropHandle &&
+          dropHandle.port === 'in' &&
+          dropHandle.loopId !== dc.fromLoopId &&
+          dropHandle.dataType === dc.dataType
+        ) {
+          onAddDataConnRef.current(dc.fromLoopId, dropHandle.loopId);
+        }
+        setCursorStyle('grab');
+        return;
+      }
+
       if (dragSpawnRef.current) {
         const ds = dragSpawnRef.current;
         const { x, y } = getLocalCoords(e.clientX, e.clientY);
@@ -614,7 +767,7 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
         if (ds.movedEnough) {
           const { width, height } = sizeRef.current;
           const worldDrop = screenToWorld(x, y, cameraRef.current, width, height);
-          onSpawnRef.current(ds.parentId, ds.pointIndex, worldDrop.x, worldDrop.y, 'continuous');
+          onSpawnRef.current(ds.parentId, ds.pointIndex, worldDrop.x, worldDrop.y, 'continuous', 'empty');
         } else {
           onTogglePointRef.current(ds.parentId, ds.pointIndex);
         }
@@ -644,14 +797,24 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
           if (intersecting.length > 0) {
             onSelectRef.current(intersecting);
           }
+        } else {
+          // Single click on empty canvas
+          if (!e.shiftKey) {
+            onSelectRef.current([]);
+            onEmptyCanvasClickRef.current?.();
+          }
         }
         setCursorStyle('grab');
         return;
       }
 
       if (moveLoopRef.current) {
+        const ml = moveLoopRef.current;
         moveLoopRef.current = null;
         setCursorStyle('grab');
+        if (!ml.moved && ml.loopId) {
+          onNodeClickRef.current?.(ml.loopId);
+        }
         return;
       }
 
@@ -669,7 +832,7 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
       window.removeEventListener('pointerup', onWindowPointerUp);
       window.removeEventListener('pointercancel', onWindowPointerUp);
     };
-  }, [hitTestLoopBody, hitTestPointHandle, selectionBoxState, syncZoomReadout]);
+  }, [hitTestDataHandle, hitTestLoopBody, hitTestPointHandle, selectionBoxState, syncZoomReadout]);
 
   const handleDoubleClick = (e: React.MouseEvent<HTMLDivElement>) => {
     if ((e.target as HTMLElement).closest('button, [data-canvas-ui="true"]')) return;
@@ -824,6 +987,59 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
             ctx.setLineDash([6, 4]);
           }
           ctx.stroke();
+          ctx.restore();
+        }
+
+        // Data Connection Cables (connecting central Output handle -> central Input handle)
+        const nowSec = now / 1000;
+        for (const conn of dataConnectionsRef.current) {
+          const src = loopMap.get(conn.fromLoopId);
+          const dst = loopMap.get(conn.toLoopId);
+          if (!src || !dst) continue;
+          const outWp = getDataHandleWorldPosition(src, 'out');
+          const inWp = getDataHandleWorldPosition(dst, 'in');
+          const pOut = worldToScreen(outWp.x, outWp.y, cam, width, height);
+          const pIn = worldToScreen(inWp.x, inWp.y, cam, width, height);
+          const dx = Math.max(48, Math.abs(pIn.x - pOut.x) * 0.52);
+          const c1x = pOut.x + dx;
+          const c1y = pOut.y;
+          const c2x = pIn.x - dx;
+          const c2y = pIn.y;
+
+          const srcRt = transportEngine.getRuntime(src.id);
+          const isLive = srcRt.isOutputActive;
+          const cableColor = getNodeVisualColor('continuous', conn.dataType);
+
+          ctx.save();
+          // Outer soft glow when live signal flows
+          if (isLive) {
+            ctx.beginPath();
+            ctx.moveTo(pOut.x, pOut.y);
+            ctx.bezierCurveTo(c1x, c1y, c2x, c2y, pIn.x, pIn.y);
+            ctx.strokeStyle = cableColor;
+            ctx.globalAlpha = 0.25;
+            ctx.lineWidth = 7;
+            ctx.stroke();
+          }
+
+          ctx.beginPath();
+          ctx.moveTo(pOut.x, pOut.y);
+          ctx.bezierCurveTo(c1x, c1y, c2x, c2y, pIn.x, pIn.y);
+          ctx.strokeStyle = cableColor;
+          ctx.globalAlpha = isLive ? 0.96 : 0.62;
+          ctx.lineWidth = isLive ? 2.8 : 2.1;
+          ctx.stroke();
+
+          // Animated flow bead along active data cable
+          if (isLive) {
+            const t = (nowSec * 1.1) % 1;
+            const bead = sampleCubicBezier(t, pOut.x, pOut.y, c1x, c1y, c2x, c2y, pIn.x, pIn.y);
+            ctx.beginPath();
+            ctx.arc(bead.x, bead.y, 4.2, 0, TWO_PI);
+            ctx.fillStyle = '#ffffff';
+            ctx.globalAlpha = 0.95;
+            ctx.fill();
+          }
           ctx.restore();
         }
 
@@ -989,6 +1205,58 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
             ctx.restore();
           }
 
+          // Unique visual ring interior for CURVE loops: normalized [0,1] XY plot preview
+          // Sized cleanly inside the span between central In (left) & Out (right) socket handles
+          if (loop.kind === 'curve' && sR >= 32 && sR < Math.max(width, height) * 2.5) {
+            const boxW = sR * 0.76;
+            const boxH = sR * 0.5;
+            const bx = center.x - boxW / 2;
+            const by = center.y - boxH / 2;
+            const pts = loop.curve?.points ?? [];
+            ctx.save();
+            ctx.fillStyle = 'rgba(20, 18, 15, 0.35)';
+            ctx.fillRect(bx, by, boxW, boxH);
+            ctx.strokeStyle = 'rgba(242, 166, 109, 0.28)';
+            ctx.lineWidth = 1;
+            ctx.strokeRect(bx, by, boxW, boxH);
+
+            // Subtle 0.5 midpoint axes
+            ctx.beginPath();
+            ctx.moveTo(bx, by + boxH / 2);
+            ctx.lineTo(bx + boxW, by + boxH / 2);
+            ctx.moveTo(bx + boxW / 2, by);
+            ctx.lineTo(bx + boxW / 2, by + boxH);
+            ctx.strokeStyle = 'rgba(242, 166, 109, 0.12)';
+            ctx.stroke();
+
+            if (pts.length > 0) {
+              ctx.beginPath();
+              pts.forEach((p, idx) => {
+                const px = bx + p.x * boxW;
+                const py = by + (1 - p.y) * boxH;
+                if (idx === 0) ctx.moveTo(px, py);
+                else ctx.lineTo(px, py);
+              });
+              ctx.strokeStyle = CURVE_COLOR;
+              ctx.globalAlpha = rt.isReceivingInput ? 0.45 : 0.92;
+              ctx.lineWidth = Math.max(1.4, Math.min(2.4, sR * 0.024));
+              ctx.lineJoin = 'round';
+              ctx.stroke();
+            }
+
+            if (rt.currentCurveValue !== null) {
+              const phaseX = rt.isReceivingInput ? 1 : rt.isAuditioning ? rt.auditionPhase : rt.phase;
+              const dx = bx + phaseX * boxW;
+              const dy = by + (1 - rt.currentCurveValue) * boxH;
+              ctx.beginPath();
+              ctx.arc(dx, dy, Math.max(2.6, Math.min(4.2, sR * 0.045)), 0, TWO_PI);
+              ctx.fillStyle = '#fff3e6';
+              ctx.globalAlpha = 1;
+              ctx.fill();
+            }
+            ctx.restore();
+          }
+
           // Active playhead sweep
           const showGlobalSweep =
             (isRoot && rt.isRootPlaying) || (!isRoot && (rt.isTriggeredRunning || rt.isWaiting));
@@ -1127,6 +1395,56 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
               }
             }
           }
+
+          // Central Data Input (left) & Output (right) handles for data loops (audio, midi, curve)
+          if (isDataLoopKind(loop.kind) && sR >= 32 && sR < Math.max(width, height) * 2.5) {
+            const handleR = Math.max(4.5, Math.min(7.5, sR * 0.095));
+            for (const port of ['in', 'out'] as const) {
+              const wp = getDataHandleWorldPosition(loop, port);
+              const sp = worldToScreen(wp.x, wp.y, cam, width, height);
+              const isPortHovered =
+                hoverDataHandleRef.current?.loopId === loop.id &&
+                hoverDataHandleRef.current?.port === port;
+              const isCompatibleDrop =
+                dragDataCableRef.current &&
+                port === 'in' &&
+                dragDataCableRef.current.fromLoopId !== loop.id &&
+                dragDataCableRef.current.dataType === loop.kind;
+              const isLivePort =
+                port === 'in' ? rt.isReceivingInput || rt.incomingPulse > 0.1 : rt.isOutputActive || rt.outgoingPulse > 0.1;
+
+              ctx.save();
+              if (isLivePort || isCompatibleDrop || isPortHovered) {
+                ctx.beginPath();
+                ctx.arc(sp.x, sp.y, handleR + 4.5, 0, TWO_PI);
+                ctx.fillStyle = isCompatibleDrop ? '#ffffff' : nodeColor;
+                ctx.globalAlpha = isCompatibleDrop ? 0.35 : 0.25;
+                ctx.fill();
+              }
+
+              ctx.beginPath();
+              ctx.arc(sp.x, sp.y, isPortHovered || isCompatibleDrop ? handleR + 1.2 : handleR, 0, TWO_PI);
+              ctx.fillStyle = isLivePort ? nodeColor : '#151b14';
+              ctx.strokeStyle = isCompatibleDrop || isPortHovered ? '#ffffff' : nodeColor;
+              ctx.lineWidth = isPortHovered || isCompatibleDrop ? 2 : 1.6;
+              ctx.globalAlpha = 1;
+              ctx.fill();
+              ctx.stroke();
+
+              // Crisp tiny chevron glyph indicating direction (▶ inward on left, ▶ outward on right)
+              const chev = handleR * 0.42;
+              ctx.beginPath();
+              ctx.moveTo(sp.x - chev * 0.6, sp.y - chev);
+              ctx.lineTo(sp.x + chev * 0.8, sp.y);
+              ctx.lineTo(sp.x - chev * 0.6, sp.y + chev);
+              ctx.strokeStyle = isLivePort ? '#121811' : nodeColor;
+              ctx.lineWidth = 1.4;
+              ctx.lineCap = 'round';
+              ctx.lineJoin = 'round';
+              ctx.stroke();
+              ctx.restore();
+            }
+          }
           ctx.restore();
 
           const btn = buttonRefs.current.get(loop.id);
@@ -1193,6 +1511,29 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
             ctx.fillText(`Branch at div ${ds.pointIndex + 1}/${parent.numPoints}`, ex, ey + ghostR + 18);
             ctx.restore();
           }
+        }
+
+        // Drag data cable preview
+        if (dragDataCableRef.current) {
+          const dc = dragDataCableRef.current;
+          const dx = Math.max(40, Math.abs(dc.currentScreenX - dc.startScreenX) * 0.5);
+          const cableColor = getNodeVisualColor('continuous', dc.dataType);
+          ctx.save();
+          ctx.beginPath();
+          ctx.moveTo(dc.startScreenX, dc.startScreenY);
+          ctx.bezierCurveTo(
+            dc.startScreenX + dx,
+            dc.startScreenY,
+            dc.currentScreenX - dx,
+            dc.currentScreenY,
+            dc.currentScreenX,
+            dc.currentScreenY,
+          );
+          ctx.strokeStyle = cableColor;
+          ctx.lineWidth = 2.4;
+          ctx.setLineDash([7, 5]);
+          ctx.stroke();
+          ctx.restore();
         }
 
         // Selection Box (Marquee)
@@ -1346,11 +1687,13 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
       {loops.map((loop) => {
         const isSelected = selectedLoopIds.includes(loop.id);
         const isWaitingNow = waitingLoopIds.includes(loop.id);
+        const isReceivingNow = receivingInputIds.includes(loop.id);
         const durText = formatDurationCompact(
           getEffectiveDurationBeats(loop, bpm),
           loop.durationMode,
           getEffectiveDurationSeconds(loop, bpm),
         );
+        const nodeColor = getNodeVisualColor(loop.mode, loop.kind);
         return (
           <div
             key={`lbl-${loop.id}`}
@@ -1364,13 +1707,17 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
             <span
               className="font-mono text-[10px] tracking-[0.08em]"
               style={{
-                color: isWaitingNow ? '#f0c96d' : isSelected ? '#f1f6ea' : '#cfd8c8',
+                color: isReceivingNow ? nodeColor : isWaitingNow ? '#f0c96d' : isSelected ? '#f1f6ea' : '#cfd8c8',
                 textShadow: '0 1px 4px rgba(10, 14, 10, 0.96), 0 0 10px rgba(10, 14, 10, 0.92)',
               }}
             >
               {loop.name}
               <span className="ml-1.5 opacity-60">
-                {isWaitingNow ? 'waiting' : `${getNodeKindLabel(loop.kind, loop.mode)} · ${durText}`}
+                {isReceivingNow
+                  ? 'passthrough'
+                  : isWaitingNow
+                    ? 'waiting'
+                    : `${getNodeKindLabel(loop.kind, loop.mode)} · ${durText}`}
               </span>
             </span>
           </div>
@@ -1403,46 +1750,7 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
         </nav>
       )}
 
-      {/* Top-right zoom controls */}
-      <div
-        data-canvas-ui="true"
-        className="absolute top-3.5 right-4 z-30 flex items-center gap-1 bg-[#141914]/95 border border-[#2d362b] rounded-lg p-1"
-      >
-        <button
-          type="button"
-          onClick={() => handleZoomButton(0.68)}
-          aria-label="Zoom out"
-          {...bindHover('Zoom out')}
-          className="w-7 h-7 flex items-center justify-center rounded-md text-[#b2bda9] hover:text-[#b7ef70] hover:bg-[#222a20] transition-colors cursor-pointer"
-        >
-          <ZoomOut className="w-3.5 h-3.5" />
-        </button>
-        <span
-          data-testid="zoom-readout"
-          className="min-w-[56px] text-center font-mono text-[11px] tabular-nums text-[#dce6d3] px-1"
-        >
-          {zoomLabel}
-        </span>
-        <button
-          type="button"
-          onClick={() => handleZoomButton(1.48)}
-          aria-label="Zoom in"
-          {...bindHover('Zoom in')}
-          className="w-7 h-7 flex items-center justify-center rounded-md text-[#b2bda9] hover:text-[#b7ef70] hover:bg-[#222a20] transition-colors cursor-pointer"
-        >
-          <ZoomIn className="w-3.5 h-3.5" />
-        </button>
-        <div className="w-px h-4 bg-[#2c342a] mx-0.5" />
-        <button
-          type="button"
-          onClick={handleFitAll}
-          aria-label="Fit all loops"
-          {...bindHover('Fit all')}
-          className="w-7 h-7 flex items-center justify-center rounded-md text-[#b2bda9] hover:text-[#b7ef70] hover:bg-[#222a20] transition-colors cursor-pointer"
-        >
-          <Maximize2 className="w-3.5 h-3.5" />
-        </button>
-      </div>
+
 
       {/* Right-click Context Menu */}
       {contextMenu && (
@@ -1461,18 +1769,29 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
               <button
                 type="button"
                 onClick={() => {
-                  onSpawnRootRef.current(contextMenu.worldX, contextMenu.worldY, 'continuous', 'loop');
+                  onSpawnRootRef.current(contextMenu.worldX, contextMenu.worldY, 'continuous', 'empty');
+                  setContextMenu(null);
+                }}
+                className="w-full flex items-center gap-2 px-3 py-2 hover:bg-[#212b1e] text-[#dce6d3] transition-colors cursor-pointer"
+              >
+                <Circle className="w-3.5 h-3.5 text-[#8f9e88]" />
+                Empty loop
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onSpawnRootRef.current(contextMenu.worldX, contextMenu.worldY, 'continuous', 'trigger');
                   setContextMenu(null);
                 }}
                 className="w-full flex items-center gap-2 px-3 py-2 hover:bg-[#212b1e] text-[#d6e2cc] transition-colors cursor-pointer"
               >
                 <Plus className="w-3.5 h-3.5 text-[#b7ef70]" />
-                Loop
+                Trigger loop
               </button>
               <button
                 type="button"
                 onClick={() => {
-                  onSpawnRootRef.current(contextMenu.worldX, contextMenu.worldY, 'waiting', 'loop');
+                  onSpawnRootRef.current(contextMenu.worldX, contextMenu.worldY, 'waiting', 'empty');
                   setContextMenu(null);
                 }}
                 className="w-full flex items-center gap-2 px-3 py-2 hover:bg-[#2b2416] text-[#f0d998] transition-colors cursor-pointer"
@@ -1501,6 +1820,17 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
               >
                 <Music className="w-3.5 h-3.5 text-[#c9a6f7]" />
                 MIDI loop
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onSpawnRootRef.current(contextMenu.worldX, contextMenu.worldY, 'continuous', 'curve');
+                  setContextMenu(null);
+                }}
+                className="w-full flex items-center gap-2 px-3 py-2 hover:bg-[#332318] text-[#f6cba7] transition-colors cursor-pointer"
+              >
+                <Spline className="w-3.5 h-3.5 text-[#f2a66d]" />
+                Curve loop
               </button>
               <div className="my-1 border-t border-[#252f23]" />
               <button
@@ -1558,19 +1888,31 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
                   type="button"
                   onClick={() => {
                     const wp = getPointWorldPosition(contextNode, 0);
-                    onSpawnRef.current(contextNode.id, 0, wp.x + contextNode.radius * 0.9, wp.y - contextNode.radius * 0.85, 'continuous', 'loop');
+                    onSpawnRef.current(contextNode.id, 0, wp.x + contextNode.radius * 0.9, wp.y - contextNode.radius * 0.85, 'continuous', 'empty');
                     setContextMenu(null);
                   }}
-                  className="w-full flex items-center gap-2 px-3 py-2 hover:bg-[#212b1e] text-[#d6e2cc] transition-colors cursor-pointer"
+                  className="w-full flex items-center gap-2 px-3 py-2 hover:bg-[#212b1e] text-[#dce6d3] transition-colors cursor-pointer"
                 >
-                  <GitBranch className="w-3.5 h-3.5 text-[#b7ef70]" />
-                  Add loop
+                  <Circle className="w-3.5 h-3.5 text-[#8f9e88]" />
+                  Add empty
                 </button>
                 <button
                   type="button"
                   onClick={() => {
                     const wp = getPointWorldPosition(contextNode, 0);
-                    onSpawnRef.current(contextNode.id, 0, wp.x + contextNode.radius * 1.1, wp.y + contextNode.radius * 0.8, 'waiting', 'loop');
+                    onSpawnRef.current(contextNode.id, 0, wp.x + contextNode.radius * 0.9, wp.y - contextNode.radius * 0.85, 'continuous', 'trigger');
+                    setContextMenu(null);
+                  }}
+                  className="w-full flex items-center gap-2 px-3 py-2 hover:bg-[#212b1e] text-[#d6e2cc] transition-colors cursor-pointer"
+                >
+                  <GitBranch className="w-3.5 h-3.5 text-[#b7ef70]" />
+                  Add trigger
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const wp = getPointWorldPosition(contextNode, 0);
+                    onSpawnRef.current(contextNode.id, 0, wp.x + contextNode.radius * 1.1, wp.y + contextNode.radius * 0.8, 'waiting', 'empty');
                     setContextMenu(null);
                   }}
                   className="w-full flex items-center gap-2 px-3 py-2 hover:bg-[#2b2416] text-[#f0d998] transition-colors cursor-pointer"
@@ -1601,6 +1943,18 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
                 >
                   <Music className="w-3.5 h-3.5 text-[#c9a6f7]" />
                   Add MIDI
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const wp = getPointWorldPosition(contextNode, 0);
+                    onSpawnRef.current(contextNode.id, 0, wp.x + contextNode.radius * 1.1, wp.y + contextNode.radius * 0.65, 'continuous', 'curve');
+                    setContextMenu(null);
+                  }}
+                  className="w-full flex items-center gap-2 px-3 py-2 hover:bg-[#332318] text-[#f6cba7] transition-colors cursor-pointer"
+                >
+                  <Spline className="w-3.5 h-3.5 text-[#f2a66d]" />
+                  Add curve
                 </button>
                 {canDeleteContextNode && (
                   <>

@@ -1,6 +1,9 @@
 import type {
   AudioLoopData,
   CameraState,
+  CurveLoopData,
+  CurvePoint,
+  DataSignalType,
   DurationMode,
   LoopKind,
   LoopMode,
@@ -25,22 +28,55 @@ export const TWO_PI = Math.PI * 2;
 
 export const RESOLUTION_PRESETS: readonly number[] = [4, 8, 16, 32, 64, 128];
 
-export const CONTINUOUS_COLOR = '#b7ef70'; // sage lime (non-waiting loop)
+export const CONTINUOUS_COLOR = '#b7ef70'; // sage lime (non-waiting trigger loop)
 export const WAITING_COLOR = '#f0c96d';    // warm amber (waiting loop)
+export const EMPTY_COLOR = '#8f9e88';      // muted sage-slate (empty loop)
 export const AUDIO_COLOR = '#7bd3e8';      // soft cyan-slate (audio loop)
 export const MIDI_COLOR = '#c9a6f7';       // soft iris (midi loop)
+export const CURVE_COLOR = '#f2a66d';      // soft apricot (curve loop)
 export const WAITING_OUTER_RAIL_FACTOR = 1.13;
+export const DATA_HANDLE_OFFSET_FACTOR = 0.54;
 
-export function getNodeVisualColor(mode: LoopMode, kind: LoopKind = 'loop'): string {
+export function isDataLoopKind(kind: LoopKind): kind is DataSignalType {
+  return kind === 'audio' || kind === 'midi' || kind === 'curve';
+}
+
+export function normalizeLoopKind(raw: unknown): LoopKind {
+  if (raw === 'audio' || raw === 'midi' || raw === 'curve' || raw === 'empty' || raw === 'trigger') {
+    return raw;
+  }
+  // Legacy canvases serialized trigger loops as 'loop'
+  if (raw === 'loop') {
+    return 'trigger';
+  }
+  return 'empty';
+}
+
+export function getNodeVisualColor(mode: LoopMode, kind: LoopKind = 'empty'): string {
   if (kind === 'audio') return AUDIO_COLOR;
   if (kind === 'midi') return MIDI_COLOR;
+  if (kind === 'curve') return CURVE_COLOR;
+  if (kind === 'empty') return mode === 'waiting' ? WAITING_COLOR : EMPTY_COLOR;
   return mode === 'waiting' ? WAITING_COLOR : CONTINUOUS_COLOR;
 }
 
 export function getNodeKindLabel(kind: LoopKind, mode: LoopMode): string {
   if (kind === 'audio') return mode === 'waiting' ? 'audio · waiting' : 'audio';
   if (kind === 'midi') return mode === 'waiting' ? 'midi · waiting' : 'midi';
-  return mode === 'waiting' ? 'waiting' : 'loop';
+  if (kind === 'curve') return mode === 'waiting' ? 'curve · waiting' : 'curve';
+  if (kind === 'empty') return mode === 'waiting' ? 'empty · waiting' : 'empty';
+  return mode === 'waiting' ? 'trigger · waiting' : 'trigger';
+}
+
+export function getDataHandleWorldPosition(
+  loop: Pick<LoopNode, 'x' | 'y' | 'radius'>,
+  port: 'in' | 'out',
+): { x: number; y: number } {
+  const offset = loop.radius * DATA_HANDLE_OFFSET_FACTOR;
+  return {
+    x: port === 'in' ? loop.x - offset : loop.x + offset,
+    y: loop.y,
+  };
 }
 
 /** Visual collision radius including a waiting loop's outer dashed rail. */
@@ -437,6 +473,54 @@ export function createDefaultMidiData(): MidiLoopData {
   };
 }
 
+export function clamp01(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Math.max(0, Math.min(1, value));
+}
+
+export function normalizeCurvePoints(points: CurvePoint[]): CurvePoint[] {
+  return points
+    .map((p, idx) => ({
+      id: typeof p.id === 'string' && p.id.trim() ? p.id : `cp-${idx}`,
+      x: Number(clamp01(p.x).toFixed(4)),
+      y: Number(clamp01(p.y).toFixed(4)),
+    }))
+    .sort((a, b) => a.x - b.x);
+}
+
+export function createDefaultCurveData(): CurveLoopData {
+  return {
+    points: [
+      { id: 'cp-0', x: 0, y: 0 },
+      { id: 'cp-1', x: 0.5, y: 1 },
+      { id: 'cp-2', x: 1, y: 0 },
+    ],
+  };
+}
+
+/** Evaluates a normalized curve at x in [0, 1] via piecewise linear interpolation, returning y in [0, 1]. */
+export function sampleCurveValue(curve: CurveLoopData | undefined, x: number): number {
+  if (!curve || curve.points.length === 0) return 0;
+  const pts = curve.points;
+  const t = clamp01(x);
+  if (pts.length === 1) return clamp01(pts[0].y);
+  if (t <= pts[0].x) return clamp01(pts[0].y);
+  const last = pts[pts.length - 1];
+  if (t >= last.x) return clamp01(last.y);
+
+  for (let i = 0; i < pts.length - 1; i++) {
+    const a = pts[i];
+    const b = pts[i + 1];
+    if (t >= a.x && t <= b.x) {
+      const span = b.x - a.x;
+      if (span <= 1e-6) return clamp01(b.y);
+      const frac = (t - a.x) / span;
+      return clamp01(a.y + (b.y - a.y) * frac);
+    }
+  }
+  return clamp01(last.y);
+}
+
 export function slugifyFolderName(name: string): string {
   const cleaned = name
     .toLowerCase()
@@ -451,7 +535,7 @@ export function normalizeLoopNode(loop: Partial<LoopNode>, index = 0): LoopNode 
   const numPoints = clampDivisions(loop.numPoints ?? 8);
   const activePoints = Array.from({ length: numPoints }, (_, i) => Boolean(loop.activePoints?.[i]));
   const mode: LoopMode = loop.mode === 'waiting' ? 'waiting' : 'continuous';
-  const kind: LoopKind = loop.kind === 'audio' || loop.kind === 'midi' ? loop.kind : 'loop';
+  const kind: LoopKind = normalizeLoopKind(loop.kind);
   const durationMode: DurationMode = loop.durationMode === 'time' ? 'time' : 'musical';
   const durationBeats = clampDurationBeats(loop.durationBeats ?? 4);
   const durationSeconds = clampDurationSeconds(loop.durationSeconds ?? beatsToSeconds(durationBeats, 112));
@@ -469,20 +553,46 @@ export function normalizeLoopNode(loop: Partial<LoopNode>, index = 0): LoopNode 
         : null,
     kind,
     mode,
+    retriggerOnTrigger: typeof loop.retriggerOnTrigger === 'boolean' ? loop.retriggerOnTrigger : true,
     numPoints,
     activePoints,
     durationMode,
     durationBeats,
     durationSeconds,
-    muteSound: loop.muteSound ?? (mode === 'waiting' && kind === 'loop'),
+    muteSound: loop.muteSound ?? (mode === 'waiting' && (kind === 'trigger' || kind === 'empty')),
     volume: typeof loop.volume === 'number' ? Math.max(0, Math.min(1, loop.volume)) : 0.78,
     color: getNodeVisualColor(mode, kind),
     ...(kind === 'audio' ? { audio: { ...createDefaultAudioData(), ...(loop.audio ?? {}) } } : {}),
     ...(kind === 'midi' ? { midi: { ...createDefaultMidiData(), ...(loop.midi ?? {}) } } : {}),
+    ...(kind === 'curve'
+      ? {
+          curve: {
+            points: loop.curve?.points
+              ? normalizeCurvePoints(loop.curve.points)
+              : createDefaultCurveData().points,
+          },
+        }
+      : {}),
   };
 }
 
 let generatedSeq = 1;
+
+function getKindLabelPrefix(kind: LoopKind): string {
+  switch (kind) {
+    case 'audio':
+      return 'Audio';
+    case 'midi':
+      return 'MIDI';
+    case 'curve':
+      return 'Curve';
+    case 'trigger':
+      return 'Trigger';
+    case 'empty':
+    default:
+      return 'Loop';
+  }
+}
 
 export function createChildLoop(
   parent: LoopNode,
@@ -491,12 +601,12 @@ export function createChildLoop(
   worldY: number,
   existingCount: number,
   mode: LoopMode = 'continuous',
-  kind: LoopKind = 'loop',
+  kind: LoopKind = 'empty',
 ): LoopNode {
   const radius = parent.radius * CHILD_SCALE_RATIO;
   const id = `loop-${Date.now()}-${generatedSeq++}`;
   const numPoints = kind === 'audio' ? 4 : 8;
-  const labelPrefix = kind === 'audio' ? 'Audio' : kind === 'midi' ? 'MIDI' : 'Loop';
+  const labelPrefix = getKindLabelPrefix(kind);
   const durationBeats = clampDurationBeats(Math.min(4, Math.max(1, parent.durationBeats / 2)));
 
   return {
@@ -509,16 +619,18 @@ export function createChildLoop(
     parentPointIndex: pointIndex,
     kind,
     mode,
+    retriggerOnTrigger: true,
     numPoints,
     activePoints: new Array(numPoints).fill(false),
     durationMode: parent.durationMode,
     durationBeats,
     durationSeconds: clampDurationSeconds(parent.durationSeconds / 2),
-    muteSound: mode === 'waiting' && kind === 'loop',
+    muteSound: mode === 'waiting' && (kind === 'trigger' || kind === 'empty'),
     volume: 0.8,
     color: getNodeVisualColor(mode, kind),
     ...(kind === 'audio' ? { audio: createDefaultAudioData() } : {}),
     ...(kind === 'midi' ? { midi: createDefaultMidiData() } : {}),
+    ...(kind === 'curve' ? { curve: createDefaultCurveData() } : {}),
   };
 }
 
@@ -527,12 +639,12 @@ export function createRootLoop(
   worldY: number,
   existingCount: number,
   mode: LoopMode = 'continuous',
-  kind: LoopKind = 'loop',
+  kind: LoopKind = 'empty',
   customName?: string,
   useCanonicalId = false,
 ): LoopNode {
   const id = useCanonicalId ? ROOT_LOOP_ID : `root-${Date.now()}-${generatedSeq++}`;
-  const labelPrefix = kind === 'audio' ? 'Audio' : kind === 'midi' ? 'MIDI' : 'Loop';
+  const labelPrefix = getKindLabelPrefix(kind);
   const numPoints = mode === 'waiting' ? 4 : 8;
 
   return {
@@ -545,16 +657,18 @@ export function createRootLoop(
     parentPointIndex: null,
     kind,
     mode,
+    retriggerOnTrigger: true,
     numPoints,
     activePoints: new Array(numPoints).fill(false),
     durationMode: 'musical',
     durationBeats: 4,
     durationSeconds: beatsToSeconds(4, 112),
-    muteSound: mode === 'waiting' && kind === 'loop',
+    muteSound: mode === 'waiting' && (kind === 'trigger' || kind === 'empty'),
     volume: 0.82,
     color: getNodeVisualColor(mode, kind),
     ...(kind === 'audio' ? { audio: createDefaultAudioData() } : {}),
     ...(kind === 'midi' ? { midi: createDefaultMidiData() } : {}),
+    ...(kind === 'curve' ? { curve: createDefaultCurveData() } : {}),
   };
 }
 
@@ -575,7 +689,7 @@ export function getSuggestedChildPosition(
 }
 
 export function createBlankRoot(): LoopNode[] {
-  return [createRootLoop(0, 0, 0, 'continuous', 'loop', 'Loop 1', true)];
+  return [createRootLoop(0, 0, 0, 'continuous', 'empty', 'Loop 1', true)];
 }
 
 export function createStarterCanvases(): StudioCanvas[] {
@@ -588,8 +702,9 @@ export function createStarterCanvases(): StudioCanvas[] {
     radius: 120,
     parentId: null,
     parentPointIndex: null,
-    kind: 'loop',
+    kind: 'trigger',
     mode: 'waiting',
+    retriggerOnTrigger: true,
     numPoints: 4,
     activePoints: [false, false, false, false],
     durationMode: 'musical',
@@ -611,6 +726,7 @@ export function createStarterCanvases(): StudioCanvas[] {
     parentPointIndex: 0,
     kind: 'audio',
     mode: 'continuous',
+    retriggerOnTrigger: true,
     numPoints: 4,
     activePoints: [true, false, false, false],
     durationMode: 'time',
@@ -652,6 +768,7 @@ export function createStarterCanvases(): StudioCanvas[] {
     parentPointIndex: 2,
     kind: 'midi',
     mode: 'continuous',
+    retriggerOnTrigger: true,
     numPoints: 8,
     activePoints: [true, false, true, false, true, false, true, false],
     durationMode: 'musical',
@@ -680,6 +797,7 @@ export function createStarterCanvases(): StudioCanvas[] {
       masterVolume: 0.72,
       updatedAt: now,
       loops: resolveNodeCollisions([root, audioNode, midiNode]),
+      dataConnections: [],
     },
   ];
 }
@@ -694,6 +812,7 @@ export function createBlankCanvas(name: string, folderName?: string): StudioCanv
     masterVolume: 0.72,
     updatedAt: Date.now(),
     loops: createBlankRoot(),
+    dataConnections: [],
   };
 }
 

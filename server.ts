@@ -3,8 +3,9 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { Request, Response } from 'express';
 import type { StudioCanvas } from './src/types/loop.ts';
+import type { CurveClipFile, HardwareIoState, LibraryClipEntry } from './src/types/hardware.ts';
 import { deserializeCanvasFromYaml, serializeCanvasToYaml } from './src/utils/canvasYaml.ts';
-import { createStarterCanvases, slugifyFolderName } from './src/utils/loopMath.ts';
+import { createStarterCanvases, normalizeCurvePoints, slugifyFolderName } from './src/utils/loopMath.ts';
 import { encodeWavPcm16, extractWaveformPeaks, generateNeutralWaveSamples } from './src/utils/wavCodec.ts';
 import { encodeMidiFile } from './src/utils/midiCodec.ts';
 
@@ -12,11 +13,24 @@ const PORT = Number(process.env.PORT || 3000);
 const WORKSPACES_BASE = path.resolve(process.cwd(), 'qwnsr-workspaces');
 const CONFIG_FILE = path.join(WORKSPACES_BASE, '.config.json');
 
-const ALLOWED_ASSET_CATEGORIES = new Set(['audio', 'midi', 'recordings']);
+const ALLOWED_ASSET_CATEGORIES = new Set(['audio', 'midi', 'curves', 'recordings']);
 const ALLOWED_AUDIO_EXTS = new Set(['.wav', '.mp3', '.ogg', '.m4a', '.webm', '.flac', '.aac']);
 const ALLOWED_MIDI_EXTS = new Set(['.mid', '.midi']);
+const ALLOWED_CURVE_EXTS = new Set(['.json']);
 const MAX_AUDIO_BYTES = 25 * 1024 * 1024;
 const MAX_MIDI_BYTES = 2 * 1024 * 1024;
+const MAX_CURVE_BYTES = 256 * 1024;
+const HARDWARE_IO_FILE = 'hardware-io.json';
+
+const DEFAULT_STARTER_CURVE: CurveClipFile = {
+  schema: 'qwnsr-curve/1',
+  name: 'Arch 1',
+  points: [
+    { id: 'pt-0', x: 0, y: 0 },
+    { id: 'pt-1', x: 0.5, y: 1 },
+    { id: 'pt-2', x: 1, y: 0 },
+  ],
+};
 
 function sanitizeSegment(input: string, fallback = 'item'): string {
   const cleaned = input
@@ -52,6 +66,7 @@ function getMimeType(fileName: string): string {
     case '.aac': return 'audio/aac';
     case '.mid':
     case '.midi': return 'audio/midi';
+    case '.json': return 'application/json; charset=utf-8';
     case '.yaml':
     case '.yml': return 'text/yaml; charset=utf-8';
     default: return 'application/octet-stream';
@@ -88,7 +103,54 @@ async function getActiveWorkspaceDir(): Promise<{ name: string; dir: string }> {
 async function ensureCanvasAssetDirs(canvasDir: string) {
   await fs.mkdir(resolveInside(canvasDir, 'assets', 'audio'), { recursive: true });
   await fs.mkdir(resolveInside(canvasDir, 'assets', 'midi'), { recursive: true });
+  await fs.mkdir(resolveInside(canvasDir, 'assets', 'curves'), { recursive: true });
   await fs.mkdir(resolveInside(canvasDir, 'assets', 'recordings'), { recursive: true });
+}
+
+async function ensureDefaultCurveClip(canvasDir: string) {
+  const curvesDir = resolveInside(canvasDir, 'assets', 'curves');
+  await fs.mkdir(curvesDir, { recursive: true });
+  const existing = await listDirSafe(curvesDir);
+  if (existing.length === 0) {
+    await fs.writeFile(
+      resolveInside(curvesDir, 'arch-1.curve.json'),
+      JSON.stringify(DEFAULT_STARTER_CURVE, null, 2),
+      'utf-8',
+    );
+  }
+}
+
+async function ensureReferencedStarterAssets(canvasDir: string) {
+  await ensureCanvasAssetDirs(canvasDir);
+  await ensureDefaultCurveClip(canvasDir);
+  try {
+    const raw = await fs.readFile(resolveInside(canvasDir, 'canvas.yaml'), 'utf-8');
+    const folderName = path.basename(canvasDir);
+    const canvas = deserializeCanvasFromYaml(raw, folderName);
+
+    const audioLoop = canvas.loops.find((l) => l.kind === 'audio' && l.audio?.assetPath === 'assets/audio/sample-1.wav');
+    if (audioLoop) {
+      const target = resolveInside(canvasDir, 'assets', 'audio', 'sample-1.wav');
+      try {
+        await fs.access(target);
+      } catch {
+        const samples = generateNeutralWaveSamples(2.0, 22050, 220);
+        await fs.writeFile(target, encodeWavPcm16([samples], 22050));
+      }
+    }
+
+    const midiLoop = canvas.loops.find((l) => l.kind === 'midi' && l.midi?.assetPath === 'assets/midi/pattern-1.mid');
+    if (midiLoop?.midi) {
+      const target = resolveInside(canvasDir, 'assets', 'midi', 'pattern-1.mid');
+      try {
+        await fs.access(target);
+      } catch {
+        await fs.writeFile(target, encodeMidiFile(midiLoop.midi.notes, canvas.bpm, 480));
+      }
+    }
+  } catch {
+    // Ignore canvases without canvas.yaml
+  }
 }
 
 async function listDirSafe(dir: string): Promise<string[]> {
@@ -136,6 +198,9 @@ async function seedWorkspaceIfEmpty(workspaceDir: string) {
       const midiBytes = encodeMidiFile(midiLoop.midi.notes, canvas.bpm, 480);
       await fs.writeFile(resolveInside(canvasDir, 'assets', 'midi', 'pattern-1.mid'), midiBytes);
     }
+
+    // Seed starter normalized curve clip
+    await ensureDefaultCurveClip(canvasDir);
 
     // Store extracted waveform peaks on the starter audio node
     const audioLoop = canvas.loops.find((l) => l.kind === 'audio');
@@ -187,6 +252,7 @@ async function buildWorkspaceSummary(workspaceName: string, workspaceDir: string
         assets: {
           audio: await listDirSafe(resolveInside(canvasDir, 'assets', 'audio')),
           midi: await listDirSafe(resolveInside(canvasDir, 'assets', 'midi')),
+          curves: await listDirSafe(resolveInside(canvasDir, 'assets', 'curves')),
           recordings: await listDirSafe(resolveInside(canvasDir, 'assets', 'recordings')),
         },
       };
@@ -220,6 +286,12 @@ async function startServer() {
   await fs.mkdir(WORKSPACES_BASE, { recursive: true });
   const initialWs = await getActiveWorkspaceDir();
   await seedWorkspaceIfEmpty(initialWs.dir);
+  const existingEntries = await fs.readdir(initialWs.dir, { withFileTypes: true });
+  for (const entry of existingEntries) {
+    if (entry.isDirectory() && !entry.name.startsWith('.')) {
+      await ensureReferencedStarterAssets(resolveInside(initialWs.dir, entry.name));
+    }
+  }
 
   const app = express();
   app.use(express.json({ limit: '40mb' }));
@@ -276,6 +348,7 @@ async function startServer() {
       const assets = {
         audio: await listDirSafe(resolveInside(canvasDir, 'assets', 'audio')),
         midi: await listDirSafe(resolveInside(canvasDir, 'assets', 'midi')),
+        curves: await listDirSafe(resolveInside(canvasDir, 'assets', 'curves')),
         recordings: await listDirSafe(resolveInside(canvasDir, 'assets', 'recordings')),
       };
       res.json({ canvas, yaml: yamlText, assets });
@@ -366,10 +439,17 @@ async function startServer() {
         return;
       }
 
-      const safeFile = sanitizeSegment(rawFileName, category === 'midi' ? 'pattern.mid' : 'sample.wav');
+      const safeFile = sanitizeSegment(
+        rawFileName,
+        category === 'midi' ? 'pattern.mid' : category === 'curves' ? 'curve-1.curve.json' : 'sample.wav',
+      );
       const ext = path.extname(safeFile).toLowerCase();
       if (category === 'midi' && !ALLOWED_MIDI_EXTS.has(ext)) {
         res.status(400).json({ error: 'MIDI file must end in .mid or .midi' });
+        return;
+      }
+      if (category === 'curves' && !ALLOWED_CURVE_EXTS.has(ext)) {
+        res.status(400).json({ error: 'Curve file must end in .json' });
         return;
       }
       if ((category === 'audio' || category === 'recordings') && !ALLOWED_AUDIO_EXTS.has(ext)) {
@@ -378,24 +458,144 @@ async function startServer() {
       }
 
       const buffer = Buffer.from(dataBase64, 'base64');
-      const maxSize = category === 'midi' ? MAX_MIDI_BYTES : MAX_AUDIO_BYTES;
+      const maxSize =
+        category === 'midi' ? MAX_MIDI_BYTES : category === 'curves' ? MAX_CURVE_BYTES : MAX_AUDIO_BYTES;
       if (buffer.length === 0 || buffer.length > maxSize) {
         res.status(413).json({ error: 'File size exceeds allowed limit' });
         return;
       }
 
+      let finalBuffer = buffer;
+      if (category === 'curves') {
+        try {
+          const parsed = JSON.parse(buffer.toString('utf-8')) as Partial<CurveClipFile>;
+          if (!parsed || !Array.isArray(parsed.points)) {
+            res.status(400).json({ error: 'Curve JSON must contain a points array' });
+            return;
+          }
+          const sanitized: CurveClipFile = {
+            schema: 'qwnsr-curve/1',
+            name: typeof parsed.name === 'string' && parsed.name.trim() ? parsed.name.trim() : safeFile,
+            points: normalizeCurvePoints(parsed.points),
+          };
+          finalBuffer = Buffer.from(JSON.stringify(sanitized, null, 2), 'utf-8');
+        } catch {
+          res.status(400).json({ error: 'Invalid curve JSON payload' });
+          return;
+        }
+      }
+
       const targetPath = resolveInside(canvasDir, 'assets', category, safeFile);
-      await fs.writeFile(targetPath, buffer);
+      await fs.writeFile(targetPath, finalBuffer);
       const assetPath = `assets/${category}/${safeFile}`;
       res.status(201).json({
         assetPath,
         fileName: safeFile,
-        sizeBytes: buffer.length,
+        sizeBytes: finalBuffer.length,
         url: `/api/workspace/canvases/${encodeURIComponent(folderName)}/assets/${category}/${encodeURIComponent(safeFile)}`,
       });
     } catch (err) {
       console.error('Asset upload failed:', err);
       res.status(500).json({ error: 'Failed to save asset file' });
+    }
+  });
+
+  app.get('/api/workspace/canvases/:folderName/library', async (req: Request, res: Response) => {
+    try {
+      const { dir } = await getActiveWorkspaceDir();
+      const folderName = sanitizeSegment(req.params.folderName);
+      const canvasDir = resolveInside(dir, folderName);
+      await ensureReferencedStarterAssets(canvasDir);
+
+      const categories: Array<{
+        category: 'audio' | 'recordings' | 'midi' | 'curves';
+        kind: 'audio' | 'midi' | 'curve';
+      }> = [
+        { category: 'audio', kind: 'audio' },
+        { category: 'recordings', kind: 'audio' },
+        { category: 'midi', kind: 'midi' },
+        { category: 'curves', kind: 'curve' },
+      ];
+
+      const entries: LibraryClipEntry[] = [];
+      for (const { category, kind } of categories) {
+        const catDir = resolveInside(canvasDir, 'assets', category);
+        const files = await listDirSafe(catDir);
+        for (const fileName of files) {
+          try {
+            const stat = await fs.stat(resolveInside(catDir, fileName));
+            entries.push({
+              assetPath: `assets/${category}/${fileName}`,
+              fileName,
+              category,
+              kind,
+              sizeBytes: stat.size,
+              updatedAt: stat.mtimeMs,
+            });
+          } catch {
+            // Skip unreadable file
+          }
+        }
+      }
+
+      entries.sort((a, b) => a.kind.localeCompare(b.kind) || b.updatedAt - a.updatedAt);
+      res.json({ entries });
+    } catch (err) {
+      console.error('Library listing failed:', err);
+      res.status(500).json({ error: 'Failed to list canvas library' });
+    }
+  });
+
+  app.delete('/api/workspace/canvases/:folderName/assets/:category/:fileName', async (req: Request, res: Response) => {
+    try {
+      const category = req.params.category;
+      if (!ALLOWED_ASSET_CATEGORIES.has(category)) {
+        res.status(400).json({ error: 'Invalid asset category' });
+        return;
+      }
+      const { dir } = await getActiveWorkspaceDir();
+      const folderName = sanitizeSegment(req.params.folderName);
+      const fileName = sanitizeSegment(req.params.fileName);
+      const filePath = resolveInside(dir, folderName, 'assets', category, fileName);
+      await fs.rm(filePath, { force: true });
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('Asset delete failed:', err);
+      res.status(500).json({ error: 'Failed to delete asset file' });
+    }
+  });
+
+  app.get('/api/workspace/hardware-io', async (_req: Request, res: Response) => {
+    try {
+      const { dir } = await getActiveWorkspaceDir();
+      const filePath = resolveInside(dir, HARDWARE_IO_FILE);
+      try {
+        const raw = await fs.readFile(filePath, 'utf-8');
+        const state = JSON.parse(raw) as HardwareIoState;
+        res.json({ state });
+      } catch {
+        res.json({ state: null });
+      }
+    } catch (err) {
+      console.error('GET /api/workspace/hardware-io failed:', err);
+      res.status(500).json({ error: 'Failed to load hardware I/O settings' });
+    }
+  });
+
+  app.put('/api/workspace/hardware-io', async (req: Request, res: Response) => {
+    try {
+      const { dir } = await getActiveWorkspaceDir();
+      const state = req.body?.state as HardwareIoState | undefined;
+      if (!state || typeof state !== 'object' || !state.audioDriver) {
+        res.status(400).json({ error: 'Invalid hardware I/O payload' });
+        return;
+      }
+      const filePath = resolveInside(dir, HARDWARE_IO_FILE);
+      await fs.writeFile(filePath, JSON.stringify(state, null, 2), 'utf-8');
+      res.json({ ok: true, state });
+    } catch (err) {
+      console.error('PUT /api/workspace/hardware-io failed:', err);
+      res.status(500).json({ error: 'Failed to save hardware I/O settings' });
     }
   });
 

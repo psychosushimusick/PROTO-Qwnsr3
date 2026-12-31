@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { X, Folder, FileCode2, Music, AudioWaveform, Mic, Check, Copy, Plus } from 'lucide-react';
+import { X, Folder, FileCode2, Music, AudioWaveform, Mic, Check, Copy, Plus, Spline } from 'lucide-react';
 import type { StudioCanvas } from '../types/loop';
 import {
   fetchCanvasYamlDetail,
@@ -244,6 +244,13 @@ export const WorkspaceModal: React.FC<WorkspaceModalProps> = ({
                         <span>assets/midi ({selectedMeta.assets.midi.length})</span>
                       </div>
                       {selectedMeta.assets.midi.map((f) => (
+                        <div key={f} className="pl-4 text-[#7c8a77] truncate">{f}</div>
+                      ))}
+                      <div className="flex items-center gap-1.5 text-[#f2a66d]">
+                        <Spline className="w-3 h-3" />
+                        <span>assets/curves ({selectedMeta.assets.curves?.length ?? 0})</span>
+                      </div>
+                      {(selectedMeta.assets.curves ?? []).map((f) => (
                         <div key={f} className="pl-4 text-[#7c8a77] truncate">{f}</div>
                       ))}
                       <div className="flex items-center gap-1.5 text-[#e6c477]">

@@ -112,3 +112,120 @@ test('WAV codec extracts peaks, trims, reverses, and writes valid RIFF header', 
   assert.equal(String.fromCharCode(wav[8], wav[9], wav[10], wav[11]), 'WAVE');
   assert.equal(wav.length, 44 + rev.length * 2);
 });
+
+test('formalized loop kinds default to empty and normalize legacy loop to trigger', async () => {
+  const {
+    createBlankRoot,
+    createChildLoop,
+    createRootLoop,
+    normalizeLoopKind,
+    sampleCurveValue,
+  } = await import('./loopMath');
+
+  assert.equal(normalizeLoopKind('loop'), 'trigger');
+  assert.equal(normalizeLoopKind('trigger'), 'trigger');
+  assert.equal(normalizeLoopKind('audio'), 'audio');
+  assert.equal(normalizeLoopKind('midi'), 'midi');
+  assert.equal(normalizeLoopKind('curve'), 'curve');
+  assert.equal(normalizeLoopKind('empty'), 'empty');
+  assert.equal(normalizeLoopKind('unknown'), 'empty');
+
+  const root = createRootLoop({ x: 0, y: 0 });
+  assert.equal(root.kind, 'empty');
+  assert.equal(root.retriggerOnTrigger, true);
+
+  const blankRoot = createBlankRoot();
+  assert.equal(blankRoot[0].kind, 'empty');
+  assert.equal(blankRoot[0].retriggerOnTrigger, true);
+
+  const child = createChildLoop(root, 0);
+  assert.equal(child.kind, 'empty');
+  assert.equal(child.retriggerOnTrigger, true);
+
+  // Normalized curve linear interpolation and [0, 1] clamping
+  const curve = {
+    points: [
+      { id: 'a', x: 0, y: 0 },
+      { id: 'b', x: 0.5, y: 1 },
+      { id: 'c', x: 1, y: 0 },
+    ],
+  };
+  assert.equal(sampleCurveValue(curve, 0), 0);
+  assert.ok(Math.abs(sampleCurveValue(curve, 0.25) - 0.5) < 1e-4);
+  assert.equal(sampleCurveValue(curve, 0.5), 1);
+  assert.ok(Math.abs(sampleCurveValue(curve, 0.75) - 0.5) < 1e-4);
+  assert.equal(sampleCurveValue(curve, 1), 0);
+  assert.equal(sampleCurveValue(curve, -0.5), 0);
+  assert.equal(sampleCurveValue(curve, 1.5), 0);
+});
+
+test('canvas.yaml round-trips retriggerOnTrigger, curve points, and dataConnections', () => {
+  const [starter] = createStarterCanvases();
+  starter.loops[0].retriggerOnTrigger = false;
+  starter.loops.push(
+    {
+      ...starter.loops[0],
+      id: 'curve-1',
+      name: 'Curve 1',
+      kind: 'curve',
+      parentId: null,
+      parentPointIndex: null,
+      retriggerOnTrigger: true,
+      curve: {
+        points: [
+          { id: 'p0', x: 0, y: 0.1 },
+          { id: 'p1', x: 0.5, y: 0.9 },
+          { id: 'p2', x: 1, y: 0.2 },
+        ],
+      },
+    },
+    {
+      ...starter.loops[0],
+      id: 'curve-2',
+      name: 'Curve 2',
+      kind: 'curve',
+      parentId: null,
+      parentPointIndex: null,
+      retriggerOnTrigger: true,
+      curve: { points: [] },
+    },
+  );
+  starter.dataConnections = [
+    { id: 'conn-1', fromLoopId: 'curve-1', toLoopId: 'curve-2', dataType: 'curve' },
+  ];
+
+  const yamlText = serializeCanvasToYaml(starter);
+  assert.ok(yamlText.includes('retriggerOnTrigger: false'));
+  assert.ok(yamlText.includes('dataConnections:'));
+
+  const parsed = deserializeCanvasFromYaml(yamlText, starter.folderName);
+  assert.equal(parsed.loops[0].retriggerOnTrigger, false);
+  const parsedCurve = parsed.loops.find((l) => l.id === 'curve-1');
+  assert.equal(parsedCurve?.kind, 'curve');
+  assert.equal(parsedCurve?.curve?.points.length, 3);
+  assert.equal(parsed.dataConnections.length, 1);
+  assert.equal(parsed.dataConnections[0].fromLoopId, 'curve-1');
+  assert.equal(parsed.dataConnections[0].toLoopId, 'curve-2');
+  assert.equal(parsed.dataConnections[0].dataType, 'curve');
+});
+
+test('canvas.yaml round-trips hardware audio and MIDI I/O routing IDs', () => {
+  const [starter] = createStarterCanvases();
+  const audio = starter.loops.find((l) => l.kind === 'audio');
+  const midi = starter.loops.find((l) => l.kind === 'midi');
+  assert.ok(audio && midi);
+  audio.audioInputBusId = 'bus-in-stereo-1';
+  audio.audioOutputBusId = 'bus-out-stereo-main';
+  midi.midiInputDeviceId = 'virtual-midi-in-1';
+  midi.midiOutputDeviceId = 'virtual-midi-out-1';
+
+  const yamlText = serializeCanvasToYaml(starter);
+  const parsed = deserializeCanvasFromYaml(yamlText, starter.folderName);
+  const parsedAudio = parsed.loops.find((l) => l.id === audio.id);
+  const parsedMidi = parsed.loops.find((l) => l.id === midi.id);
+
+  assert.equal(parsedAudio?.audioInputBusId, 'bus-in-stereo-1');
+  assert.equal(parsedAudio?.audioOutputBusId, 'bus-out-stereo-main');
+  assert.equal(parsedMidi?.midiInputDeviceId, 'virtual-midi-in-1');
+  assert.equal(parsedMidi?.midiOutputDeviceId, 'virtual-midi-out-1');
+});

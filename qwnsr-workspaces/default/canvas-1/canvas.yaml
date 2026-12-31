@@ -1,0 +1,239 @@
+schema: qwnsr/1
+id: canvas-1
+name: Canvas 1
+bpm: 112
+masterVolume: 0.72
+updatedAt: 1798704985854
+loops:
+  - id: loop-1
+    name: Loop 1
+    kind: trigger
+    mode: continuous
+    retriggerOnTrigger: false
+    position:
+      x: -113.54
+      y: 60.89
+    radius: 120
+    duration:
+      mode: musical
+      beats: 4
+      seconds: 2.1429
+    divisions: 4
+    activePoints:
+      - false
+      - false
+      - false
+      - false
+    muteSound: false
+    volume: 0.8
+    children:
+      - id: loop-audio-1
+        name: Audio 1
+        kind: audio
+        mode: continuous
+        retriggerOnTrigger: true
+        parentPointIndex: 0
+        position:
+          x: -153.34
+          y: -305.12
+        radius: 56
+        duration:
+          mode: time
+          beats: 4
+          seconds: 2
+        divisions: 4
+        activePoints:
+          - true
+          - false
+          - false
+          - false
+        muteSound: false
+        volume: 0.82
+        audio:
+          assetPath: assets/audio/sample-1.wav
+          fileName: sample-1.wav
+          originalDurationSec: 2
+          trimStart: 0
+          trimEnd: 1
+          reverse: false
+          stretchRatio: 1
+          pitchSemitones: 0
+          fadeInSec: 0.01
+          fadeOutSec: 0.04
+          waveformPeaks:
+            - 0.942
+            - 0.857
+            - 0.709
+            - 0.587
+            - 0.442
+            - 0.366
+            - 0.303
+            - 0.246
+            - 0.189
+            - 0.156
+            - 0.129
+            - 0.097
+            - 0.081
+            - 0.067
+            - 0.054
+            - 0.042
+            - 0.034
+            - 0.028
+            - 0.021
+            - 0.018
+            - 0.015
+            - 0.011
+            - 0.009
+            - 0.008
+            - 0.958
+            - 0.888
+            - 0.708
+            - 0.564
+            - 0.45
+            - 0.381
+            - 0.304
+            - 0.246
+            - 0.196
+            - 0.156
+            - 0.124
+            - 0.099
+            - 0.079
+            - 0.067
+            - 0.054
+            - 0.043
+            - 0.034
+            - 0.027
+            - 0.022
+            - 0.017
+            - 0.015
+            - 0.012
+            - 0.009
+            - 0.008
+            - 1
+            - 0.88
+            - 0.729
+            - 0.567
+            - 0.47
+            - 0.364
+            - 0.302
+            - 0.247
+            - 0.194
+            - 0.159
+            - 0.125
+            - 0.103
+            - 0.08
+            - 0.066
+            - 0.052
+            - 0.043
+            - 0.035
+            - 0.027
+            - 0.023
+            - 0.018
+            - 0.015
+            - 0.011
+            - 0.009
+            - 0.008
+            - 0.998
+            - 0.856
+            - 0.723
+            - 0.562
+            - 0.468
+            - 0.369
+            - 0.307
+            - 0.243
+            - 0.189
+            - 0.159
+            - 0.124
+            - 0.103
+            - 0.081
+            - 0.063
+            - 0.053
+            - 0.042
+            - 0.035
+            - 0.027
+            - 0.023
+            - 0.018
+            - 0.014
+            - 0.012
+            - 0.009
+            - 0.008
+      - id: loop-1798704579920-2
+        name: Loop 4
+        kind: empty
+        mode: continuous
+        retriggerOnTrigger: true
+        parentPointIndex: 1
+        position:
+          x: 38.73
+          y: -142.96
+        radius: 52.8
+        duration:
+          mode: musical
+          beats: 2
+          seconds: 1.0715
+        divisions: 8
+        activePoints:
+          - false
+          - false
+          - false
+          - false
+          - false
+          - false
+          - false
+          - false
+        muteSound: false
+        volume: 0.8
+      - id: loop-midi-1
+        name: MIDI 1
+        kind: midi
+        mode: continuous
+        retriggerOnTrigger: true
+        parentPointIndex: 2
+        position:
+          x: 0
+          y: 261.6
+        radius: 56
+        duration:
+          mode: musical
+          beats: 4
+          seconds: 2.1429
+        divisions: 8
+        activePoints:
+          - true
+          - false
+          - true
+          - false
+          - true
+          - false
+          - true
+          - false
+        muteSound: false
+        volume: 0.75
+        midi:
+          assetPath: assets/midi/pattern-1.mid
+          fileName: pattern-1.mid
+          wave: triangle
+          transpose: 0
+          stretchRatio: 1
+          lengthBeats: 4
+          notes:
+            - id: n1
+              pitch: 60
+              startBeat: 0
+              durationBeats: 0.5
+              velocity: 0.82
+            - id: n2
+              pitch: 64
+              startBeat: 1
+              durationBeats: 0.5
+              velocity: 0.78
+            - id: n3
+              pitch: 67
+              startBeat: 2
+              durationBeats: 0.75
+              velocity: 0.85
+            - id: n4
+              pitch: 72
+              startBeat: 3
+              durationBeats: 0.75
+              velocity: 0.76

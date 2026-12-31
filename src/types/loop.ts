@@ -1,10 +1,15 @@
 /**
  * Node content kind:
- * - 'loop': rhythmic/container trigger loop (can be waiting or non-waiting)
- * - 'audio': audio sample/recording loop with trim, reverse, stretch, fade, pitch
- * - 'midi': MIDI event sequence loop with piano roll notes, transpose, stretch, .mid import/export
+ * - 'empty': blank container loop (default for new loops; can still be waiting or non-waiting)
+ * - 'trigger': generic rhythmic trigger loop (emits triggers on circumference divisions)
+ * - 'audio': audio sample/retrospective recording loop with central I/O handles
+ * - 'midi': MIDI event sequence/retrospective recording loop with central I/O handles
+ * - 'curve': normalized 0..1 XY curve loop with central I/O handles
  */
-export type LoopKind = 'loop' | 'audio' | 'midi';
+export type LoopKind = 'empty' | 'trigger' | 'audio' | 'midi' | 'curve';
+
+/** Data signal types carried by central input/output handles (distinct from circumference triggers). */
+export type DataSignalType = 'audio' | 'midi' | 'curve';
 
 /**
  * - 'continuous': non-waiting loop (fires triggers on circumference and keeps advancing)
@@ -31,6 +36,17 @@ export interface MidiNoteEvent {
   startBeat: number;    // offset from start of MIDI loop in beats
   durationBeats: number;
   velocity: number;     // 0..1
+}
+
+export interface CurvePoint {
+  id: string;
+  x: number; // normalized [0, 1]
+  y: number; // normalized [0, 1]
+}
+
+export interface CurveLoopData {
+  /** Ordered control points with both axes normalized to [0, 1]. */
+  points: CurvePoint[];
 }
 
 export interface AudioLoopData {
@@ -75,6 +91,13 @@ export interface MidiLoopData {
   notes: MidiNoteEvent[];
 }
 
+export interface DataConnection {
+  id: string;
+  fromLoopId: string;
+  toLoopId: string;
+  dataType: DataSignalType;
+}
+
 export interface LoopNode {
   id: string;
   name: string;
@@ -85,9 +108,11 @@ export interface LoopNode {
   parentPointIndex: number | null;
   kind: LoopKind;
   mode: LoopMode;
+  /** When true (default), receiving a trigger while running restarts/rejiggers from phase 0. When false, ignores the trigger while running. */
+  retriggerOnTrigger: boolean;
   numPoints: number;
   activePoints: boolean[];
-  /** Whether duration is stored in musical units (beats/bars) or real time (h:m:s). */
+  /** Whether duration is stored in musical units (beats/bars) or real time (h:m:s). Also serves as the retrospective recording buffer length. */
   durationMode: DurationMode;
   /** Loop duration in beats (1 bar = 4 beats). Used when durationMode === 'musical'. */
   durationBeats: number;
@@ -99,10 +124,18 @@ export interface LoopNode {
   volume: number;
   /** Computed category color */
   color: string;
+  /** Optional hardware Audio input/output bus IDs */
+  audioInputBusId?: string | null;
+  audioOutputBusId?: string | null;
+  /** Optional hardware MIDI input/output device IDs */
+  midiInputDeviceId?: string | null;
+  midiOutputDeviceId?: string | null;
   /** Unique properties for audio loops */
   audio?: AudioLoopData;
   /** Unique properties for MIDI loops */
   midi?: MidiLoopData;
+  /** Unique properties for curve loops (normalized 0..1 X and Y axes) */
+  curve?: CurveLoopData;
 }
 
 export interface StudioCanvas {
@@ -114,6 +147,8 @@ export interface StudioCanvas {
   masterVolume: number;
   updatedAt: number;
   loops: LoopNode[];
+  /** Signal patch cables connecting central Output handles to central Input handles. */
+  dataConnections: DataConnection[];
 }
 
 export interface WorkspaceSummary {
@@ -129,6 +164,7 @@ export interface WorkspaceSummary {
     assets: {
       audio: string[];
       midi: string[];
+      curves: string[];
       recordings: string[];
     };
   }[];
@@ -173,11 +209,33 @@ export interface LoopRuntimeState {
   pointPulses: number[];
   /** Active MIDI note pitches currently sounding (for canvas & piano-roll highlight) */
   activeMidiNotes: number[];
+  /** Whether this data loop is currently receiving live incoming signal on its central Input handle */
+  isReceivingInput: boolean;
+  /** Whether this data loop is currently emitting signal on its central Output handle */
+  isOutputActive: boolean;
+  /** Whether incoming signal is currently passing straight through Input -> Output (clearing old buffer) */
+  isPassingThrough: boolean;
+  /** Current normalized [0, 1] curve output value (playback or passthrough) */
+  currentCurveValue: number | null;
+  /** Visual pulse intensity [0, 1] for central Input handle */
+  incomingPulse: number;
+  /** Visual pulse intensity [0, 1] for central Output handle */
+  outgoingPulse: number;
 }
 
 export interface PointHandleHit {
   loopId: string;
   pointIndex: number;
+  worldX: number;
+  worldY: number;
+  screenX: number;
+  screenY: number;
+}
+
+export interface DataHandleHit {
+  loopId: string;
+  port: 'in' | 'out';
+  dataType: DataSignalType;
   worldX: number;
   worldY: number;
   screenX: number;
@@ -192,4 +250,13 @@ export interface DragSpawnState {
   currentScreenX: number;
   currentScreenY: number;
   movedEnough: boolean;
+}
+
+export interface DataCableDragState {
+  fromLoopId: string;
+  dataType: DataSignalType;
+  startScreenX: number;
+  startScreenY: number;
+  currentScreenX: number;
+  currentScreenY: number;
 }

@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { ArrowLeft, Folder, SlidersHorizontal } from 'lucide-react';
+import { ArrowLeft, Folder, Library, Sliders, SlidersHorizontal } from 'lucide-react';
 import { useHoverLabel } from './HoverLabelContext';
 
 interface TopBarProps {
@@ -8,11 +8,15 @@ interface TopBarProps {
   onRenameCanvas: (name: string) => void;
   onBackToLobby: () => void;
   onOpenWorkspace: () => void;
+  onOpenLibraries: () => void;
+  onOpenHardwareIo: () => void;
+  librariesOpen: boolean;
+  hardwareIoOpen: boolean;
   loopCount: number;
   rootCount: number;
   maxDepth: number;
-  inspectorOpen: boolean;
-  onToggleInspector: () => void;
+  autoInspectorOnNodeClick: boolean;
+  onToggleAutoInspector: () => void;
 }
 
 export const TopBar: React.FC<TopBarProps> = ({
@@ -21,11 +25,15 @@ export const TopBar: React.FC<TopBarProps> = ({
   onRenameCanvas,
   onBackToLobby,
   onOpenWorkspace,
+  onOpenLibraries,
+  onOpenHardwareIo,
+  librariesOpen,
+  hardwareIoOpen,
   loopCount,
   rootCount,
   maxDepth,
-  inspectorOpen,
-  onToggleInspector,
+  autoInspectorOnNodeClick,
+  onToggleAutoInspector,
 }) => {
   const { bindHover } = useHoverLabel();
   const [editing, setEditing] = useState(false);
@@ -94,8 +102,40 @@ export const TopBar: React.FC<TopBarProps> = ({
         <span>depth {maxDepth}</span>
       </div>
 
-      {/* Zone 3: Workspace folder + Inspector toggle (Add root button removed!) */}
+      {/* Zone 3: Libraries, Hardware I/O, Workspace folder, Auto-inspector toggle */}
       <div className="flex items-center gap-1.5 shrink-0">
+        <button
+          type="button"
+          data-testid="open-libraries-btn"
+          onClick={onOpenLibraries}
+          aria-pressed={librariesOpen}
+          aria-label="Open clip libraries"
+          {...bindHover('Audio, MIDI & Curve Libraries')}
+          className={`w-8 h-8 rounded-md border transition-colors cursor-pointer flex items-center justify-center shrink-0 ${
+            librariesOpen
+              ? 'border-[#506a3f] bg-[#212c1d] text-[#b7ef70]'
+              : 'border-[#2d362b] bg-[#191f18] text-[#cfd8ca] hover:text-[#b7ef70] hover:border-[#4b5d42]'
+          }`}
+        >
+          <Library className="w-4 h-4 shrink-0" />
+        </button>
+
+        <button
+          type="button"
+          data-testid="open-hardware-io-btn"
+          onClick={onOpenHardwareIo}
+          aria-pressed={hardwareIoOpen}
+          aria-label="Hardware Audio and MIDI I/O"
+          {...bindHover('Hardware Audio & MIDI I/O')}
+          className={`w-8 h-8 rounded-md border transition-colors cursor-pointer flex items-center justify-center shrink-0 ${
+            hardwareIoOpen
+              ? 'border-[#8f5b24] bg-[#2f2113] text-[#ff9f38]'
+              : 'border-[#2d362b] bg-[#191f18] text-[#cfd8ca] hover:text-[#ff9f38] hover:border-[#664522]'
+          }`}
+        >
+          <Sliders className="w-4 h-4 shrink-0" />
+        </button>
+
         <button
           type="button"
           data-testid="open-workspace-btn"
@@ -109,12 +149,17 @@ export const TopBar: React.FC<TopBarProps> = ({
 
         <button
           type="button"
-          onClick={onToggleInspector}
-          aria-expanded={inspectorOpen}
-          aria-label="Details panel"
-          {...bindHover(inspectorOpen ? 'Hide details' : 'Show details')}
+          data-testid="toggle-auto-inspector-btn"
+          onClick={onToggleAutoInspector}
+          aria-expanded={autoInspectorOnNodeClick}
+          aria-label="Auto-show details on node click"
+          {...bindHover(
+            autoInspectorOnNodeClick
+              ? 'Auto-show details on click: ON'
+              : 'Auto-show details on click: OFF',
+          )}
           className={`w-8 h-8 rounded-md border transition-colors cursor-pointer flex items-center justify-center shrink-0 ${
-            inspectorOpen
+            autoInspectorOnNodeClick
               ? 'border-[#506a3f] bg-[#212c1d] text-[#b7ef70]'
               : 'border-[#2d362b] bg-[#191f18] text-[#b6c0af] hover:border-[#4b5d42]'
           }`}

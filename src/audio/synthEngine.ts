@@ -184,6 +184,122 @@ class SynthEngine {
     this.reversedCache.delete(key);
   }
 
+  public invalidateAudioCache(folderName: string, assetPath: string) {
+    const key = this.getAssetKey(folderName, assetPath);
+    this.bufferCache.delete(key);
+    this.reversedCache.delete(key);
+    this.pendingLoads.delete(key);
+  }
+
+  public async setOutputSinkId(deviceId: string): Promise<boolean> {
+    const ctx = this.ensureContext();
+    if (!ctx) return false;
+    const sinkable = ctx as unknown as { setSinkId?: (id: string) => Promise<void> };
+    if (typeof sinkable.setSinkId !== 'function') return false;
+    try {
+      await sinkable.setSinkId(deviceId === 'default' ? '' : deviceId);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  public playTestTone(durationSec = 0.45) {
+    const ctx = this.ensureContext();
+    if (!ctx || !this.masterGain) return;
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(440, now);
+    gain.gain.setValueAtTime(0.0001, now);
+    gain.gain.linearRampToValueAtTime(0.18, now + 0.02);
+    gain.gain.setValueAtTime(0.18, now + Math.max(0.05, durationSec - 0.08));
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + durationSec);
+    osc.connect(gain);
+    gain.connect(this.masterGain);
+    osc.start(now);
+    osc.stop(now + durationSec + 0.02);
+  }
+
+  public async fetchFreshAudioBuffer(folderName: string, assetPath: string): Promise<AudioBuffer | null> {
+    this.invalidateAudioCache(folderName, assetPath);
+    const ctx = this.ensureContext();
+    if (!ctx) return null;
+    try {
+      const url = getCanvasAssetUrl(folderName, assetPath);
+      const res = await fetch(url, { cache: 'no-store' });
+      if (!res.ok) return null;
+      const arrayBuf = await res.arrayBuffer();
+      const decoded = await ctx.decodeAudioData(arrayBuf);
+      this.cacheDecodedBuffer(folderName, assetPath, decoded);
+      return decoded;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Renders an audio asset with trim/reverse/fade baked in and saves either to the
+   * existing source file or to a new file in the requested category.
+   */
+  public async saveEditedAudioAsset(
+    folderName: string,
+    sourceAssetPath: string,
+    targetCategory: 'audio' | 'recordings',
+    targetFileName: string,
+    options: { trimStart: number; trimEnd: number; reverse: boolean; fadeInSec: number; fadeOutSec: number },
+  ): Promise<{
+    assetPath: string;
+    fileName: string;
+    originalDurationSec: number;
+    waveformPeaks: number[];
+  } | null> {
+    const buffer = await this.loadAudioAsset(folderName, sourceAssetPath);
+    const ctx = this.ensureContext();
+    if (!buffer || !ctx) return null;
+
+    const channels: Float32Array[] = [];
+    const sr = buffer.sampleRate;
+    const fadeInSamples = Math.max(0, Math.round(options.fadeInSec * sr));
+    const fadeOutSamples = Math.max(0, Math.round(options.fadeOutSec * sr));
+
+    for (let ch = 0; ch < buffer.numberOfChannels; ch++) {
+      let sliced = trimSamples(buffer.getChannelData(ch), options.trimStart, options.trimEnd);
+      if (options.reverse) {
+        sliced = reverseSamples(sliced);
+      } else {
+        sliced = new Float32Array(sliced);
+      }
+      const inLen = Math.min(fadeInSamples, Math.floor(sliced.length * 0.45));
+      for (let i = 0; i < inLen; i++) {
+        sliced[i] *= i / Math.max(1, inLen);
+      }
+      const outLen = Math.min(fadeOutSamples, Math.floor(sliced.length * 0.45));
+      for (let i = 0; i < outLen; i++) {
+        sliced[sliced.length - 1 - i] *= i / Math.max(1, outLen);
+      }
+      channels.push(sliced);
+    }
+
+    const wavBytes = encodeWavPcm16(channels, sr);
+    const safeName = targetFileName.toLowerCase().endsWith('.wav')
+      ? targetFileName
+      : `${targetFileName.replace(/\.[^.]+$/, '')}.wav`;
+    const upload = await uploadCanvasAssetBytes(folderName, targetCategory, safeName, wavBytes);
+
+    const newBuf = ctx.createBuffer(channels.length, channels[0].length, sr);
+    channels.forEach((data, ch) => newBuf.getChannelData(ch).set(data));
+    this.cacheDecodedBuffer(folderName, upload.assetPath, newBuf);
+
+    return {
+      assetPath: upload.assetPath,
+      fileName: upload.fileName,
+      originalDurationSec: Number(newBuf.duration.toFixed(4)),
+      waveformPeaks: extractWaveformPeaks(channels[0], 96),
+    };
+  }
+
   private getReversedBuffer(key: string, buffer: AudioBuffer): AudioBuffer {
     const cached = this.reversedCache.get(key);
     if (cached) return cached;

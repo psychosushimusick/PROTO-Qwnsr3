@@ -1,10 +1,28 @@
-import type { LoopNode, LoopRuntimeState, SignalPulse, TransportStatus } from '../types/loop';
+import type {
+  CurveLoopData,
+  DataConnection,
+  LoopNode,
+  LoopRuntimeState,
+  MidiLoopData,
+  MidiNoteEvent,
+  SignalPulse,
+  TransportStatus,
+} from '../types/loop';
 import {
+  clamp01,
   didCrossPhase,
+  getEffectiveDurationBeats,
   getEffectiveDurationSeconds,
   getPointPhase,
+  isDataLoopKind,
+  sampleCurveValue,
 } from '../utils/loopMath';
 import { synthEngine } from '../audio/synthEngine';
+import {
+  RetrospectiveAudioBuffer,
+  RetrospectiveCurveBuffer,
+  RetrospectiveMidiBuffer,
+} from './retrospectiveBuffer';
 
 export interface TransportStepResult {
   beatPosition: number;
@@ -13,7 +31,14 @@ export interface TransportStepResult {
   playingRootIds: string[];
   waitingLoopIds: string[];
   auditioningIds: string[];
+  receivingInputIds: string[];
 }
+
+export type BufferCommitEvent =
+  | { kind: 'midi'; loopId: string; notes: MidiNoteEvent[]; lengthBeats: number }
+  | { kind: 'curve'; loopId: string; points: CurveLoopData['points'] }
+  | { kind: 'audio'; loopId: string; samples: Float32Array; sampleRate: number; durationSec: number }
+  | { kind: 'clear'; loopId: string; dataType: 'audio' | 'midi' | 'curve' };
 
 function makeInitialRuntime(numPoints: number): LoopRuntimeState {
   return {
@@ -28,6 +53,12 @@ function makeInitialRuntime(numPoints: number): LoopRuntimeState {
     ringPulse: 0,
     pointPulses: new Array(Math.max(1, numPoints)).fill(0),
     activeMidiNotes: [],
+    isReceivingInput: false,
+    isOutputActive: false,
+    isPassingThrough: false,
+    currentCurveValue: null,
+    incomingPulse: 0,
+    outgoingPulse: 0,
   };
 }
 
@@ -36,8 +67,10 @@ function makeInitialRuntime(numPoints: number): LoopRuntimeState {
  * - True three-state transport: stopped | playing | paused
  * - Musical (beats/bars) AND wall-clock (hours/minutes/seconds) durations for ALL loops
  * - Recursive waiting loops
- * - Audio loop playback with trim/reverse/stretch/pitch/fade
- * - MIDI loop event scheduling with live active-note tracking
+ * - Trigger retriggering (rejigger) controlled per loop via `retriggerOnTrigger` (default true)
+ * - Formalized loop kinds: empty | trigger | audio | midi | curve
+ * - Central I/O data connections with passthrough & retrospective ring-buffer recording
+ * - Triggers are ignored while a loop has live incoming signal on its central Input handle
  */
 export class TransportEngine {
   public status: TransportStatus = 'stopped';
@@ -48,8 +81,22 @@ export class TransportEngine {
   public runtime: Map<string, LoopRuntimeState> = new Map();
   public pulses: SignalPulse[] = [];
 
+  /** Callback invoked when retrospective recording clears or commits a loop's buffer. */
+  public onBufferEvent: ((event: BufferCommitEvent) => void) | null = null;
+  /** Callback invoked when a MIDI loop fires a note so hardware MIDI outputs can receive it. */
+  public onMidiNoteOut: ((loop: LoopNode, pitch: number, durationSec: number, velocity: number) => void) | null = null;
+
   private pulseSeq = 1;
   private loops: LoopNode[] = [];
+  private dataConnections: DataConnection[] = [];
+
+  // Monotonic clock used for retrospective capture windows (advances whenever receiving input)
+  private captureBeatClock = 0;
+  private externalInputIds = new Set<string>();
+  private audioCaptureBuffers = new Map<string, RetrospectiveAudioBuffer>();
+  private midiCaptureBuffers = new Map<string, RetrospectiveMidiBuffer>();
+  private curveCaptureBuffers = new Map<string, RetrospectiveCurveBuffer>();
+  private curveInputValues = new Map<string, number>();
 
   public get isPlaying(): boolean {
     return this.status === 'playing';
@@ -63,6 +110,11 @@ export class TransportEngine {
       if (!validIds.has(id)) {
         synthEngine.stopAudioLoop(id);
         this.runtime.delete(id);
+        this.externalInputIds.delete(id);
+        this.audioCaptureBuffers.delete(id);
+        this.midiCaptureBuffers.delete(id);
+        this.curveCaptureBuffers.delete(id);
+        this.curveInputValues.delete(id);
       }
     }
 
@@ -91,6 +143,14 @@ export class TransportEngine {
     this.syncGlobalStatus();
   }
 
+  public setDataConnections(connections: DataConnection[]) {
+    this.dataConnections = connections;
+  }
+
+  public getDataConnections(): DataConnection[] {
+    return this.dataConnections;
+  }
+
   public getRuntime(loopId: string): LoopRuntimeState {
     let state = this.runtime.get(loopId);
     if (!state) {
@@ -98,6 +158,20 @@ export class TransportEngine {
       this.runtime.set(loopId, state);
     }
     return state;
+  }
+
+  private getLoopById(loopId: string): LoopNode | undefined {
+    return this.loops.find((l) => l.id === loopId);
+  }
+
+  private getOutgoingDataConnections(loopId: string): DataConnection[] {
+    const src = this.getLoopById(loopId);
+    if (!src || !isDataLoopKind(src.kind)) return [];
+    return this.dataConnections.filter((c) => {
+      if (c.fromLoopId !== loopId || c.dataType !== src.kind) return false;
+      const dst = this.getLoopById(c.toLoopId);
+      return Boolean(dst && dst.kind === src.kind);
+    });
   }
 
   private syncGlobalStatus() {
@@ -115,11 +189,75 @@ export class TransportEngine {
     }
   }
 
+  // --- External retrospective input API (e.g., mic audio stream, live MIDI/curve input) ---
+
+  public beginExternalInput(loopId: string, sampleRate = 44100) {
+    const loop = this.getLoopById(loopId);
+    if (!loop || !isDataLoopKind(loop.kind)) return;
+    this.externalInputIds.add(loopId);
+    this.ensureReceivingInput(loop, sampleRate);
+    // Immediately propagate passthrough state downstream
+    this.recomputeSignalRouting(0);
+  }
+
+  public pushExternalAudioChunk(loopId: string, chunk: Float32Array, sampleRate = 44100) {
+    const loop = this.getLoopById(loopId);
+    if (!loop || loop.kind !== 'audio') return;
+    if (!this.externalInputIds.has(loopId)) {
+      this.beginExternalInput(loopId, sampleRate);
+    }
+    let buf = this.audioCaptureBuffers.get(loopId);
+    if (!buf) {
+      buf = new RetrospectiveAudioBuffer(sampleRate, getEffectiveDurationSeconds(loop, this.bpm));
+      this.audioCaptureBuffers.set(loopId, buf);
+    }
+    buf.write(chunk);
+    const rt = this.getRuntime(loopId);
+    rt.incomingPulse = 1;
+    rt.outgoingPulse = 1;
+
+    // Passthrough chunk to downstream connected audio loops
+    this.forwardAudioChunkDownstream(loopId, chunk, sampleRate, new Set([loopId]));
+  }
+
+  public pushExternalMidiNote(loopId: string, note: Omit<MidiNoteEvent, 'id'>) {
+    const loop = this.getLoopById(loopId);
+    if (!loop || loop.kind !== 'midi') return;
+    if (!this.externalInputIds.has(loopId)) {
+      this.beginExternalInput(loopId);
+    }
+    this.recordAndForwardMidiNote(loop, note, new Set());
+  }
+
+  public pushExternalCurveValue(loopId: string, value: number) {
+    const loop = this.getLoopById(loopId);
+    if (!loop || loop.kind !== 'curve') return;
+    if (!this.externalInputIds.has(loopId)) {
+      this.beginExternalInput(loopId);
+    }
+    const clamped = clamp01(value);
+    this.curveInputValues.set(loopId, clamped);
+    this.recordAndForwardCurveValue(loop, clamped, new Set());
+  }
+
+  public endExternalInput(loopId: string) {
+    if (!this.externalInputIds.has(loopId)) return;
+    this.externalInputIds.delete(loopId);
+    // Recompute routing immediately so receiving loops stop & commit trailing buffer
+    this.recomputeSignalRouting(0);
+  }
+
+  // --- Transport controls ---
+
   public startRoot(rootId: string, resumeFromCurrent = false) {
     const root = this.loops.find((l) => l.id === rootId && l.parentId === null);
     if (!root) return;
-    synthEngine.ensureContext();
     const rt = this.getRuntime(root.id);
+
+    // Ignore triggers/start while receiving incoming signal on a data loop
+    if (rt.isReceivingInput) return;
+
+    synthEngine.ensureContext();
 
     if (!resumeFromCurrent) {
       rt.phase = 0;
@@ -139,6 +277,7 @@ export class TransportEngine {
     } else if (root.kind === 'audio' && root.audio && !root.muteSound) {
       synthEngine.startAudioLoop(root.id, this.folderName, root.audio, root.volume, rt.phase);
     }
+    this.recomputeSignalRouting(0);
   }
 
   public stopRoot(rootId: string) {
@@ -151,6 +290,7 @@ export class TransportEngine {
     rt.waitingPointIndex = null;
     rt.waitingForChildIds = [];
     rt.activeMidiNotes = [];
+    rt.currentCurveValue = null;
     synthEngine.stopAudioLoop(root.id);
 
     const stack = [root.id];
@@ -168,12 +308,14 @@ export class TransportEngine {
           crt.waitingForChildIds = [];
           crt.phase = 0;
           crt.activeMidiNotes = [];
+          crt.currentCurveValue = null;
           synthEngine.stopAudioLoop(child.id);
           stack.push(child.id);
         }
       }
     }
     this.pulses = this.pulses.filter((p) => !visited.has(p.fromLoopId) && !visited.has(p.toLoopId));
+    this.recomputeSignalRouting(0);
     this.syncGlobalStatus();
   }
 
@@ -203,6 +345,7 @@ export class TransportEngine {
     for (const root of roots) {
       this.startRoot(root.id, false);
     }
+    this.recomputeSignalRouting(0);
   }
 
   public resumeGlobal() {
@@ -216,6 +359,7 @@ export class TransportEngine {
     let anyResumed = false;
     for (const loop of this.loops) {
       const rt = this.getRuntime(loop.id);
+      if (rt.isReceivingInput) continue;
       if (loop.parentId === null && rt.isRootPlaying) {
         anyResumed = true;
         if (loop.kind === 'audio' && loop.audio && !loop.muteSound && !rt.isWaiting) {
@@ -232,6 +376,8 @@ export class TransportEngine {
     if (!anyResumed) {
       this.status = 'stopped';
       this.startGlobal();
+    } else {
+      this.recomputeSignalRouting(0);
     }
   }
 
@@ -239,6 +385,7 @@ export class TransportEngine {
     if (this.status !== 'playing') return;
     this.status = 'paused';
     synthEngine.stopAllAudioLoops();
+    this.recomputeSignalRouting(0);
   }
 
   public stopGlobal() {
@@ -256,32 +403,44 @@ export class TransportEngine {
       rt.waitingForChildIds = [];
       rt.phase = 0;
       rt.activeMidiNotes = [];
+      rt.currentCurveValue = null;
     }
+    this.recomputeSignalRouting(0);
   }
 
   public toggleAudition(loopId: string): boolean {
     const loop = this.loops.find((l) => l.id === loopId);
     if (!loop) return false;
-    synthEngine.ensureContext();
     const rt = this.getRuntime(loopId);
     if (rt.isAuditioning) {
       rt.isAuditioning = false;
       rt.auditionPhase = 0;
       rt.activeMidiNotes = [];
+      rt.currentCurveValue = null;
       synthEngine.stopAudioLoop(loopId);
+      this.recomputeSignalRouting(0);
       return false;
     }
+    // While receiving incoming data, ignore playback audition triggers
+    if (rt.isReceivingInput) return false;
+
+    synthEngine.ensureContext();
     rt.isAuditioning = true;
     rt.auditionPhase = 0;
     rt.ringPulse = 0.9;
     if (rt.pointPulses.length > 0) rt.pointPulses[0] = 1;
     this.startLoopMedia(loop, 0);
-    if (loop.kind === 'loop' && !loop.muteSound) {
+    if (loop.kind === 'trigger' && !loop.muteSound) {
       synthEngine.triggerLoopPulse(loop, 1);
     } else if (loop.kind === 'midi') {
       const durSec = getEffectiveDurationSeconds(loop, this.bpm);
       this.fireMidiNotesInWindow(loop, 0, 0.0005, false, durSec);
+    } else if (loop.kind === 'curve') {
+      const val = sampleCurveValue(loop.curve, 0);
+      rt.currentCurveValue = val;
+      this.forwardCurveSampleDownstream(loop.id, val, new Set([loop.id]));
     }
+    this.recomputeSignalRouting(0);
     return true;
   }
 
@@ -291,9 +450,23 @@ export class TransportEngine {
         rt.isAuditioning = false;
         rt.auditionPhase = 0;
         rt.activeMidiNotes = [];
+        rt.currentCurveValue = null;
         synthEngine.stopAudioLoop(id);
       }
     }
+    this.recomputeSignalRouting(0);
+  }
+
+  /**
+   * Manually or programmatically sends a trigger signal into a loop.
+   * Respects both:
+   * - `isReceivingInput`: ALWAYS ignores triggers while receiving incoming data.
+   * - `retriggerOnTrigger`: if true (default), restarts/rejiggers from phase 0; if false, ignores trigger while running.
+   */
+  public triggerLoop(loopId: string): boolean {
+    const loop = this.getLoopById(loopId);
+    if (!loop) return false;
+    return this.acceptTrigger(loop, null, null);
   }
 
   public getPlayingRootIds(): string[] {
@@ -322,14 +495,312 @@ export class TransportEngine {
     return ids;
   }
 
+  public getReceivingInputIds(): string[] {
+    const ids: string[] = [];
+    for (const [id, rt] of this.runtime.entries()) {
+      if (rt.isReceivingInput) ids.push(id);
+    }
+    return ids;
+  }
+
   public pulsePointPreview(loop: LoopNode, pointIndex: number) {
     const rt = this.getRuntime(loop.id);
     if (pointIndex >= 0 && pointIndex < rt.pointPulses.length) {
       rt.pointPulses[pointIndex] = 0.95;
     }
     rt.ringPulse = Math.max(rt.ringPulse, 0.45);
-    if (loop.kind === 'loop' && !loop.muteSound) {
+    if (loop.kind === 'trigger' && !loop.muteSound) {
       synthEngine.triggerLoopPulse(loop, 0.85);
+    }
+  }
+
+  // --- Signal routing & retrospective capture internals ---
+
+  private isLoopActivelyEmittingBufferedData(loop: LoopNode): boolean {
+    if (!isDataLoopKind(loop.kind)) return false;
+    const rt = this.getRuntime(loop.id);
+    if (rt.isReceivingInput) return false;
+    const isPlayingGlobal =
+      this.status === 'playing' &&
+      !rt.isWaiting &&
+      (loop.parentId === null ? rt.isRootPlaying : rt.isTriggeredRunning);
+    return isPlayingGlobal || rt.isAuditioning;
+  }
+
+  private ensureReceivingInput(loop: LoopNode, sampleRate = 44100) {
+    const rt = this.getRuntime(loop.id);
+    if (rt.isReceivingInput) return;
+
+    // Entering receiving state:
+    // 1. Clear buffered playback and stop running
+    rt.isReceivingInput = true;
+    rt.isPassingThrough = true;
+    rt.isOutputActive = true;
+    rt.isTriggeredRunning = false;
+    rt.isRootPlaying = false;
+    rt.isAuditioning = false;
+    rt.isWaiting = false;
+    rt.waitingPointIndex = null;
+    rt.waitingForChildIds = [];
+    rt.phase = 0;
+    rt.auditionPhase = 0;
+    rt.activeMidiNotes = [];
+    rt.incomingPulse = 1;
+    rt.outgoingPulse = 1;
+    synthEngine.stopAudioLoop(loop.id);
+
+    // 2. Initialize retrospective ring buffer equal to the loop's duration
+    if (loop.kind === 'audio') {
+      const durSec = getEffectiveDurationSeconds(loop, this.bpm);
+      this.audioCaptureBuffers.set(loop.id, new RetrospectiveAudioBuffer(sampleRate, durSec));
+      this.onBufferEvent?.({ kind: 'clear', loopId: loop.id, dataType: 'audio' });
+    } else if (loop.kind === 'midi') {
+      this.midiCaptureBuffers.set(loop.id, new RetrospectiveMidiBuffer());
+      this.onBufferEvent?.({ kind: 'clear', loopId: loop.id, dataType: 'midi' });
+    } else if (loop.kind === 'curve') {
+      this.curveCaptureBuffers.set(loop.id, new RetrospectiveCurveBuffer());
+      this.onBufferEvent?.({ kind: 'clear', loopId: loop.id, dataType: 'curve' });
+    }
+  }
+
+  private finalizeReceivingInput(loop: LoopNode) {
+    const rt = this.getRuntime(loop.id);
+    if (!rt.isReceivingInput) return;
+
+    rt.isReceivingInput = false;
+    rt.isPassingThrough = false;
+    rt.isOutputActive = false;
+    rt.activeMidiNotes = [];
+    rt.currentCurveValue = null;
+
+    if (loop.kind === 'audio') {
+      const buf = this.audioCaptureBuffers.get(loop.id);
+      this.audioCaptureBuffers.delete(loop.id);
+      if (buf && buf.storedSamples > 0) {
+        const samples = buf.extractLatest();
+        const durSec = Number((samples.length / buf.sampleRate).toFixed(4));
+        this.onBufferEvent?.({
+          kind: 'audio',
+          loopId: loop.id,
+          samples,
+          sampleRate: buf.sampleRate,
+          durationSec: durSec,
+        });
+      }
+    } else if (loop.kind === 'midi') {
+      const buf = this.midiCaptureBuffers.get(loop.id);
+      this.midiCaptureBuffers.delete(loop.id);
+      const windowBeats = getEffectiveDurationBeats(loop, this.bpm);
+      const notes = buf ? buf.extractWindow(this.captureBeatClock, windowBeats) : [];
+      const nextMidi: MidiLoopData = {
+        ...(loop.midi ?? {
+          assetPath: null,
+          fileName: null,
+          wave: 'triangle',
+          transpose: 0,
+          stretchRatio: 1,
+          lengthBeats: windowBeats,
+          notes: [],
+        }),
+        lengthBeats: windowBeats,
+        notes,
+      };
+      loop.midi = nextMidi;
+      this.onBufferEvent?.({
+        kind: 'midi',
+        loopId: loop.id,
+        notes,
+        lengthBeats: windowBeats,
+      });
+    } else if (loop.kind === 'curve') {
+      const buf = this.curveCaptureBuffers.get(loop.id);
+      this.curveCaptureBuffers.delete(loop.id);
+      this.curveInputValues.delete(loop.id);
+      const windowBeats = getEffectiveDurationBeats(loop, this.bpm);
+      const points = buf ? buf.extractWindow(this.captureBeatClock, windowBeats) : [];
+      loop.curve = { points };
+      this.onBufferEvent?.({
+        kind: 'curve',
+        loopId: loop.id,
+        points,
+      });
+    }
+  }
+
+  private recomputeSignalRouting(beatsDelta: number) {
+    // 1. Find all loops that should currently be receiving incoming data via BFS
+    const shouldReceive = new Set<string>();
+    const activeSources = new Set<string>();
+
+    for (const id of this.externalInputIds) {
+      const loop = this.getLoopById(id);
+      if (loop && isDataLoopKind(loop.kind)) {
+        shouldReceive.add(id);
+        activeSources.add(id);
+      }
+    }
+
+    for (const loop of this.loops) {
+      if (this.isLoopActivelyEmittingBufferedData(loop)) {
+        activeSources.add(loop.id);
+      }
+    }
+
+    const queue = [...activeSources];
+    while (queue.length > 0) {
+      const srcId = queue.shift()!;
+      const outgoing = this.getOutgoingDataConnections(srcId);
+      for (const conn of outgoing) {
+        if (!shouldReceive.has(conn.toLoopId)) {
+          shouldReceive.add(conn.toLoopId);
+          // Passthrough propagates downstream immediately!
+          queue.push(conn.toLoopId);
+        }
+      }
+    }
+
+    // 2. Apply state transitions (edge false->true clears buffer; true->false commits trailing window)
+    if (shouldReceive.size > 0 && beatsDelta > 0) {
+      this.captureBeatClock += beatsDelta;
+    }
+
+    for (const loop of this.loops) {
+      const rt = this.getRuntime(loop.id);
+      if (!isDataLoopKind(loop.kind)) {
+        rt.isReceivingInput = false;
+        rt.isPassingThrough = false;
+        rt.isOutputActive = false;
+        continue;
+      }
+
+      const wantReceive = shouldReceive.has(loop.id);
+      if (wantReceive && !rt.isReceivingInput) {
+        this.ensureReceivingInput(loop);
+      } else if (!wantReceive && rt.isReceivingInput) {
+        this.finalizeReceivingInput(loop);
+      }
+
+      const emittingOwn = this.isLoopActivelyEmittingBufferedData(loop);
+      rt.isOutputActive = emittingOwn || rt.isPassingThrough;
+    }
+  }
+
+  private forwardAudioChunkDownstream(
+    sourceId: string,
+    chunk: Float32Array,
+    sampleRate: number,
+    visited: Set<string>,
+  ) {
+    for (const conn of this.getOutgoingDataConnections(sourceId)) {
+      if (visited.has(conn.toLoopId)) continue;
+      const dst = this.getLoopById(conn.toLoopId);
+      if (!dst || dst.kind !== 'audio') continue;
+      visited.add(dst.id);
+
+      this.ensureReceivingInput(dst, sampleRate);
+      let buf = this.audioCaptureBuffers.get(dst.id);
+      if (!buf) {
+        buf = new RetrospectiveAudioBuffer(sampleRate, getEffectiveDurationSeconds(dst, this.bpm));
+        this.audioCaptureBuffers.set(dst.id, buf);
+      }
+      buf.write(chunk);
+      const dstRt = this.getRuntime(dst.id);
+      dstRt.incomingPulse = 1;
+      dstRt.outgoingPulse = 1;
+
+      this.forwardAudioChunkDownstream(dst.id, chunk, sampleRate, visited);
+    }
+  }
+
+  private recordAndForwardMidiNote(
+    targetLoop: LoopNode,
+    note: Omit<MidiNoteEvent, 'id'>,
+    visited: Set<string>,
+  ) {
+    if (visited.has(targetLoop.id)) return;
+    visited.add(targetLoop.id);
+
+    this.ensureReceivingInput(targetLoop);
+    let buf = this.midiCaptureBuffers.get(targetLoop.id);
+    if (!buf) {
+      buf = new RetrospectiveMidiBuffer();
+      this.midiCaptureBuffers.set(targetLoop.id, buf);
+    }
+    const windowBeats = getEffectiveDurationBeats(targetLoop, this.bpm);
+    buf.recordNote(note, this.captureBeatClock, windowBeats);
+
+    const rt = this.getRuntime(targetLoop.id);
+    rt.incomingPulse = 1;
+    rt.outgoingPulse = 1;
+    rt.ringPulse = Math.max(rt.ringPulse, 0.45);
+    if (!rt.activeMidiNotes.includes(note.pitch)) {
+      rt.activeMidiNotes = [...rt.activeMidiNotes.slice(-7), note.pitch];
+    }
+
+    // Passthrough to downstream MIDI loops
+    for (const conn of this.getOutgoingDataConnections(targetLoop.id)) {
+      const dst = this.getLoopById(conn.toLoopId);
+      if (dst && dst.kind === 'midi') {
+        this.recordAndForwardMidiNote(dst, note, visited);
+      }
+    }
+  }
+
+  private forwardMidiNoteDownstream(
+    sourceId: string,
+    note: Omit<MidiNoteEvent, 'id'>,
+    visited: Set<string>,
+  ) {
+    for (const conn of this.getOutgoingDataConnections(sourceId)) {
+      const dst = this.getLoopById(conn.toLoopId);
+      if (dst && dst.kind === 'midi') {
+        this.recordAndForwardMidiNote(dst, note, visited);
+      }
+    }
+  }
+
+  private recordAndForwardCurveValue(
+    targetLoop: LoopNode,
+    value: number,
+    visited: Set<string>,
+  ) {
+    if (visited.has(targetLoop.id)) return;
+    visited.add(targetLoop.id);
+
+    const clamped = clamp01(value);
+    this.ensureReceivingInput(targetLoop);
+    let buf = this.curveCaptureBuffers.get(targetLoop.id);
+    if (!buf) {
+      buf = new RetrospectiveCurveBuffer();
+      this.curveCaptureBuffers.set(targetLoop.id, buf);
+    }
+    const windowBeats = getEffectiveDurationBeats(targetLoop, this.bpm);
+    buf.recordSample(this.captureBeatClock, clamped, windowBeats);
+
+    const rt = this.getRuntime(targetLoop.id);
+    rt.currentCurveValue = clamped;
+    rt.incomingPulse = 1;
+    rt.outgoingPulse = 1;
+
+    // Passthrough to downstream Curve loops
+    for (const conn of this.getOutgoingDataConnections(targetLoop.id)) {
+      const dst = this.getLoopById(conn.toLoopId);
+      if (dst && dst.kind === 'curve') {
+        this.recordAndForwardCurveValue(dst, clamped, visited);
+      }
+    }
+  }
+
+  private forwardCurveSampleDownstream(
+    sourceId: string,
+    value: number,
+    visited: Set<string>,
+  ) {
+    for (const conn of this.getOutgoingDataConnections(sourceId)) {
+      const dst = this.getLoopById(conn.toLoopId);
+      if (dst && dst.kind === 'curve') {
+        this.recordAndForwardCurveValue(dst, value, visited);
+      }
     }
   }
 
@@ -366,7 +837,7 @@ export class TransportEngine {
     wrapped: boolean,
     loopDurationSec: number,
   ) {
-    if (loop.kind !== 'midi' || !loop.midi || loop.muteSound) return;
+    if (loop.kind !== 'midi' || !loop.midi) return;
     const len = Math.max(0.25, loop.midi.lengthBeats);
     const stretch = Math.max(0.25, loop.midi.stretchRatio || 1);
     const secPerBeat = (loopDurationSec / len) * stretch;
@@ -376,8 +847,21 @@ export class TransportEngine {
       if (didCrossPhase(prevPhase, nextPhase, normStart, wrapped)) {
         const pitch = Math.max(0, Math.min(127, note.pitch + loop.midi.transpose));
         const durSec = Math.max(0.05, note.durationBeats * secPerBeat);
-        synthEngine.triggerMidiNote(pitch, durSec, note.velocity, loop.midi.wave, loop.volume);
-        this.getRuntime(loop.id).ringPulse = Math.max(this.getRuntime(loop.id).ringPulse, 0.52);
+        const rt = this.getRuntime(loop.id);
+        rt.outgoingPulse = 1;
+        rt.ringPulse = Math.max(rt.ringPulse, 0.52);
+
+        if (!loop.muteSound) {
+          synthEngine.triggerMidiNote(pitch, durSec, note.velocity, loop.midi.wave, loop.volume);
+        }
+        this.onMidiNoteOut?.(loop, pitch, durSec, note.velocity);
+
+        // Send MIDI note event out through central Output handle to connected MIDI loops
+        this.forwardMidiNoteDownstream(
+          loop.id,
+          { pitch, startBeat: 0, durationBeats: note.durationBeats, velocity: note.velocity },
+          new Set([loop.id]),
+        );
       }
     }
   }
@@ -392,13 +876,79 @@ export class TransportEngine {
     return rt.isTriggeredRunning || rt.isWaiting;
   }
 
+  /**
+   * Handles a trigger arriving at `child` (from a parent circumference point or external trigger).
+   * - If `child` is currently receiving live incoming signal, the trigger is ALWAYS ignored.
+   * - If `child` is already running and `retriggerOnTrigger === false`, the trigger is ignored.
+   * - Otherwise (not running OR `retriggerOnTrigger !== false`), starts/restarts from phase 0.
+   */
+  private acceptTrigger(
+    child: LoopNode,
+    fromLoop: LoopNode | null,
+    fromPointIndex: number | null,
+  ): boolean {
+    const childRt = this.getRuntime(child.id);
+
+    // Rule: while there is incoming signal on a loop, triggers it receives are ignored.
+    if (childRt.isReceivingInput) {
+      return false;
+    }
+
+    const isAlreadyActive =
+      (child.parentId === null ? childRt.isRootPlaying : childRt.isTriggeredRunning) || childRt.isWaiting;
+
+    // Rule: if retriggerOnTrigger is switched OFF, do nothing while loop is already running.
+    if (isAlreadyActive && child.retriggerOnTrigger === false) {
+      return false;
+    }
+
+    // Visual trigger pulse along circumference tether
+    if (fromLoop && fromPointIndex !== null) {
+      this.pulses.push({
+        id: this.pulseSeq++,
+        fromLoopId: fromLoop.id,
+        fromPointIndex,
+        toLoopId: child.id,
+        progress: 0,
+        durationSec: 0.22,
+        color: child.color,
+      });
+    }
+
+    // Rejigger / start from phase 0
+    if (child.parentId === null) {
+      childRt.isRootPlaying = true;
+    } else {
+      childRt.isTriggeredRunning = true;
+    }
+    childRt.isWaiting = false;
+    childRt.waitingPointIndex = null;
+    childRt.waitingForChildIds = [];
+    childRt.phase = 0;
+    childRt.ringPulse = 1;
+
+    this.startLoopMedia(child, 0);
+    if (child.kind === 'midi') {
+      const durSec = getEffectiveDurationSeconds(child, this.bpm);
+      this.fireMidiNotesInWindow(child, 0, 0.0005, false, durSec);
+      this.updateActiveMidiNotes(child, 0);
+    } else if (child.kind === 'curve') {
+      const val = sampleCurveValue(child.curve, 0);
+      childRt.currentCurveValue = val;
+      childRt.outgoingPulse = 1;
+      this.forwardCurveSampleDownstream(child.id, val, new Set([child.id]));
+    }
+    this.fireLoopPoint(child, 0, true);
+    return true;
+  }
+
   private fireLoopPoint(loop: LoopNode, pointIndex: number, isGlobalSource: boolean) {
     const rt = this.getRuntime(loop.id);
     if (pointIndex >= 0 && pointIndex < rt.pointPulses.length) {
       rt.pointPulses[pointIndex] = 1;
     }
 
-    if (loop.kind === 'loop' && !loop.muteSound && loop.activePoints[pointIndex]) {
+    if (loop.kind === 'trigger' && !loop.muteSound && loop.activePoints[pointIndex]) {
       synthEngine.triggerLoopPulse(loop, 1);
       rt.ringPulse = Math.max(rt.ringPulse, 0.65);
     }
@@ -408,37 +958,18 @@ export class TransportEngine {
     const childBranches = this.getChildBranches(loop.id, pointIndex);
     if (childBranches.length === 0) return;
 
+    const startedChildren: string[] = [];
     for (const child of childBranches) {
-      const childRt = this.getRuntime(child.id);
-      childRt.isTriggeredRunning = true;
-      childRt.isWaiting = false;
-      childRt.waitingPointIndex = null;
-      childRt.waitingForChildIds = [];
-      childRt.phase = 0;
-      childRt.ringPulse = 1;
-
-      this.pulses.push({
-        id: this.pulseSeq++,
-        fromLoopId: loop.id,
-        fromPointIndex: pointIndex,
-        toLoopId: child.id,
-        progress: 0,
-        durationSec: 0.22,
-        color: child.color,
-      });
-
-      this.startLoopMedia(child, 0);
-      if (child.kind === 'midi') {
-        const durSec = getEffectiveDurationSeconds(child, this.bpm);
-        this.fireMidiNotesInWindow(child, 0, 0.0005, false, durSec);
+      const accepted = this.acceptTrigger(child, loop, pointIndex);
+      if (accepted || this.isChildStillActive(child.id)) {
+        startedChildren.push(child.id);
       }
-      this.fireLoopPoint(child, 0, true);
     }
 
-    if (loop.mode === 'waiting') {
+    if (loop.mode === 'waiting' && startedChildren.length > 0) {
       rt.isWaiting = true;
       rt.waitingPointIndex = pointIndex;
-      rt.waitingForChildIds = childBranches.map((c) => c.id);
+      rt.waitingForChildIds = startedChildren;
       rt.phase = getPointPhase(pointIndex, loop.numPoints);
     }
   }
@@ -469,6 +1000,8 @@ export class TransportEngine {
     // Smooth visual decay
     for (const rt of this.runtime.values()) {
       rt.ringPulse = Math.max(0, rt.ringPulse - dt * 2.4);
+      rt.incomingPulse = Math.max(0, rt.incomingPulse - dt * 3.0);
+      rt.outgoingPulse = Math.max(0, rt.outgoingPulse - dt * 3.0);
       for (let i = 0; i < rt.pointPulses.length; i++) {
         if (rt.pointPulses[i] > 0) {
           rt.pointPulses[i] = Math.max(0, rt.pointPulses[i] - dt * 3.1);
@@ -490,14 +1023,14 @@ export class TransportEngine {
 
       const advancing = this.loops.filter((l) => {
         const rt = this.getRuntime(l.id);
-        if (rt.isWaiting) return false;
+        if (rt.isWaiting || rt.isReceivingInput) return false;
         if (l.parentId === null) return rt.isRootPlaying;
         return rt.isTriggeredRunning;
       });
 
       for (const loop of advancing) {
         const rt = this.getRuntime(loop.id);
-        if (rt.isWaiting) continue;
+        if (rt.isWaiting || rt.isReceivingInput) continue;
 
         const loopDurationSec = Math.max(0.05, getEffectiveDurationSeconds(loop, this.bpm));
         const prevPhase = rt.phase;
@@ -508,6 +1041,11 @@ export class TransportEngine {
         if (loop.kind === 'midi') {
           this.fireMidiNotesInWindow(loop, prevPhase, nextPhase, wrapped, loopDurationSec);
           this.updateActiveMidiNotes(loop, nextPhase);
+        } else if (loop.kind === 'curve') {
+          const val = sampleCurveValue(loop.curve, nextPhase);
+          rt.currentCurveValue = val;
+          rt.outgoingPulse = Math.max(rt.outgoingPulse, 0.45);
+          this.forwardCurveSampleDownstream(loop.id, val, new Set([loop.id]));
         }
 
         const crossed: number[] = [];
@@ -546,6 +1084,7 @@ export class TransportEngine {
             rt.phase = 0;
             rt.isTriggeredRunning = false;
             rt.activeMidiNotes = [];
+            rt.currentCurveValue = null;
             synthEngine.stopAudioLoop(loop.id);
           }
         } else {
@@ -559,7 +1098,7 @@ export class TransportEngine {
     // Advance local auditions independently
     for (const loop of this.loops) {
       const rt = this.getRuntime(loop.id);
-      if (!rt.isAuditioning) continue;
+      if (!rt.isAuditioning || rt.isReceivingInput) continue;
 
       const loopDurationSec = Math.max(0.05, getEffectiveDurationSeconds(loop, this.bpm));
       const prevPhase = rt.auditionPhase;
@@ -575,6 +1114,11 @@ export class TransportEngine {
       if (loop.kind === 'midi') {
         this.fireMidiNotesInWindow(loop, prevPhase, nextPhase, wrapped, loopDurationSec);
         this.updateActiveMidiNotes(loop, nextPhase);
+      } else if (loop.kind === 'curve') {
+        const val = sampleCurveValue(loop.curve, nextPhase);
+        rt.currentCurveValue = val;
+        rt.outgoingPulse = Math.max(rt.outgoingPulse, 0.45);
+        this.forwardCurveSampleDownstream(loop.id, val, new Set([loop.id]));
       }
 
       for (let i = 0; i < loop.numPoints; i++) {
@@ -582,12 +1126,15 @@ export class TransportEngine {
         if (didCrossPhase(prevPhase, nextPhase, target, wrapped)) {
           if (rt.pointPulses[i] !== undefined) rt.pointPulses[i] = 1;
           rt.ringPulse = Math.max(rt.ringPulse, 0.5);
-          if (loop.kind === 'loop' && !loop.muteSound && (loop.activePoints[i] || i === 0)) {
+          if (loop.kind === 'trigger' && !loop.muteSound && (loop.activePoints[i] || i === 0)) {
             synthEngine.triggerLoopPulse(loop, 1);
           }
         }
       }
     }
+
+    // Advance signal routing & retrospective buffer window edges
+    this.recomputeSignalRouting(beatsDelta);
 
     return {
       beatPosition: this.totalBeats,
@@ -596,6 +1143,7 @@ export class TransportEngine {
       playingRootIds: this.getPlayingRootIds(),
       waitingLoopIds: this.getWaitingLoopIds(),
       auditioningIds: this.getAuditioningIds(),
+      receivingInputIds: this.getReceivingInputIds(),
     };
   }
 }
