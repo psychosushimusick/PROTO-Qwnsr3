@@ -1,5 +1,15 @@
 import React, { useState } from 'react';
-import { ArrowLeft, Folder, Library, Sliders, SlidersHorizontal } from 'lucide-react';
+import {
+  ArrowLeft,
+  Folder,
+  Library,
+  Sliders,
+  SlidersHorizontal,
+  Undo2,
+  Redo2,
+  Gauge,
+  HelpCircle,
+} from 'lucide-react';
 import { useHoverLabel } from './HoverLabelContext';
 
 interface TopBarProps {
@@ -10,13 +20,29 @@ interface TopBarProps {
   onOpenWorkspace: () => void;
   onOpenLibraries: () => void;
   onOpenHardwareIo: () => void;
+  onTogglePerformance?: () => void;
+  onOpenShortcuts?: () => void;
+  onUndo?: () => void;
+  onRedo?: () => void;
+  canUndo?: boolean;
+  canRedo?: boolean;
+  lastSavedAt?: number | null;
   librariesOpen: boolean;
   hardwareIoOpen: boolean;
+  performanceOpen?: boolean;
   loopCount: number;
   rootCount: number;
   maxDepth: number;
   autoInspectorOnNodeClick: boolean;
   onToggleAutoInspector: () => void;
+}
+
+function formatSavedTime(ts: number): string {
+  const d = new Date(ts);
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  const ss = String(d.getSeconds()).padStart(2, '0');
+  return `${hh}:${mm}:${ss}`;
 }
 
 export const TopBar: React.FC<TopBarProps> = ({
@@ -27,8 +53,16 @@ export const TopBar: React.FC<TopBarProps> = ({
   onOpenWorkspace,
   onOpenLibraries,
   onOpenHardwareIo,
+  onTogglePerformance,
+  onOpenShortcuts,
+  onUndo,
+  onRedo,
+  canUndo = false,
+  canRedo = false,
+  lastSavedAt = null,
   librariesOpen,
   hardwareIoOpen,
+  performanceOpen = false,
   loopCount,
   rootCount,
   maxDepth,
@@ -52,8 +86,8 @@ export const TopBar: React.FC<TopBarProps> = ({
 
   return (
     <header className="h-13 shrink-0 border-b border-[#272f26] bg-[#111511] px-4 flex items-center justify-between gap-3 z-40">
-      {/* Zone 1: Icon-only Back + Editable canvas title */}
-      <div className="flex items-center gap-2.5 min-w-0">
+      {/* Zone 1: Icon-only Back + Editable canvas title + Undo/Redo */}
+      <div className="flex items-center gap-2 min-w-0">
         <button
           type="button"
           data-testid="back-to-lobby-btn"
@@ -79,7 +113,7 @@ export const TopBar: React.FC<TopBarProps> = ({
               if (e.key === 'Escape') setEditing(false);
             }}
             aria-label="Canvas title"
-            className="bg-[#1b221a] border border-[#b7ef70] rounded-md px-2 py-0.5 text-sm font-['Manrope',sans-serif] font-bold text-[#f0f4ec] focus:outline-none max-w-[240px]"
+            className="bg-[#1b221a] border border-[#b7ef70] rounded-md px-2 py-0.5 text-sm font-['Manrope',sans-serif] font-bold text-[#f0f4ec] focus:outline-none max-w-[220px]"
           />
         ) : (
           <button
@@ -91,19 +125,72 @@ export const TopBar: React.FC<TopBarProps> = ({
             {canvasName}
           </button>
         )}
+
+        {(onUndo || onRedo) && (
+          <div className="flex items-center gap-1 ml-1 shrink-0">
+            <button
+              type="button"
+              data-testid="undo-btn"
+              aria-label="Undo"
+              disabled={!canUndo}
+              onClick={onUndo}
+              {...bindHover('Undo (Ctrl/Cmd+Z)')}
+              className="w-7 h-7 rounded-md border border-[#2d362b] bg-[#181e17] text-[#b8c3b1] hover:text-[#b7ef70] hover:border-[#4e693f] transition-colors cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed flex items-center justify-center"
+            >
+              <Undo2 className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              data-testid="redo-btn"
+              aria-label="Redo"
+              disabled={!canRedo}
+              onClick={onRedo}
+              {...bindHover('Redo (Shift+Ctrl/Cmd+Z)')}
+              className="w-7 h-7 rounded-md border border-[#2d362b] bg-[#181e17] text-[#b8c3b1] hover:text-[#b7ef70] hover:border-[#4e693f] transition-colors cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed flex items-center justify-center"
+            >
+              <Redo2 className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
       </div>
 
-      {/* Zone 2: Quiet unboxed stats */}
+      {/* Zone 2: Quiet unboxed stats + autosave status */}
       <div className="hidden md:flex items-center gap-2 font-mono text-[11px] text-[#8d9987] tabular-nums whitespace-nowrap shrink-0">
         <span>{rootCount} {rootCount === 1 ? 'root' : 'roots'}</span>
         <span aria-hidden="true">·</span>
         <span>{loopCount} {loopCount === 1 ? 'node' : 'nodes'}</span>
         <span aria-hidden="true">·</span>
         <span>depth {maxDepth}</span>
+        {lastSavedAt && (
+          <>
+            <span aria-hidden="true">·</span>
+            <span data-testid="autosave-status" className="text-[#7da365]">
+              Saved {formatSavedTime(lastSavedAt)}
+            </span>
+          </>
+        )}
       </div>
 
-      {/* Zone 3: Libraries, Hardware I/O, Workspace folder, Auto-inspector toggle */}
+      {/* Zone 3: Performance, Libraries, Hardware I/O, Workspace folder, Shortcuts, Auto-inspector toggle */}
       <div className="flex items-center gap-1.5 shrink-0">
+        {onTogglePerformance && (
+          <button
+            type="button"
+            data-testid="open-performance-btn"
+            onClick={onTogglePerformance}
+            aria-pressed={performanceOpen}
+            aria-label="Performance controls"
+            {...bindHover('Performance, Metronome, Scenes, Crossfader & Export')}
+            className={`w-8 h-8 rounded-md border transition-colors cursor-pointer flex items-center justify-center shrink-0 ${
+              performanceOpen
+                ? 'border-[#506a3f] bg-[#212c1d] text-[#b7ef70]'
+                : 'border-[#2d362b] bg-[#191f18] text-[#cfd8ca] hover:text-[#b7ef70] hover:border-[#4b5d42]'
+            }`}
+          >
+            <Gauge className="w-4 h-4 shrink-0" />
+          </button>
+        )}
+
         <button
           type="button"
           data-testid="open-libraries-btn"
@@ -146,6 +233,19 @@ export const TopBar: React.FC<TopBarProps> = ({
         >
           <Folder className="w-4 h-4" />
         </button>
+
+        {onOpenShortcuts && (
+          <button
+            type="button"
+            data-testid="open-shortcuts-btn"
+            onClick={onOpenShortcuts}
+            aria-label="Keyboard shortcuts"
+            {...bindHover('Keyboard shortcuts (?)')}
+            className="w-8 h-8 rounded-md border border-[#2d362b] bg-[#191f18] text-[#b6c0af] hover:text-[#b7ef70] hover:border-[#4b5d42] transition-colors cursor-pointer flex items-center justify-center shrink-0"
+          >
+            <HelpCircle className="w-4 h-4" />
+          </button>
+        )}
 
         <button
           type="button"

@@ -1,4 +1,6 @@
-import type { AudioLoopData, FxNodeData, LoopNode, MidiWaveType, ProximityBeam } from '../types/loop';
+import type { AudioLoopData, FxNodeData, LoopNode, MidiWaveType, ProximityBeam, TimeSignature } from '../types/loop';
+import { getBeatsPerBar, getEffectiveNodeGain, isNodeEffectivelyMuted } from '../utils/dawMath';
+import { getEffectiveDurationSeconds } from '../utils/loopMath';
 import { midiPitchToFrequency } from '../utils/midiCodec';
 import {
   encodeWavPcm16,
@@ -356,13 +358,25 @@ class SynthEngine {
    * Synchronizes the live Web Audio graph with the current spatial proximity beams.
    * Multiple audio loops beaming into a single FX node literally sum into that FX's inputSum node.
    */
-  public syncProximityGraph(loops: LoopNode[], beams: ProximityBeam[]) {
+  public syncProximityGraph(loops: LoopNode[], beams: ProximityBeam[], crossfader = 0.5) {
     if (!this.ctx || !this.masterGain) return;
     const now = this.ctx.currentTime;
     const nodeMap = new Map(loops.map((l) => [l.id, l]));
     const nextHasMaster = loops.some((l) => l.kind === 'masterOut');
     const masterModeChanged = nextHasMaster !== this.hasMasterOutNodes;
     this.hasMasterOutNodes = nextHasMaster;
+
+    // Update source bus gains for mute/solo/crossfader responsiveness
+    for (const loop of loops) {
+      if (loop.kind === 'masterOut' || loop.kind === 'fx') continue;
+      const bus = this.sourceBuses.get(loop.id);
+      if (bus) {
+        const eff = isNodeEffectivelyMuted(loop, loops)
+          ? 0
+          : getEffectiveNodeGain(loop, loops, crossfader) / Math.max(0.05, loop.volume || 1);
+        bus.gain.setTargetAtTime(Math.min(1, Math.max(0, eff)), now, 0.02);
+      }
+    }
 
     if (masterModeChanged) {
       for (const bus of this.sourceBuses.values()) {
@@ -577,6 +591,166 @@ class SynthEngine {
     gain.connect(dest);
     osc.start(now);
     osc.stop(now + 0.095);
+  }
+
+  /** Crisp metronome click with optional downbeat accent. */
+  public playMetronomeClick(accent: boolean, volume = 0.5) {
+    const ctx = this.ensureContext();
+    if (!ctx || !this.masterGain) return;
+    const now = ctx.currentTime;
+    const level = Math.max(0.001, Math.min(1, volume)) * (accent ? 0.34 : 0.18);
+
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(accent ? 1320 : 880, now);
+    osc.frequency.exponentialRampToValueAtTime(accent ? 980 : 620, now + 0.03);
+
+    gain.gain.setValueAtTime(0.0001, now);
+    gain.gain.linearRampToValueAtTime(level, now + 0.002);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.05);
+
+    osc.connect(gain);
+    gain.connect(this.masterGain);
+    osc.start(now);
+    osc.stop(now + 0.06);
+  }
+
+  /**
+   * Renders the master mix of active loops to a downloadable stereo 16-bit WAV Blob
+   * using OfflineAudioContext for a chosen number of bars.
+   */
+  public async renderMasterBounceWav(
+    loops: LoopNode[],
+    folderName: string,
+    bpm: number,
+    bars: number,
+    timeSignature: TimeSignature = '4/4',
+    masterVolume = 0.72,
+    crossfader = 0.5,
+  ): Promise<Blob> {
+    const safeBars = Math.max(1, Math.min(32, Math.round(bars || 4)));
+    const safeBpm = Math.max(20, Math.min(240, bpm || 112));
+    const beatsPerBar = getBeatsPerBar(timeSignature);
+    const totalDurationSec = Math.max(0.5, ((safeBars * beatsPerBar) / safeBpm) * 60);
+    const sampleRate = 44100;
+    const totalFrames = Math.ceil(totalDurationSec * sampleRate);
+
+    const offline = new OfflineAudioContext(2, totalFrames, sampleRate);
+    const masterGain = offline.createGain();
+    masterGain.gain.value = Math.max(0, Math.min(1, masterVolume));
+    const comp = offline.createDynamicsCompressor();
+    comp.threshold.value = -10;
+    comp.ratio.value = 5;
+    masterGain.connect(comp);
+    comp.connect(offline.destination);
+
+    // Preload any referenced audio assets before scheduling
+    const loadedBuffers = new Map<string, AudioBuffer>();
+    for (const loop of loops) {
+      if (loop.kind === 'audio' && loop.audio?.assetPath && !isNodeEffectivelyMuted(loop, loops)) {
+        const buf = await this.loadAudioAsset(folderName, loop.audio.assetPath);
+        if (buf) loadedBuffers.set(loop.id, buf);
+      }
+    }
+
+    for (const loop of loops) {
+      if (loop.kind === 'masterOut' || loop.kind === 'fx' || loop.kind === 'audioInput' || loop.kind === 'midiInput') {
+        continue;
+      }
+      const effGain = getEffectiveNodeGain(loop, loops, crossfader);
+      if (effGain <= 0.001) continue;
+
+      const loopDurSec = Math.max(0.05, getEffectiveDurationSeconds(loop, safeBpm));
+      const repeats = Math.ceil(totalDurationSec / loopDurSec);
+
+      if (loop.kind === 'audio' && loop.audio) {
+        const rawBuf = loadedBuffers.get(loop.id);
+        if (!rawBuf) continue;
+        const tStart = Math.max(0, Math.min(0.99, loop.audio.trimStart));
+        const tEnd = Math.max(tStart + 0.01, Math.min(1, loop.audio.trimEnd));
+        const stretch = Math.max(0.25, Math.min(8, loop.audio.stretchRatio || 1));
+        const pitchMul = Math.pow(2, (loop.audio.pitchSemitones || 0) / 12);
+        const rate = Math.max(0.125, Math.min(8, pitchMul / stretch));
+        const regionStart = loop.audio.reverse ? (1 - tEnd) * rawBuf.duration : tStart * rawBuf.duration;
+        const regionDur = Math.max(0.02, (tEnd - tStart) * rawBuf.duration);
+
+        let playBuf = rawBuf;
+        if (loop.audio.reverse) {
+          playBuf = offline.createBuffer(rawBuf.numberOfChannels, rawBuf.length, rawBuf.sampleRate);
+          for (let ch = 0; ch < rawBuf.numberOfChannels; ch++) {
+            playBuf.getChannelData(ch).set(reverseSamples(rawBuf.getChannelData(ch)));
+          }
+        }
+
+        for (let r = 0; r < repeats; r++) {
+          const when = r * loopDurSec;
+          if (when >= totalDurationSec) break;
+          const src = offline.createBufferSource();
+          src.buffer = playBuf;
+          src.playbackRate.value = rate;
+          const g = offline.createGain();
+          g.gain.value = effGain;
+          src.connect(g);
+          g.connect(masterGain);
+          src.start(when, regionStart, Math.min(regionDur, (totalDurationSec - when) * rate));
+        }
+      } else if (loop.kind === 'midi' && loop.midi) {
+        const lenBeats = Math.max(0.25, loop.midi.lengthBeats);
+        const secPerBeat = (loopDurSec / lenBeats) * Math.max(0.25, loop.midi.stretchRatio || 1);
+        for (let r = 0; r < repeats; r++) {
+          const baseTime = r * loopDurSec;
+          for (const note of loop.midi.notes) {
+            const normStart = ((note.startBeat / lenBeats) % 1 + 1) % 1;
+            const t = baseTime + normStart * loopDurSec;
+            if (t >= totalDurationSec) continue;
+            const dur = Math.max(0.05, Math.min(totalDurationSec - t, note.durationBeats * secPerBeat));
+            const pitch = Math.max(0, Math.min(127, note.pitch + loop.midi.transpose));
+            const osc = offline.createOscillator();
+            const g = offline.createGain();
+            osc.type = loop.midi.wave || 'triangle';
+            osc.frequency.value = midiPitchToFrequency(pitch);
+            const lvl = Math.max(0.001, note.velocity * effGain * 0.34);
+            g.gain.setValueAtTime(0.0001, t);
+            g.gain.linearRampToValueAtTime(lvl, t + 0.008);
+            g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+            osc.connect(g);
+            g.connect(masterGain);
+            osc.start(t);
+            osc.stop(t + dur + 0.02);
+          }
+        }
+      } else if (loop.kind === 'trigger') {
+        for (let r = 0; r < repeats; r++) {
+          const baseTime = r * loopDurSec;
+          for (let p = 0; p < loop.numPoints; p++) {
+            if (!loop.activePoints[p]) continue;
+            const t = baseTime + (p / Math.max(1, loop.numPoints)) * loopDurSec;
+            if (t >= totalDurationSec) continue;
+            const osc = offline.createOscillator();
+            const g = offline.createGain();
+            osc.type = 'sine';
+            osc.frequency.setValueAtTime(520, t);
+            osc.frequency.exponentialRampToValueAtTime(280, t + 0.045);
+            g.gain.setValueAtTime(0.0001, t);
+            g.gain.linearRampToValueAtTime(effGain * 0.22, t + 0.004);
+            g.gain.exponentialRampToValueAtTime(0.0001, t + 0.085);
+            osc.connect(g);
+            g.connect(masterGain);
+            osc.start(t);
+            osc.stop(t + 0.095);
+          }
+        }
+      }
+    }
+
+    const rendered = await offline.startRendering();
+    const channels: Float32Array[] = [];
+    for (let ch = 0; ch < rendered.numberOfChannels; ch++) {
+      channels.push(new Float32Array(rendered.getChannelData(ch)));
+    }
+    const wavBytes = encodeWavPcm16(channels, rendered.sampleRate);
+    return new Blob([wavBytes.slice().buffer as ArrayBuffer], { type: 'audio/wav' });
   }
 
   /** Polyphonic neutral MIDI note synth playback. */

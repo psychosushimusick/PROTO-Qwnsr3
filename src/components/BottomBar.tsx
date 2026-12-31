@@ -1,7 +1,14 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Play, Pause, Square, Volume2, VolumeX, Minus, Plus } from 'lucide-react';
-import type { TransportStatus } from '../types/loop';
+import type { TimeSignature, TransportStatus } from '../types/loop';
 import { formatTimeClock } from '../utils/loopMath';
+import {
+  MAX_BPM,
+  MIN_BPM,
+  clampBpm,
+  computeTapTempo,
+  formatBarBeatSub,
+} from '../utils/dawMath';
 import { useHoverLabel } from './HoverLabelContext';
 
 interface BottomBarProps {
@@ -9,25 +16,41 @@ interface BottomBarProps {
   // Lobby info
   workspaceName?: string;
   canvasCount?: number;
+  lastSavedAt?: number | null;
   // Canvas transport
   transportStatus?: TransportStatus;
   bpm?: number;
+  timeSignature?: TimeSignature;
+  metronomeEnabled?: boolean;
+  metronomeFlash?: 'accent' | 'beat' | null;
+  countInBeatsRemaining?: number;
   masterVolume?: number;
   beatPosition?: number;
   elapsedSeconds?: number;
   onPlay?: () => void;
   onPause?: () => void;
   onStop?: () => void;
-  onChangeBpm?: (bpm: number) => void;
+  onChangeBpm?: (bpm: number, commitImmediate?: boolean) => void;
+  onToggleMetronome?: () => void;
   onChangeVolume?: (vol: number) => void;
+}
+
+function formatSavedClock(ts: number): string {
+  const d = new Date(ts);
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`;
 }
 
 export const BottomBar: React.FC<BottomBarProps> = ({
   mode,
   workspaceName,
   canvasCount = 0,
+  lastSavedAt = null,
   transportStatus = 'stopped',
   bpm = 112,
+  timeSignature = '4/4',
+  metronomeEnabled = false,
+  metronomeFlash = null,
+  countInBeatsRemaining = 0,
   masterVolume = 0.72,
   beatPosition = 0,
   elapsedSeconds = 0,
@@ -35,11 +58,21 @@ export const BottomBar: React.FC<BottomBarProps> = ({
   onPause,
   onStop,
   onChangeBpm,
+  onToggleMetronome,
   onChangeVolume,
 }) => {
   const { label, bindHover } = useHoverLabel();
   const [displayedLabel, setDisplayedLabel] = useState<string>('');
   const [visible, setVisible] = useState<boolean>(false);
+  const [bpmDraft, setBpmDraft] = useState<string>(String(bpm));
+  const [bpmFocused, setBpmFocused] = useState(false);
+  const tapTimesRef = useRef<number[]>([]);
+
+  useEffect(() => {
+    if (!bpmFocused) {
+      setBpmDraft(String(bpm));
+    }
+  }, [bpm, bpmFocused]);
 
   // Smooth fade-in and fade-out while retaining last text during fade-out
   useEffect(() => {
@@ -51,9 +84,31 @@ export const BottomBar: React.FC<BottomBarProps> = ({
     }
   }, [label]);
 
-  const bar = Math.floor(beatPosition / 4) + 1;
-  const beat = (Math.floor(beatPosition) % 4) + 1;
-  const sub = Math.floor((beatPosition % 1) * 4) + 1;
+  const commitBpmDraft = (raw: string) => {
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed)) {
+      setBpmDraft(String(bpm));
+      return;
+    }
+    const next = clampBpm(parsed);
+    setBpmDraft(String(next));
+    onChangeBpm?.(next, true);
+  };
+
+  const handleTapTempo = () => {
+    const now = performance.now();
+    const prev = tapTimesRef.current.filter((t) => now - t < 2500);
+    prev.push(now);
+    tapTimesRef.current = prev.slice(-8);
+    const tapped = computeTapTempo(tapTimesRef.current);
+    if (tapped !== null) {
+      const next = clampBpm(tapped);
+      setBpmDraft(String(next));
+      onChangeBpm?.(next, true);
+    }
+  };
+
+  const readout = formatBarBeatSub(beatPosition, timeSignature);
 
   return (
     <footer
@@ -71,7 +126,7 @@ export const BottomBar: React.FC<BottomBarProps> = ({
                 aria-label="Play"
                 aria-pressed={transportStatus === 'playing'}
                 onClick={onPlay}
-                {...bindHover('Play')}
+                {...bindHover('Play (Space)')}
                 className={`w-8 h-8 rounded-md border flex items-center justify-center transition-colors cursor-pointer ${
                   transportStatus === 'playing'
                     ? 'bg-[#b7ef70] border-[#b7ef70] text-[#141c10]'
@@ -110,8 +165,17 @@ export const BottomBar: React.FC<BottomBarProps> = ({
             </div>
 
             <div className="hidden sm:flex items-center gap-2 pl-2 border-l border-[#262f25] font-mono text-[11px] tabular-nums text-[#cfd8c8] whitespace-nowrap">
-              <span data-testid="transport-bar-readout">
-                {String(bar).padStart(2, '0')}.{beat}.{sub}
+              {countInBeatsRemaining > 0 ? (
+                <span data-testid="transport-countin-readout" className="text-[#f0c96d] font-semibold">
+                  IN {Math.ceil(countInBeatsRemaining)}
+                </span>
+              ) : (
+                <span data-testid="transport-bar-readout">
+                  {readout}
+                </span>
+              )}
+              <span className="text-[#788573] text-[10px]" data-testid="transport-timesig-readout">
+                {timeSignature}
               </span>
               <span className="text-[#5d6958]" aria-hidden="true">/</span>
               <span data-testid="transport-time-readout" className="text-[#95a28f]">
@@ -124,13 +188,19 @@ export const BottomBar: React.FC<BottomBarProps> = ({
             <span>{workspaceName || 'default'}</span>
             <span aria-hidden="true">·</span>
             <span>{canvasCount}</span>
+            {lastSavedAt && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="text-[#7da365]">Saved {formatSavedClock(lastSavedAt)}</span>
+              </>
+            )}
           </div>
         )}
       </div>
 
       {/* Center zone: Fading hover label */}
       <div
-        className="flex items-center justify-center min-w-[160px] max-w-[42vw] px-2 pointer-events-none select-none"
+        className="flex items-center justify-center min-w-[140px] max-w-[38vw] px-2 pointer-events-none select-none"
         aria-live="polite"
       >
         <span
@@ -144,36 +214,101 @@ export const BottomBar: React.FC<BottomBarProps> = ({
       </div>
 
       {/* Right zone */}
-      <div className="flex items-center justify-end gap-2.5 min-w-0">
+      <div className="flex items-center justify-end gap-2 min-w-0">
         {mode === 'canvas' ? (
           <>
+            {onToggleMetronome && (
+              <button
+                type="button"
+                data-testid="bottom-metronome-btn"
+                aria-label={metronomeEnabled ? 'Disable metronome' : 'Enable metronome'}
+                aria-pressed={metronomeEnabled}
+                onClick={onToggleMetronome}
+                {...bindHover(metronomeEnabled ? 'Metronome ON' : 'Metronome OFF')}
+                className={`h-7 px-2 rounded border font-mono text-[10px] flex items-center gap-1.5 cursor-pointer shrink-0 transition-colors ${
+                  metronomeEnabled
+                    ? 'border-[#506a3f] bg-[#212c1d] text-[#b7ef70]'
+                    : 'border-[#2c362a] bg-[#1b2119] text-[#98a492] hover:text-white'
+                }`}
+              >
+                <span
+                  data-testid="metronome-flash-led"
+                  className={`w-2 h-2 rounded-full transition-transform duration-75 ${
+                    metronomeFlash === 'accent'
+                      ? 'bg-[#f0c96d] scale-125 shadow-[0_0_8px_#f0c96d]'
+                      : metronomeFlash === 'beat'
+                        ? 'bg-[#b7ef70] scale-110 shadow-[0_0_6px_#b7ef70]'
+                        : metronomeEnabled
+                          ? 'bg-[#4f6d3d]'
+                          : 'bg-[#364036]'
+                  }`}
+                  aria-hidden="true"
+                />
+                <span>Click</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              data-testid="tap-tempo-btn"
+              aria-label="Tap tempo"
+              onClick={handleTapTempo}
+              {...bindHover('Tap repeatedly to set tempo')}
+              className="hidden sm:flex h-6 px-1.5 rounded border border-[#2c362a] bg-[#1b2119] text-[#aebba6] hover:text-[#b7ef70] hover:border-[#4d683e] font-mono text-[10px] items-center cursor-pointer shrink-0"
+            >
+              Tap
+            </button>
+
             <div className="flex items-center gap-1 shrink-0">
               <button
                 type="button"
                 aria-label="Decrease BPM"
-                onClick={() => onChangeBpm?.(Math.max(40, bpm - 1))}
+                onClick={() => onChangeBpm?.(clampBpm(bpm - 1), true)}
                 {...bindHover('Decrease BPM')}
                 className="w-6 h-6 rounded bg-[#1b2119] border border-[#2c362a] flex items-center justify-center text-[#aebba6] hover:text-[#b7ef70] cursor-pointer"
               >
                 <Minus className="w-3 h-3" />
               </button>
-              <input
-                type="number"
-                aria-label="Tempo BPM"
-                min={40}
-                max={240}
-                value={bpm}
-                onChange={(e) => {
-                  const val = Number(e.target.value);
-                  if (Number.isFinite(val)) onChangeBpm?.(Math.max(40, Math.min(240, Math.round(val))));
-                }}
-                {...bindHover('Tempo (BPM)')}
-                className="w-10 bg-transparent text-center font-mono font-semibold text-xs tabular-nums text-[#edf2e8] focus:outline-none focus:text-[#b7ef70]"
-              />
+              {(() => {
+                const hoverProps = bindHover(`Tempo (${MIN_BPM}–${MAX_BPM} BPM) · Enter to commit`);
+                return (
+                  <input
+                    type="number"
+                    data-testid="bpm-input"
+                    aria-label="Tempo BPM"
+                    min={MIN_BPM}
+                    max={MAX_BPM}
+                    value={bpmDraft}
+                    onMouseEnter={hoverProps.onMouseEnter}
+                    onMouseLeave={hoverProps.onMouseLeave}
+                    onFocus={() => {
+                      hoverProps.onFocus();
+                      setBpmFocused(true);
+                      setBpmDraft(String(bpm));
+                    }}
+                    onChange={(e) => setBpmDraft(e.target.value)}
+                    onBlur={() => {
+                      hoverProps.onBlur();
+                      setBpmFocused(false);
+                      commitBpmDraft(bpmDraft);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        commitBpmDraft((e.target as HTMLInputElement).value);
+                        (e.target as HTMLInputElement).blur();
+                      } else if (e.key === 'Escape') {
+                        setBpmDraft(String(bpm));
+                        (e.target as HTMLInputElement).blur();
+                      }
+                    }}
+                    className="w-11 bg-[#171d16] border border-[#2c362a] rounded px-1 py-0.5 text-center font-mono font-semibold text-xs tabular-nums text-[#edf2e8] focus:outline-none focus:border-[#b7ef70] focus:text-[#b7ef70]"
+                  />
+                );
+              })()}
               <button
                 type="button"
                 aria-label="Increase BPM"
-                onClick={() => onChangeBpm?.(Math.min(240, bpm + 1))}
+                onClick={() => onChangeBpm?.(clampBpm(bpm + 1), true)}
                 {...bindHover('Increase BPM')}
                 className="w-6 h-6 rounded bg-[#1b2119] border border-[#2c362a] flex items-center justify-center text-[#aebba6] hover:text-[#b7ef70] cursor-pointer"
               >

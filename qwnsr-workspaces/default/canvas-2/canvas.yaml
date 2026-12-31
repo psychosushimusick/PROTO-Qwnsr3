@@ -1,0 +1,212 @@
+schema: qwnsr/1
+id: canvas-1798751492858-1
+name: Canvas 2
+bpm: 112
+masterVolume: 0.72
+updatedAt: 1798753009164
+timeSignature: 4/4
+launchQuantization: bar
+metronome:
+  enabled: false
+  volume: 0.5
+  accent: true
+  countInBars: 0
+scenes:
+  - id: scene-1798752883164-6890
+    name: Scene 1
+    createdAt: 1798752883164
+    crossfader: 0.5
+    nodes:
+      - id: root-loop
+        muteSound: false
+        solo: false
+        volume: 0.46
+        radius: 132
+        x: -140
+        y: 0
+        crossfadeGroup: none
+      - id: loop-1798751498124-3
+        muteSound: false
+        solo: false
+        volume: 0.46
+        radius: 58.08
+        x: -140
+        y: -287.76
+        crossfadeGroup: none
+      - id: masterOut-1798751492858-2
+        muteSound: false
+        solo: false
+        volume: 0.458
+        radius: 84
+        x: 220
+        y: 0
+        crossfadeGroup: none
+      - id: fx-1798751545877-1
+        muteSound: false
+        solo: false
+        volume: 0.458
+        radius: 72
+        x: -382.09
+        y: -280.21
+        crossfadeGroup: none
+        fx:
+          signalType: audio
+          fxType: delay
+          mix: 0.55
+          param1: 0.38
+          param2: 0.45
+loops:
+  - id: root-loop
+    name: QA Root
+    kind: empty
+    mode: continuous
+    retriggerOnTrigger: true
+    position:
+      x: -140
+      y: 0
+    radius: 132
+    refRadius: 132
+    duration:
+      mode: musical
+      beats: 4
+      seconds: 2.1429
+    divisions: 8
+    activePoints:
+      - false
+      - false
+      - false
+      - false
+      - false
+      - false
+      - false
+      - false
+    muteSound: false
+    volume: 0.46
+    children:
+      - id: loop-1798751498124-3
+        name: MIDI 3
+        kind: midi
+        mode: continuous
+        retriggerOnTrigger: true
+        parentPointIndex: 0
+        position:
+          x: -140
+          y: -287.76
+        radius: 58.08
+        refRadius: 58.08
+        duration:
+          mode: musical
+          beats: 2
+          seconds: 1.0714
+        divisions: 8
+        activePoints:
+          - false
+          - false
+          - false
+          - false
+          - false
+          - false
+          - false
+          - false
+        muteSound: false
+        volume: 0.46
+        midi:
+          assetPath: null
+          fileName: null
+          wave: triangle
+          transpose: 0
+          stretchRatio: 1
+          lengthBeats: 4
+          notes:
+            - id: n-myc279hl-847
+              pitch: 60
+              startBeat: 0
+              durationBeats: 0.25
+              velocity: 0.82
+            - id: n-myc27aad-626
+              pitch: 64
+              startBeat: 1
+              durationBeats: 0.25
+              velocity: 0.82
+      - id: loop-1798752889232-1
+        name: MIDI 1
+        kind: midi
+        mode: continuous
+        retriggerOnTrigger: true
+        parentPointIndex: 1
+        position:
+          x: 70.01
+          y: -210.01
+        radius: 58.08
+        refRadius: 58.08
+        duration:
+          mode: musical
+          beats: 4
+          seconds: 2.1429
+        divisions: 8
+        activePoints:
+          - false
+          - false
+          - false
+          - false
+          - false
+          - false
+          - false
+          - false
+        muteSound: false
+        volume: 0.458
+        midi:
+          assetPath: null
+          fileName: null
+          wave: triangle
+          transpose: 0
+          stretchRatio: 1
+          lengthBeats: 4
+          notes: []
+  - id: masterOut-1798751492858-2
+    name: Master Out
+    kind: masterOut
+    mode: continuous
+    retriggerOnTrigger: false
+    position:
+      x: 220
+      y: 0
+    radius: 84
+    refRadius: 84
+    duration:
+      mode: musical
+      beats: 4
+      seconds: 2
+    divisions: 1
+    activePoints:
+      - false
+    muteSound: false
+    volume: 0.458
+    masterOut:
+      channelCount: 2
+      config: stereo
+  - id: fx-1798751545877-1
+    name: Delay 4
+    kind: fx
+    mode: continuous
+    retriggerOnTrigger: false
+    position:
+      x: -382.09
+      y: -280.21
+    radius: 72
+    refRadius: 72
+    duration:
+      mode: musical
+      beats: 4
+      seconds: 2
+    divisions: 1
+    activePoints:
+      - false
+    muteSound: false
+    volume: 0.458
+    fx:
+      signalType: audio
+      fxType: delay
+      mix: 0.55
+      param1: 0.38
+      param2: 0.45

@@ -137,16 +137,17 @@ export const HardwareIoPanel: React.FC<HardwareIoPanelProps> = ({ open, onClose 
         <div className="flex items-center gap-2 flex-wrap sm:flex-nowrap">
           <button
             type="button"
-            aria-label={bus.enabled ? `Disable ${bus.name}` : `Enable ${bus.name}`}
+            aria-label={`${bus.name}: ${bus.enabled ? 'Enabled' : 'Disabled'} (toggle)`}
             aria-pressed={bus.enabled}
             onClick={() => hardwareIoEngine.updateAudioBus(bus.id, { enabled: !bus.enabled })}
-            className={`w-6 h-6 rounded border flex items-center justify-center shrink-0 cursor-pointer transition-colors ${
+            className={`h-6 px-2 rounded border font-mono text-[9.5px] font-semibold flex items-center gap-1 shrink-0 cursor-pointer transition-colors ${
               bus.enabled
-                ? 'border-[#e08b36] bg-[#3b2611] text-[#ff9f38]'
-                : 'border-[#333c34] bg-[#151915] text-[#6d786c]'
+                ? 'border-[#e08b36] bg-[#3b2611] text-[#ffbe73]'
+                : 'border-[#333c34] bg-[#151915] text-[#859184] hover:text-white'
             }`}
           >
-            <Power className="w-3 h-3" />
+            <Power className="w-2.5 h-2.5" />
+            <span>{bus.enabled ? 'Enabled' : 'Disabled'}</span>
           </button>
 
           <span className="px-1.5 py-0.5 rounded bg-[#242b24] font-mono text-[10px] text-[#c7d1c5] uppercase shrink-0">
@@ -277,16 +278,17 @@ export const HardwareIoPanel: React.FC<HardwareIoPanelProps> = ({ open, onClose 
           <div className="flex items-center gap-2 min-w-0">
             <button
               type="button"
-              aria-label={dev.enabled ? `Disable ${dev.name}` : `Enable ${dev.name}`}
+              aria-label={`${dev.name}: ${dev.enabled ? 'Enabled' : 'Disabled'} (toggle)`}
               aria-pressed={dev.enabled}
               onClick={() => hardwareIoEngine.updateMidiDevice(dev.id, { enabled: !dev.enabled })}
-              className={`w-6 h-6 rounded border flex items-center justify-center shrink-0 cursor-pointer ${
+              className={`h-6 px-2 rounded border font-mono text-[9.5px] font-semibold flex items-center gap-1 shrink-0 cursor-pointer ${
                 dev.enabled
-                  ? 'border-[#e08b36] bg-[#3b2611] text-[#ff9f38]'
-                  : 'border-[#333c34] bg-[#151915] text-[#6d786c]'
+                  ? 'border-[#e08b36] bg-[#3b2611] text-[#ffbe73]'
+                  : 'border-[#333c34] bg-[#151915] text-[#859184] hover:text-white'
               }`}
             >
-              <Power className="w-3 h-3" />
+              <Power className="w-2.5 h-2.5" />
+              <span>{dev.enabled ? 'Enabled' : 'Disabled'}</span>
             </button>
             <span
               className={`px-1.5 py-0.5 rounded font-mono text-[9px] font-semibold uppercase shrink-0 ${

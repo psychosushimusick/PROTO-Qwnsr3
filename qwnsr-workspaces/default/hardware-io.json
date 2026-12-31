@@ -1,0 +1,35 @@
+{
+  "audioDriver": {
+    "inputDeviceId": "default",
+    "outputDeviceId": "default",
+    "sampleRate": 48000,
+    "bufferSize": 256,
+    "inputLatencyMs": 5.33,
+    "outputLatencyMs": 5.33,
+    "monitoringEnabled": false
+  },
+  "audioInputs": [
+    {
+      "id": "bus-in-stereo-1",
+      "name": "Stereo In",
+      "direction": "in",
+      "channels": "stereo",
+      "channelStart": 1,
+      "deviceId": "default",
+      "enabled": false
+    }
+  ],
+  "audioOutputs": [
+    {
+      "id": "bus-out-stereo-main",
+      "name": "Stereo Out",
+      "direction": "out",
+      "channels": "stereo",
+      "channelStart": 1,
+      "deviceId": "default",
+      "enabled": true,
+      "isMain": true
+    }
+  ],
+  "midiDevices": []
+}

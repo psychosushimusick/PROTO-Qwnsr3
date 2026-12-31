@@ -26,14 +26,20 @@ import {
   Mic,
   Keyboard,
   SlidersHorizontal,
+  Copy,
+  Headphones,
+  Disc,
 } from 'lucide-react';
 import type {
+  CrossfadeGroup,
   DurationUnit,
+  FollowActionType,
   FxType,
   LoopKind,
   LoopMode,
   LoopNode,
   SpeakerConfig,
+  TimeSignature,
 } from '../types/loop';
 import type { LibraryClipKind } from '../types/hardware';
 import {
@@ -61,11 +67,14 @@ import {
   SPEAKER_CONFIGS,
   computeProximityBeams,
   createDefaultFxData,
+  gainToRadius,
   getBeamColor,
   getFxLabel,
+  getNodeRadiusBounds,
   getSpeakerChannelCount,
   isNonLoopKind,
 } from '../utils/proximityMath';
+import { getBeatsPerBar, isSoloSafeNode } from '../utils/dawMath';
 import { hardwareIoEngine } from '../audio/hardwareIoEngine';
 import { synthEngine } from '../audio/synthEngine';
 import { AudioLoopEditor } from './AudioLoopEditor';
@@ -76,6 +85,7 @@ import { useHoverLabel } from './HoverLabelContext';
 interface InspectorPanelProps {
   folderName: string;
   bpm: number;
+  timeSignature?: TimeSignature;
   loops: LoopNode[];
   selectedLoop: LoopNode;
   isRootPlaying: boolean;
@@ -90,6 +100,8 @@ interface InspectorPanelProps {
   onResizePoints: (loopId: string, nextCount: number) => void;
   onTogglePoint: (loopId: string, pointIndex: number) => void;
   onAddChild: (parentId: string, mode?: LoopMode, kind?: LoopKind) => void;
+  onDuplicateNode?: (loopId: string) => void;
+  onPunchInRecord?: (loopId: string) => void;
   onFocusLoop: (loopId: string) => void;
   onDeleteBranch: (loopId: string) => void;
   onToggleRootPlay: (rootId: string) => void;
@@ -127,6 +139,7 @@ function getFxParamMeta(fxType: FxType): { p1Label: string; p2Label: string | nu
 export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   folderName,
   bpm,
+  timeSignature = '4/4',
   loops,
   selectedLoop,
   isRootPlaying,
@@ -141,6 +154,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   onResizePoints,
   onTogglePoint,
   onAddChild,
+  onDuplicateNode,
+  onPunchInRecord,
   onFocusLoop,
   onDeleteBranch,
   onToggleRootPlay,
@@ -150,6 +165,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
 }) => {
   const { bindHover } = useHoverLabel();
   const nonLoop = isNonLoopKind(selectedLoop.kind);
+  const soloSafe = isSoloSafeNode(selectedLoop);
+  const beatsPerBar = getBeatsPerBar(timeSignature);
   const isRoot = selectedLoop.parentId === null;
   const depth = getLoopDepth(loops, selectedLoop.id);
   const directChildren = loops
@@ -175,14 +192,14 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
     } else if (durationUnit === 'time') {
       setDurationUnit('beats');
     }
-    const beatsVal = nextUnit === 'bars' ? selectedLoop.durationBeats / 4 : selectedLoop.durationBeats;
+    const beatsVal = nextUnit === 'bars' ? selectedLoop.durationBeats / beatsPerBar : selectedLoop.durationBeats;
     setMusicalDraft(String(Number(beatsVal.toFixed(4))));
 
     const hms = secondsToHms(selectedLoop.durationSeconds);
     setHoursDraft(String(hms.hours));
     setMinsDraft(String(hms.minutes));
     setSecsDraft(String(hms.seconds));
-  }, [selectedLoop.id, selectedLoop.durationMode, selectedLoop.durationBeats, selectedLoop.durationSeconds]);
+  }, [selectedLoop.id, selectedLoop.durationMode, selectedLoop.durationBeats, selectedLoop.durationSeconds, beatsPerBar]);
 
   useEffect(() => {
     setDivisionsDraft(String(selectedLoop.numPoints));
@@ -202,7 +219,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
       });
     } else {
       const beats = getEffectiveDurationBeats(selectedLoop, bpm);
-      setMusicalDraft(String(Number((next === 'bars' ? beats / 4 : beats).toFixed(4))));
+      setMusicalDraft(String(Number((next === 'bars' ? beats / beatsPerBar : beats).toFixed(4))));
       onUpdateLoop(selectedLoop.id, {
         durationMode: 'musical',
         durationBeats: beats,
@@ -213,11 +230,11 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   const commitMusicalDuration = (raw: string) => {
     const parsed = Number(raw);
     if (!Number.isFinite(parsed) || parsed <= 0) {
-      const resetVal = durationUnit === 'bars' ? selectedLoop.durationBeats / 4 : selectedLoop.durationBeats;
+      const resetVal = durationUnit === 'bars' ? selectedLoop.durationBeats / beatsPerBar : selectedLoop.durationBeats;
       setMusicalDraft(String(Number(resetVal.toFixed(4))));
       return;
     }
-    const beats = clampDurationBeats(durationUnit === 'bars' ? parsed * 4 : parsed);
+    const beats = clampDurationBeats(durationUnit === 'bars' ? parsed * beatsPerBar : parsed);
     onUpdateLoop(selectedLoop.id, {
       durationMode: 'musical',
       durationBeats: beats,
@@ -968,7 +985,9 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
 
                 <button
                   type="button"
+                  data-testid="inspector-mute-btn"
                   aria-label={selectedLoop.muteSound ? 'Unmute node' : 'Mute node'}
+                  aria-pressed={selectedLoop.muteSound}
                   onClick={() => onUpdateLoop(selectedLoop.id, { muteSound: !selectedLoop.muteSound })}
                   {...bindHover(selectedLoop.muteSound ? 'Unmute' : 'Mute')}
                   className={`w-9 h-9 rounded-lg border flex items-center justify-center cursor-pointer transition-colors shrink-0 ${
@@ -979,7 +998,72 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 >
                   {selectedLoop.muteSound ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
                 </button>
+
+                <button
+                  type="button"
+                  data-testid="inspector-solo-btn"
+                  aria-label={selectedLoop.solo ? 'Unsolo node' : 'Solo node'}
+                  aria-pressed={Boolean(selectedLoop.solo)}
+                  onClick={() => onUpdateLoop(selectedLoop.id, { solo: !selectedLoop.solo })}
+                  {...bindHover(selectedLoop.solo ? 'Solo ON' : 'Solo node')}
+                  className={`w-9 h-9 rounded-lg border font-mono text-xs font-bold flex items-center justify-center cursor-pointer transition-colors shrink-0 ${
+                    selectedLoop.solo
+                      ? 'border-[#d4ab48] bg-[#362c14] text-[#f0c96d]'
+                      : 'border-[#2f392d] bg-[#1c221b] text-[#9aa894] hover:text-[#f0c96d]'
+                  }`}
+                >
+                  S
+                </button>
               </div>
+
+              {/* Record-Arm, Input Monitor & Quantized Punch-In for audio/MIDI loops */}
+              {(selectedLoop.kind === 'audio' || selectedLoop.kind === 'midi') && (
+                <div className="flex items-center gap-1.5 pt-1">
+                  <button
+                    type="button"
+                    data-testid="inspector-record-arm-btn"
+                    aria-pressed={Boolean(selectedLoop.recordArm)}
+                    onClick={() => onUpdateLoop(selectedLoop.id, { recordArm: !selectedLoop.recordArm })}
+                    {...bindHover('Arm loop for recording')}
+                    className={`flex-1 h-7 rounded border font-mono text-[10px] flex items-center justify-center gap-1 cursor-pointer transition-colors ${
+                      selectedLoop.recordArm
+                        ? 'border-[#a64447] bg-[#361618] text-[#ff8e92] font-semibold'
+                        : 'border-[#2f392d] bg-[#1a2019] text-[#98a492] hover:text-white'
+                    }`}
+                  >
+                    <Disc className="w-3 h-3" />
+                    <span>{selectedLoop.recordArm ? 'Armed' : 'Arm'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    data-testid="inspector-input-monitor-btn"
+                    aria-pressed={Boolean(selectedLoop.inputMonitor)}
+                    onClick={() => onUpdateLoop(selectedLoop.id, { inputMonitor: !selectedLoop.inputMonitor })}
+                    {...bindHover('Input monitoring')}
+                    className={`flex-1 h-7 rounded border font-mono text-[10px] flex items-center justify-center gap-1 cursor-pointer transition-colors ${
+                      selectedLoop.inputMonitor
+                        ? 'border-[#58d1b5] bg-[#17302c] text-[#9ef2de]'
+                        : 'border-[#2f392d] bg-[#1a2019] text-[#98a492] hover:text-white'
+                    }`}
+                  >
+                    <Headphones className="w-3 h-3" />
+                    <span>Monitor</span>
+                  </button>
+
+                  {onPunchInRecord && (
+                    <button
+                      type="button"
+                      data-testid="inspector-punch-in-btn"
+                      onClick={() => onPunchInRecord(selectedLoop.id)}
+                      {...bindHover('Quantized punch-in record')}
+                      className="h-7 px-2 rounded border border-[#5d3738] bg-[#261616] text-[#f2a291] hover:border-[#ff5a5f] font-mono text-[10px] cursor-pointer"
+                    >
+                      Punch
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
 
             {/* Duration (also serves as the retrospective recording buffer length for data loops) */}
@@ -1242,30 +1326,126 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
           </>
         )}
 
-        {/* Read-only Output Gain readout — adjusted strictly by resizing the node on canvas */}
-        <div className="p-3.5 space-y-1.5" data-testid="gain-readout">
+        {/* Performance: Crossfader Group, Solo-Safe & Follow Action */}
+        <div className="p-3.5 border-b border-[#262e24] space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-mono text-[10px] text-[#8d9a87]">Crossfader</span>
+            <div className="flex items-center gap-1 bg-[#1a2019] p-0.5 rounded border border-[#2a3328]">
+              {(['none', 'A', 'B'] as CrossfadeGroup[]).map((grp) => (
+                <button
+                  key={grp}
+                  type="button"
+                  data-testid={`crossfade-group-${grp}`}
+                  aria-pressed={(selectedLoop.crossfadeGroup ?? 'none') === grp}
+                  onClick={() => onUpdateLoop(selectedLoop.id, { crossfadeGroup: grp })}
+                  className={`px-2 py-0.5 rounded font-mono text-[9.5px] cursor-pointer ${
+                    (selectedLoop.crossfadeGroup ?? 'none') === grp
+                      ? grp === 'A'
+                        ? 'bg-[#1a343b] text-[#7bd3e8] font-semibold'
+                        : grp === 'B'
+                          ? 'bg-[#362617] text-[#f2a66d] font-semibold'
+                          : 'bg-[#2a3428] text-[#e6ede0]'
+                      : 'text-[#879481] hover:text-white'
+                  }`}
+                >
+                  {grp === 'none' ? 'Off' : grp}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {soloSafe && (
+            <div className="flex items-center justify-between font-mono text-[10px] text-[#7da365]">
+              <span>Solo routing</span>
+              <span>Solo-safe</span>
+            </div>
+          )}
+
+          {!nonLoop && isRoot && (
+            <div className="space-y-1.5 pt-1 border-t border-[#222a21]">
+              <div className="flex items-center justify-between font-mono text-[10px] text-[#8d9a87]">
+                <span>Follow action</span>
+                {(selectedLoop.followAction?.action ?? 'none') !== 'none' && (
+                  <label className="flex items-center gap-1 text-[9.5px]">
+                    <span>after</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={64}
+                      aria-label="Follow action bars"
+                      value={selectedLoop.followAction?.bars ?? 4}
+                      onChange={(e) =>
+                        onUpdateLoop(selectedLoop.id, {
+                          followAction: {
+                            action: selectedLoop.followAction?.action ?? 'stop',
+                            bars: Math.max(1, Math.min(64, Math.round(Number(e.target.value) || 4))),
+                          },
+                        })
+                      }
+                      className="w-10 bg-[#1a2019] border border-[#2f392d] rounded px-1 py-0.5 text-center font-mono text-[10px] tabular-nums text-[#e6ede0]"
+                    />
+                    <span>bars</span>
+                  </label>
+                )}
+              </div>
+              <select
+                data-testid="follow-action-select"
+                aria-label="Follow action"
+                value={selectedLoop.followAction?.action ?? 'none'}
+                onChange={(e) =>
+                  onUpdateLoop(selectedLoop.id, {
+                    followAction: {
+                      action: e.target.value as FollowActionType,
+                      bars: selectedLoop.followAction?.bars ?? 4,
+                    },
+                  })
+                }
+                className="w-full bg-[#1b221a] border border-[#2f392d] rounded-md px-2 py-1 text-[10.5px] font-mono text-[#e2eadb] focus:outline-none focus:border-[#b7ef70] cursor-pointer"
+              >
+                <option value="none">None (loop continuously)</option>
+                <option value="stop">Stop after N bars</option>
+                <option value="playNext">Play next root loop</option>
+                <option value="randomScene">Launch random scene</option>
+              </select>
+            </div>
+          )}
+        </div>
+
+        {/* Canonical Output Gain slider — synced 1:1 with canvas node radius */}
+        <div className="p-3.5 space-y-2" data-testid="gain-readout">
           <div className="flex items-center justify-between font-mono text-[10px] text-[#8d9a87]">
             <span>Output Gain</span>
             <span className="tabular-nums text-[#e6ede0]" data-testid="gain-percent-value">
               {Math.round(selectedLoop.volume * 100)}%
             </span>
           </div>
-          <div className="h-1.5 w-full rounded-full bg-[#1e261d] overflow-hidden">
-            <div
-              className="h-full rounded-full transition-[width] duration-75"
-              style={{
-                width: `${Math.max(0, Math.min(100, selectedLoop.volume * 100))}%`,
-                backgroundColor: nodeColor,
-              }}
-            />
-          </div>
+          <input
+            type="range"
+            data-testid="inspector-gain-slider"
+            aria-label="Output gain"
+            min={0}
+            max={1}
+            step={0.01}
+            value={Math.max(0, Math.min(1, selectedLoop.volume))}
+            onChange={(e) => {
+              const vol = Math.max(0, Math.min(1, Number(e.target.value)));
+              const bounds = getNodeRadiusBounds(selectedLoop);
+              const nextRadius = Math.round(gainToRadius(vol, bounds) * 10) / 10;
+              onUpdateLoop(selectedLoop.id, {
+                volume: vol,
+                radius: nextRadius,
+                ...(selectedLoop.parentId === null && !nonLoop ? { refRadius: nextRadius } : {}),
+              });
+            }}
+            className="loop-slider w-full"
+          />
           <p className="font-mono text-[9.5px] text-[#758270]">
-            Resize node on canvas to adjust gain · r {Math.round(selectedLoop.radius)}
+            Synced with node size · r {Math.round(selectedLoop.radius)}
           </p>
         </div>
       </div>
 
-      {/* Pinned icon-only child spawn (loop nodes only) & delete action */}
+      {/* Pinned icon-only child spawn (loop nodes only), duplicate & delete actions */}
       <div className="shrink-0 p-3 border-t border-[#262e24] bg-[#151a14] flex items-center justify-between gap-1.5">
         {!nonLoop ? (
           <div className="flex items-center gap-1">
@@ -1331,17 +1511,32 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
           </span>
         )}
 
-        {canDeleteLoop && (
-          <button
-            type="button"
-            aria-label={`Delete ${selectedLoop.name}`}
-            onClick={() => onDeleteBranch(selectedLoop.id)}
-            {...bindHover(`Delete ${selectedLoop.name}${directChildren.length > 0 ? ' & children' : ''}`)}
-            className="w-7 h-7 rounded-md border border-[#493631] text-[#d59684] hover:bg-[#2c1f1c] flex items-center justify-center cursor-pointer"
-          >
-            <Trash2 className="w-3.5 h-3.5" />
-          </button>
-        )}
+        <div className="flex items-center gap-1 shrink-0">
+          {onDuplicateNode && (
+            <button
+              type="button"
+              data-testid="inspector-duplicate-btn"
+              aria-label={`Duplicate ${selectedLoop.name}`}
+              onClick={() => onDuplicateNode(selectedLoop.id)}
+              {...bindHover(`Duplicate ${selectedLoop.name} (Ctrl/Cmd+D)`)}
+              className="w-7 h-7 rounded-md border border-[#2f392d] text-[#b4c2ae] hover:text-[#b7ef70] hover:border-[#4f6940] flex items-center justify-center cursor-pointer"
+            >
+              <Copy className="w-3.5 h-3.5" />
+            </button>
+          )}
+          {canDeleteLoop && (
+            <button
+              type="button"
+              data-testid="inspector-delete-btn"
+              aria-label={`Delete ${selectedLoop.name}`}
+              onClick={() => onDeleteBranch(selectedLoop.id)}
+              {...bindHover(`Delete ${selectedLoop.name}${directChildren.length > 0 ? ' & children' : ''}`)}
+              className="w-7 h-7 rounded-md border border-[#493631] text-[#d59684] hover:bg-[#2c1f1c] flex items-center justify-center cursor-pointer"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+            </button>
+          )}
+        </div>
       </div>
     </aside>
   );

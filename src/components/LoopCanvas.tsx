@@ -84,7 +84,8 @@ interface LoopCanvasProps {
   receivingInputIds: string[];
   focusRequest: { loopId: string; nonce: number } | null;
   resetViewNonce: number;
-  zoomCommand: { factor: number; nonce: number } | null;
+  zoomCommand: { type: 'fit' | 'reset' | 'in' | 'out'; nonce: number } | null;
+  recentlyAddedId?: string | null;
   onSelectLoops: (loopIds: string[]) => void;
   onToggleRootPlay: (rootId: string) => void;
   onToggleAudition: (loopId: string) => void;
@@ -381,6 +382,7 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
   focusRequest,
   resetViewNonce,
   zoomCommand,
+  recentlyAddedId = null,
   onSelectLoops,
   onToggleRootPlay,
   onToggleAudition,
@@ -422,6 +424,8 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
   const onNodeClickRef = useRef(onNodeClick);
   const onEmptyCanvasClickRef = useRef(onEmptyCanvasClick);
   const onTransportRef = useRef(onTransportReadout);
+  const recentlyAddedRef = useRef<string | null>(recentlyAddedId);
+  recentlyAddedRef.current = recentlyAddedId;
 
   loopsRef.current = loops;
   selectedIdsRef.current = selectedLoopIds;
@@ -525,10 +529,21 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
 
   useEffect(() => {
     if (!zoomCommand) return;
-    cameraTargetRef.current = null;
     const { width, height } = sizeRef.current;
-    cameraRef.current = zoomAtScreenPoint(cameraRef.current, width / 2, height / 2, zoomCommand.factor, width, height);
-    syncZoomReadout(cameraRef.current.zoom);
+    if (zoomCommand.type === 'fit') {
+      cameraTargetRef.current = cameraToFitLoops(loopsRef.current, width, height);
+    } else if (zoomCommand.type === 'reset') {
+      const cur = cameraRef.current;
+      cameraTargetRef.current = { x: cur.x, y: cur.y, zoom: 1 };
+    } else if (zoomCommand.type === 'in') {
+      cameraTargetRef.current = null;
+      cameraRef.current = zoomAtScreenPoint(cameraRef.current, width / 2, height / 2, 1.25, width, height);
+      syncZoomReadout(cameraRef.current.zoom);
+    } else if (zoomCommand.type === 'out') {
+      cameraTargetRef.current = null;
+      cameraRef.current = zoomAtScreenPoint(cameraRef.current, width / 2, height / 2, 0.8, width, height);
+      syncZoomReadout(cameraRef.current.zoom);
+    }
   }, [zoomCommand, syncZoomReadout]);
 
   /**
@@ -1829,12 +1844,14 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
             ctx.restore();
           }
 
-          if ((isSelected || rt.ringPulse > 0.04 || rt.isAuditioning || rt.isWaiting) && sR < Math.max(width, height) * 2.5) {
+          const isRecentlyAdded = recentlyAddedRef.current === loop.id;
+          if ((isSelected || isRecentlyAdded || rt.ringPulse > 0.04 || rt.isAuditioning || rt.isWaiting) && sR < Math.max(width, height) * 2.5) {
             ctx.beginPath();
-            ctx.arc(center.x, center.y, sR + 3 + rt.ringPulse * 5, 0, TWO_PI);
-            ctx.strokeStyle = rt.isAuditioning ? '#f4f7ef' : nodeColor;
-            ctx.globalAlpha = Math.min(0.75, (isSelected ? 0.38 : 0) + rt.ringPulse * 0.35 + (rt.isWaiting || rt.isAuditioning ? 0.42 : 0));
-            ctx.lineWidth = isSelected ? 2 : 1.6;
+            const pulseExpand = isRecentlyAdded ? 6 + Math.sin(nowSec * 9) * 3 : rt.ringPulse * 5;
+            ctx.arc(center.x, center.y, sR + 3 + pulseExpand, 0, TWO_PI);
+            ctx.strokeStyle = isRecentlyAdded ? '#b7ef70' : rt.isAuditioning ? '#f4f7ef' : nodeColor;
+            ctx.globalAlpha = Math.min(0.88, (isRecentlyAdded ? 0.72 : 0) + (isSelected ? 0.38 : 0) + rt.ringPulse * 0.35 + (rt.isWaiting || rt.isAuditioning ? 0.42 : 0));
+            ctx.lineWidth = isRecentlyAdded ? 2.6 : isSelected ? 2 : 1.6;
             ctx.stroke();
             ctx.globalAlpha = 1;
           }
@@ -2424,14 +2441,34 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
             className="pointer-events-none absolute top-0 left-0 z-10 flex-col items-center gap-0.5 text-center whitespace-nowrap"
           >
             <span
-              className="font-mono text-[10px] tracking-[0.08em]"
+              className="font-mono text-[10px] tracking-[0.08em] flex items-center gap-1"
               style={{
                 color: isReceivingNow ? nodeColor : isWaitingNow ? '#f0c96d' : isSelected ? '#f1f6ea' : '#cfd8c8',
                 textShadow: '0 1px 4px rgba(10, 14, 10, 0.96), 0 0 10px rgba(10, 14, 10, 0.92)',
               }}
             >
-              {loop.name}
-              <span className="ml-1.5 opacity-60">{subtitle}</span>
+              <span>{loop.name}</span>
+              <span className="opacity-60">{subtitle}</span>
+              {loop.solo && (
+                <span className="px-1 rounded bg-[#362c14] text-[#f0c96d] text-[8.5px] font-bold">S</span>
+              )}
+              {loop.muteSound && (
+                <span className="px-1 rounded bg-[#2d1d1a] text-[#e09d88] text-[8.5px] font-bold">M</span>
+              )}
+              {loop.recordArm && (
+                <span className="px-1 rounded bg-[#361618] text-[#ff8e92] text-[8.5px] font-bold">R</span>
+              )}
+              {loop.crossfadeGroup && loop.crossfadeGroup !== 'none' && (
+                <span
+                  className={`px-1 rounded text-[8.5px] font-bold ${
+                    loop.crossfadeGroup === 'A'
+                      ? 'bg-[#1a343b] text-[#7bd3e8]'
+                      : 'bg-[#362617] text-[#f2a66d]'
+                  }`}
+                >
+                  {loop.crossfadeGroup}
+                </span>
+              )}
             </span>
           </div>
         );
@@ -2464,6 +2501,57 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
       )}
 
 
+
+      {/* Bottom-right compact zoom controls */}
+      <div
+        data-canvas-ui="true"
+        data-testid="zoom-controls"
+        className="absolute bottom-3.5 right-3.5 z-30 flex items-center gap-1 bg-[#141914]/92 border border-[#2d362b] rounded-lg p-1 shadow-lg"
+      >
+        <button
+          type="button"
+          data-testid="zoom-out-btn"
+          aria-label="Zoom out"
+          onClick={() => handleZoomButton(0.8)}
+          {...bindHover('Zoom out')}
+          className="w-6 h-6 rounded flex items-center justify-center text-[#aeb9a6] hover:text-[#b7ef70] hover:bg-[#222a21] cursor-pointer"
+        >
+          <ZoomOut className="w-3.5 h-3.5" />
+        </button>
+        <button
+          type="button"
+          data-testid="zoom-reset-btn"
+          aria-label="Reset zoom to 100%"
+          onClick={() => {
+            const cur = cameraRef.current;
+            cameraTargetRef.current = { x: cur.x, y: cur.y, zoom: 1 };
+          }}
+          {...bindHover('Reset zoom to 100% (0)')}
+          className="min-w-[44px] h-6 px-1.5 rounded font-mono text-[10px] tabular-nums text-[#dce6d3] hover:text-[#b7ef70] hover:bg-[#222a21] cursor-pointer"
+        >
+          {zoomLabel}
+        </button>
+        <button
+          type="button"
+          data-testid="zoom-in-btn"
+          aria-label="Zoom in"
+          onClick={() => handleZoomButton(1.25)}
+          {...bindHover('Zoom in')}
+          className="w-6 h-6 rounded flex items-center justify-center text-[#aeb9a6] hover:text-[#b7ef70] hover:bg-[#222a21] cursor-pointer"
+        >
+          <ZoomIn className="w-3.5 h-3.5" />
+        </button>
+        <button
+          type="button"
+          data-testid="zoom-fit-btn"
+          aria-label="Fit all nodes"
+          onClick={handleFitAll}
+          {...bindHover('Fit all nodes (Shift+1)')}
+          className="w-6 h-6 rounded flex items-center justify-center text-[#aeb9a6] hover:text-[#b7ef70] hover:bg-[#222a21] cursor-pointer border-l border-[#263024] pl-1 ml-0.5"
+        >
+          <Maximize2 className="w-3 h-3" />
+        </button>
+      </div>
 
       {/* Right-click Context Menu */}
       {contextMenu && (

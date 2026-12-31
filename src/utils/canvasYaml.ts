@@ -1,17 +1,24 @@
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml';
 import type {
   AudioLoopData,
+  CrossfadeGroup,
   CurvePoint,
   DataConnection,
   DataSignalType,
   DurationMode,
+  FollowActionConfig,
+  LaunchQuantization,
   LoopKind,
   LoopMode,
   LoopNode,
+  MetronomeConfig,
   MidiLoopData,
+  MidiMapping,
   MidiNoteEvent,
   MidiWaveType,
+  SceneSnapshot,
   StudioCanvas,
+  TimeSignature,
 } from '../types/loop';
 import {
   clampDivisions,
@@ -21,6 +28,18 @@ import {
   normalizeCurvePoints,
   normalizeLoopKind,
 } from './loopMath';
+import {
+  DEFAULT_METRONOME,
+  MAX_BPM,
+  MIN_BPM,
+  clampBpm,
+  clampCrossfader,
+  clampSwing,
+  normalizeCrossfadeGroup,
+  normalizeLaunchQuantization,
+  normalizeTimeSignature,
+} from './dawMath';
+import { getNodeRadiusBounds, radiusToGain } from './proximityMath';
 
 export interface YamlLoopNode {
   id: string;
@@ -40,6 +59,11 @@ export interface YamlLoopNode {
   divisions: number;
   activePoints: boolean[];
   muteSound: boolean;
+  solo?: boolean;
+  recordArm?: boolean;
+  inputMonitor?: boolean;
+  crossfadeGroup?: CrossfadeGroup;
+  followAction?: FollowActionConfig;
   volume: number;
   audioInputBusId?: string | null;
   audioOutputBusId?: string | null;
@@ -99,6 +123,13 @@ export interface YamlCanvasFile {
   bpm: number;
   masterVolume: number;
   updatedAt: number;
+  timeSignature?: TimeSignature;
+  swing?: number;
+  launchQuantization?: LaunchQuantization;
+  crossfader?: number;
+  metronome?: MetronomeConfig;
+  scenes?: SceneSnapshot[];
+  midiMappings?: MidiMapping[];
   loops: YamlLoopNode[];
   dataConnections?: DataConnection[];
 }
@@ -129,6 +160,13 @@ function buildTreeNode(loop: LoopNode, childrenMap: Map<string, LoopNode[]>): Ya
     divisions: loop.numPoints,
     activePoints: loop.activePoints.map(Boolean),
     muteSound: loop.muteSound,
+    ...(loop.solo ? { solo: true } : {}),
+    ...(loop.recordArm ? { recordArm: true } : {}),
+    ...(loop.inputMonitor ? { inputMonitor: true } : {}),
+    ...(loop.crossfadeGroup && loop.crossfadeGroup !== 'none' ? { crossfadeGroup: loop.crossfadeGroup } : {}),
+    ...(loop.followAction && loop.followAction.action !== 'none'
+      ? { followAction: { action: loop.followAction.action, bars: Math.max(1, Math.round(loop.followAction.bars || 4)) } }
+      : {}),
     volume: Number(loop.volume.toFixed(3)),
     ...(loop.audioInputBusId ? { audioInputBusId: loop.audioInputBusId } : {}),
     ...(loop.audioOutputBusId ? { audioOutputBusId: loop.audioOutputBusId } : {}),
@@ -245,9 +283,27 @@ export function canvasToYamlObject(canvas: StudioCanvas): YamlCanvasFile {
     schema: 'qwnsr/1',
     id: canvas.id,
     name: canvas.name,
-    bpm: canvas.bpm,
+    bpm: clampBpm(canvas.bpm),
     masterVolume: Number(canvas.masterVolume.toFixed(3)),
     updatedAt: canvas.updatedAt,
+    ...(canvas.timeSignature ? { timeSignature: normalizeTimeSignature(canvas.timeSignature) } : {}),
+    ...(typeof canvas.swing === 'number' && canvas.swing > 0 ? { swing: clampSwing(canvas.swing) } : {}),
+    ...(canvas.launchQuantization ? { launchQuantization: normalizeLaunchQuantization(canvas.launchQuantization) } : {}),
+    ...(typeof canvas.crossfader === 'number' && Math.abs(canvas.crossfader - 0.5) > 0.001
+      ? { crossfader: clampCrossfader(canvas.crossfader) }
+      : {}),
+    ...(canvas.metronome
+      ? {
+          metronome: {
+            enabled: Boolean(canvas.metronome.enabled),
+            volume: Math.max(0, Math.min(1, Number((canvas.metronome.volume ?? 0.5).toFixed(3)))),
+            accent: canvas.metronome.accent !== false,
+            countInBars: ([0, 1, 2, 4].includes(canvas.metronome.countInBars) ? canvas.metronome.countInBars : 0) as 0 | 1 | 2 | 4,
+          },
+        }
+      : {}),
+    ...(Array.isArray(canvas.scenes) && canvas.scenes.length > 0 ? { scenes: canvas.scenes } : {}),
+    ...(Array.isArray(canvas.midiMappings) && canvas.midiMappings.length > 0 ? { midiMappings: canvas.midiMappings } : {}),
     loops: roots.map((r) => buildTreeNode(r, childrenMap)),
     ...(validConnections.length > 0 ? { dataConnections: validConnections } : {}),
   };
@@ -284,14 +340,27 @@ function flattenYamlNode(
 
   const radius = typeof node.radius === 'number' && node.radius > 0 ? node.radius : 120;
   const refRadius = typeof node.refRadius === 'number' && node.refRadius > 0 ? node.refRadius : radius;
+  const bounds = getNodeRadiusBounds({ kind, radius, refRadius });
+  const clampedRadius = Number(Math.max(bounds.min, Math.min(bounds.max, radius)).toFixed(2));
+  const canonicalVolume = radiusToGain(clampedRadius, bounds);
   const fxSignal = kind === 'fx' && node.fx?.signalType === 'midi' ? 'midi' : 'audio';
+
+  const rawFollow = node.followAction;
+  const validFollowAction: FollowActionConfig | undefined =
+    rawFollow &&
+    (rawFollow.action === 'stop' || rawFollow.action === 'playNext' || rawFollow.action === 'randomScene')
+      ? {
+          action: rawFollow.action,
+          bars: Math.max(1, Math.min(64, Math.round(Number(rawFollow.bars) || 4))),
+        }
+      : undefined;
 
   const loop: LoopNode = {
     id,
     name: typeof node.name === 'string' ? node.name : `Loop ${index + 1}`,
     x: typeof node.position?.x === 'number' ? node.position.x : 0,
     y: typeof node.position?.y === 'number' ? node.position.y : 0,
-    radius,
+    radius: clampedRadius,
     refRadius,
     parentId,
     parentPointIndex: parentId !== null && typeof node.parentPointIndex === 'number' ? node.parentPointIndex : null,
@@ -304,7 +373,14 @@ function flattenYamlNode(
     durationBeats,
     durationSeconds,
     muteSound: Boolean(node.muteSound),
-    volume: typeof node.volume === 'number' ? Math.max(0, Math.min(1, node.volume)) : 0.78,
+    solo: Boolean(node.solo),
+    recordArm: Boolean(node.recordArm),
+    inputMonitor: Boolean(node.inputMonitor),
+    crossfadeGroup: normalizeCrossfadeGroup(node.crossfadeGroup),
+    ...(validFollowAction ? { followAction: validFollowAction } : {}),
+    volume: typeof node.volume === 'number' && Number.isFinite(node.volume)
+      ? Math.max(0, Math.min(1, node.volume))
+      : canonicalVolume,
     color: getNodeVisualColor(mode, kind, fxSignal),
     ...(typeof node.audioInputBusId === 'string' && node.audioInputBusId.trim()
       ? { audioInputBusId: node.audioInputBusId }
@@ -478,16 +554,71 @@ export function deserializeCanvasFromYaml(yamlText: string, folderName: string):
     }
   }
 
+  const rawMet = doc.metronome;
+  const metronome: MetronomeConfig = rawMet
+    ? {
+        enabled: Boolean(rawMet.enabled),
+        volume: typeof rawMet.volume === 'number' ? Math.max(0, Math.min(1, rawMet.volume)) : DEFAULT_METRONOME.volume,
+        accent: rawMet.accent !== false,
+        countInBars: ([0, 1, 2, 4].includes(Number(rawMet.countInBars))
+          ? Number(rawMet.countInBars)
+          : 0) as 0 | 1 | 2 | 4,
+      }
+    : { ...DEFAULT_METRONOME };
+
+  const scenes: SceneSnapshot[] = Array.isArray(doc.scenes)
+    ? doc.scenes
+        .filter((s): s is SceneSnapshot => Boolean(s && typeof s.id === 'string' && Array.isArray(s.nodes)))
+        .map((s) => ({
+          id: s.id,
+          name: typeof s.name === 'string' && s.name.trim() ? s.name : 'Scene',
+          createdAt: typeof s.createdAt === 'number' ? s.createdAt : Date.now(),
+          crossfader: clampCrossfader(s.crossfader ?? 0.5),
+          nodes: s.nodes.map((n) => ({
+            id: String(n.id),
+            muteSound: Boolean(n.muteSound),
+            solo: Boolean(n.solo),
+            volume: typeof n.volume === 'number' ? Math.max(0, Math.min(1, n.volume)) : 0.46,
+            radius: typeof n.radius === 'number' && n.radius > 0 ? n.radius : 72,
+            x: typeof n.x === 'number' ? n.x : 0,
+            y: typeof n.y === 'number' ? n.y : 0,
+            crossfadeGroup: normalizeCrossfadeGroup(n.crossfadeGroup),
+            ...(n.fx ? { fx: { ...n.fx } } : {}),
+          })),
+        }))
+    : [];
+
+  const midiMappings: MidiMapping[] = Array.isArray(doc.midiMappings)
+    ? doc.midiMappings.filter(
+        (m): m is MidiMapping =>
+          Boolean(
+            m &&
+              typeof m.id === 'string' &&
+              (m.messageType === 'cc' || m.messageType === 'note') &&
+              typeof m.number === 'number' &&
+              m.target &&
+              typeof m.target === 'object',
+          ),
+      )
+    : [];
+
   return {
     id: typeof doc.id === 'string' && doc.id.trim() ? doc.id : folderName,
     folderName,
     name: typeof doc.name === 'string' && doc.name.trim() ? doc.name : folderName,
-    bpm: typeof doc.bpm === 'number' && doc.bpm >= 40 && doc.bpm <= 240 ? doc.bpm : 112,
+    bpm: typeof doc.bpm === 'number' && doc.bpm >= MIN_BPM && doc.bpm <= MAX_BPM ? Math.round(doc.bpm) : 112,
     masterVolume:
       typeof doc.masterVolume === 'number'
         ? Math.max(0, Math.min(1, doc.masterVolume))
         : 0.72,
     updatedAt: typeof doc.updatedAt === 'number' ? doc.updatedAt : Date.now(),
+    timeSignature: normalizeTimeSignature(doc.timeSignature),
+    swing: clampSwing(doc.swing),
+    launchQuantization: normalizeLaunchQuantization(doc.launchQuantization),
+    crossfader: clampCrossfader(doc.crossfader ?? 0.5),
+    metronome,
+    scenes,
+    midiMappings,
     loops,
     dataConnections,
   };

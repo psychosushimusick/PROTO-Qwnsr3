@@ -2,14 +2,29 @@ import type {
   CurveLoopData,
   DataConnection,
   DataSignalType,
+  LaunchQuantization,
   LoopNode,
   LoopRuntimeState,
+  MetronomeConfig,
   MidiLoopData,
   MidiNoteEvent,
   ProximityBeam,
   SignalPulse,
+  TimeSignature,
   TransportStatus,
 } from '../types/loop';
+import {
+  DEFAULT_METRONOME,
+  applySwingToBeat,
+  clampCrossfader,
+  clampSwing,
+  getBeatsPerBar,
+  getEffectiveNodeGain,
+  getMetronomeClickStepBeats,
+  getMetronomeClicksPerBar,
+  getNextQuantizedBeat,
+  isNodeEffectivelyMuted,
+} from '../utils/dawMath';
 import {
   clamp01,
   didCrossPhase,
@@ -78,6 +93,14 @@ function makeInitialRuntime(numPoints: number): LoopRuntimeState {
 export class TransportEngine {
   public status: TransportStatus = 'stopped';
   public bpm = 112;
+  public timeSignature: TimeSignature = '4/4';
+  public swing = 0;
+  public launchQuantization: LaunchQuantization = 'bar';
+  public crossfader = 0.5;
+  public metronome: MetronomeConfig = { ...DEFAULT_METRONOME };
+  public countInBeatsRemaining = 0;
+  public lastMetronomeBeatIndex = -1;
+  public metronomeFlash = 0;
   public totalBeats = 0;
   public totalSeconds = 0;
   public folderName = 'canvas-1';
@@ -88,11 +111,22 @@ export class TransportEngine {
   public onBufferEvent: ((event: BufferCommitEvent) => void) | null = null;
   /** Callback invoked when a MIDI loop fires a note so hardware MIDI outputs can receive it. */
   public onMidiNoteOut: ((loop: LoopNode, pitch: number, durationSec: number, velocity: number) => void) | null = null;
+  /** Callback invoked when a metronome click fires (accented on beat 1). */
+  public onMetronomeBeat: ((beatInBar: number, isAccent: boolean, isCountIn: boolean) => void) | null = null;
+  /** Callback invoked when a loop's follow action triggers after N bars. */
+  public onFollowAction: ((loop: LoopNode, action: 'stop' | 'playNext' | 'randomScene') => void) | null = null;
 
   private pulseSeq = 1;
   private loops: LoopNode[] = [];
   private dataConnections: DataConnection[] = [];
   public proximityBeams: ProximityBeam[] = [];
+  private pendingActions: Array<
+    | { targetBeat: number; type: 'toggleRoot'; rootId: string }
+    | { targetBeat: number; type: 'launchScene'; sceneId: string }
+    | { targetBeat: number; type: 'punchIn'; loopId: string }
+  > = [];
+  private sceneLaunchCallback: ((sceneId: string) => void) | null = null;
+  private loopBarsPlayed = new Map<string, number>();
 
   // Monotonic clock used for retrospective capture windows (advances whenever receiving input)
   private captureBeatClock = 0;
@@ -101,6 +135,73 @@ export class TransportEngine {
   private midiCaptureBuffers = new Map<string, RetrospectiveMidiBuffer>();
   private curveCaptureBuffers = new Map<string, RetrospectiveCurveBuffer>();
   private curveInputValues = new Map<string, number>();
+
+  public setSceneLaunchHandler(handler: ((sceneId: string) => void) | null) {
+    this.sceneLaunchCallback = handler;
+  }
+
+  public setDawSettings(settings: {
+    timeSignature?: TimeSignature;
+    swing?: number;
+    launchQuantization?: LaunchQuantization;
+    crossfader?: number;
+    metronome?: MetronomeConfig;
+  }) {
+    if (settings.timeSignature) this.timeSignature = settings.timeSignature;
+    if (typeof settings.swing === 'number') this.swing = clampSwing(settings.swing);
+    if (settings.launchQuantization) this.launchQuantization = settings.launchQuantization;
+    if (typeof settings.crossfader === 'number') {
+      this.crossfader = clampCrossfader(settings.crossfader);
+    }
+    if (settings.metronome) {
+      this.metronome = { ...settings.metronome };
+    }
+    synthEngine.syncProximityGraph(this.loops, this.proximityBeams, this.crossfader);
+  }
+
+  public queueToggleRoot(rootId: string): boolean {
+    if (this.status !== 'playing' || this.launchQuantization === 'off') {
+      return this.toggleRoot(rootId);
+    }
+    const targetBeat = getNextQuantizedBeat(this.totalBeats, this.launchQuantization, this.timeSignature);
+    if (targetBeat <= this.totalBeats + 1e-4) {
+      return this.toggleRoot(rootId);
+    }
+    this.pendingActions = this.pendingActions.filter((a) => !(a.type === 'toggleRoot' && a.rootId === rootId));
+    this.pendingActions.push({ targetBeat, type: 'toggleRoot', rootId });
+    return true;
+  }
+
+  public queueSceneLaunch(sceneId: string) {
+    if (this.status !== 'playing' || this.launchQuantization === 'off') {
+      this.sceneLaunchCallback?.(sceneId);
+      return;
+    }
+    const targetBeat = getNextQuantizedBeat(this.totalBeats, this.launchQuantization, this.timeSignature);
+    if (targetBeat <= this.totalBeats + 1e-4) {
+      this.sceneLaunchCallback?.(sceneId);
+      return;
+    }
+    this.pendingActions = this.pendingActions.filter((a) => a.type !== 'launchScene');
+    this.pendingActions.push({ targetBeat, type: 'launchScene', sceneId });
+  }
+
+  public queuePunchInRecord(loopId: string) {
+    if (this.status !== 'playing' || this.launchQuantization === 'off') {
+      this.beginExternalInput(loopId);
+      return;
+    }
+    const targetBeat = getNextQuantizedBeat(this.totalBeats, this.launchQuantization, this.timeSignature);
+    if (targetBeat <= this.totalBeats + 1e-4) {
+      this.beginExternalInput(loopId);
+      return;
+    }
+    this.pendingActions.push({ targetBeat, type: 'punchIn', loopId });
+  }
+
+  public hasPendingActions(): boolean {
+    return this.pendingActions.length > 0;
+  }
 
   public get isPlaying(): boolean {
     return this.status === 'playing';
@@ -145,7 +246,7 @@ export class TransportEngine {
     }
 
     this.proximityBeams = computeProximityBeams(this.loops);
-    synthEngine.syncProximityGraph(this.loops, this.proximityBeams);
+    synthEngine.syncProximityGraph(this.loops, this.proximityBeams, this.crossfader);
     this.recomputeSignalRouting(0);
     this.syncGlobalStatus();
   }
@@ -394,9 +495,20 @@ export class TransportEngine {
 
     this.totalBeats = 0;
     this.totalSeconds = 0;
+    this.lastMetronomeBeatIndex = -1;
+    this.loopBarsPlayed.clear();
+    this.pendingActions = [];
     this.status = 'playing';
-    for (const root of roots) {
-      this.startRoot(root.id, false);
+
+    if (this.metronome.countInBars > 0 && this.status === 'playing') {
+      const barBeats = getBeatsPerBar(this.timeSignature);
+      this.countInBeatsRemaining = this.metronome.countInBars * barBeats;
+      this.lastMetronomeBeatIndex = -1;
+    } else {
+      this.countInBeatsRemaining = 0;
+      for (const root of roots) {
+        this.startRoot(root.id, false);
+      }
     }
     this.recomputeSignalRouting(0);
   }
@@ -445,6 +557,10 @@ export class TransportEngine {
     this.status = 'stopped';
     this.totalBeats = 0;
     this.totalSeconds = 0;
+    this.countInBeatsRemaining = 0;
+    this.lastMetronomeBeatIndex = -1;
+    this.pendingActions = [];
+    this.loopBarsPlayed.clear();
     this.pulses = [];
     synthEngine.stopAllAudioLoops();
     for (const loop of this.loops) {
@@ -916,9 +1032,10 @@ export class TransportEngine {
   }
 
   private startLoopMedia(loop: LoopNode, offsetPhase: number) {
-    if (loop.muteSound) return;
+    const effGain = getEffectiveNodeGain(loop, this.loops, this.crossfader);
+    if (effGain <= 0.001) return;
     if (loop.kind === 'audio' && loop.audio?.assetPath) {
-      synthEngine.startAudioLoop(loop.id, this.folderName, loop.audio, loop.volume, offsetPhase);
+      synthEngine.startAudioLoop(loop.id, this.folderName, loop.audio, effGain, offsetPhase);
     }
   }
 
@@ -953,8 +1070,10 @@ export class TransportEngine {
     const stretch = Math.max(0.25, loop.midi.stretchRatio || 1);
     const secPerBeat = (loopDurationSec / len) * stretch;
 
+    const effGain = getEffectiveNodeGain(loop, this.loops, this.crossfader);
     for (const note of loop.midi.notes) {
-      const normStart = ((note.startBeat / len) % 1 + 1) % 1;
+      const swungBeat = applySwingToBeat(note.startBeat, this.swing);
+      const normStart = ((swungBeat / len) % 1 + 1) % 1;
       if (didCrossPhase(prevPhase, nextPhase, normStart, wrapped)) {
         const pitch = Math.max(0, Math.min(127, note.pitch + loop.midi.transpose));
         const durSec = Math.max(0.05, note.durationBeats * secPerBeat);
@@ -962,8 +1081,8 @@ export class TransportEngine {
         rt.outgoingPulse = 1;
         rt.ringPulse = Math.max(rt.ringPulse, 0.52);
 
-        if (!loop.muteSound) {
-          synthEngine.triggerMidiNote(pitch, durSec, note.velocity, loop.midi.wave, loop.volume, loop.id);
+        if (effGain > 0.001) {
+          synthEngine.triggerMidiNote(pitch, durSec, note.velocity, loop.midi.wave, effGain, loop.id);
         }
         this.onMidiNoteOut?.(loop, pitch, durSec, note.velocity);
 
@@ -1059,8 +1178,9 @@ export class TransportEngine {
       rt.pointPulses[pointIndex] = 1;
     }
 
-    if (loop.kind === 'trigger' && !loop.muteSound && loop.activePoints[pointIndex]) {
-      synthEngine.triggerLoopPulse(loop, 1);
+    const effGain = getEffectiveNodeGain(loop, this.loops, this.crossfader);
+    if (loop.kind === 'trigger' && !isNodeEffectivelyMuted(loop, this.loops) && effGain > 0.001 && loop.activePoints[pointIndex]) {
+      synthEngine.triggerLoopPulse(loop, effGain / Math.max(0.05, loop.volume || 1));
       rt.ringPulse = Math.max(rt.ringPulse, 0.65);
     }
 
@@ -1132,10 +1252,80 @@ export class TransportEngine {
       this.pulses = this.pulses.filter((p) => p.progress < 1);
     }
 
+    this.metronomeFlash = Math.max(0, this.metronomeFlash - dt * 4.5);
+
     if (this.status === 'playing') {
+      const clickStepBeats = getMetronomeClickStepBeats(this.timeSignature);
+      const clicksPerBar = getMetronomeClicksPerBar(this.timeSignature);
+
+      // Handle metronome count-in bars before starting roots
+      if (this.countInBeatsRemaining > 0) {
+        const prevRemaining = this.countInBeatsRemaining;
+        this.countInBeatsRemaining = Math.max(0, this.countInBeatsRemaining - beatsDelta);
+        const totalCountIn = this.metronome.countInBars * getBeatsPerBar(this.timeSignature);
+        const elapsedCountIn = Math.max(0, totalCountIn - prevRemaining);
+        const clickIdx = Math.floor(elapsedCountIn / clickStepBeats);
+        if (clickIdx !== this.lastMetronomeBeatIndex) {
+          this.lastMetronomeBeatIndex = clickIdx;
+          const beatInBar = clickIdx % clicksPerBar;
+          const isAccent = this.metronome.accent && beatInBar === 0;
+          this.metronomeFlash = 1;
+          synthEngine.playMetronomeClick(isAccent, this.metronome.volume || 0.55);
+          this.onMetronomeBeat?.(beatInBar, isAccent, true);
+        }
+        if (this.countInBeatsRemaining <= 0) {
+          this.lastMetronomeBeatIndex = -1;
+          this.totalBeats = 0;
+          this.totalSeconds = 0;
+          const roots = this.loops.filter((l) => l.parentId === null);
+          for (const root of roots) {
+            this.startRoot(root.id, false);
+          }
+        }
+        return {
+          beatPosition: 0,
+          elapsedSeconds: 0,
+          status: this.status,
+          playingRootIds: this.getPlayingRootIds(),
+          waitingLoopIds: this.getWaitingLoopIds(),
+          auditioningIds: this.getAuditioningIds(),
+          receivingInputIds: this.getReceivingInputIds(),
+        };
+      }
+
       this.resolveWaitingStates();
       this.totalBeats += beatsDelta;
       this.totalSeconds += dt;
+
+      // Metronome click during playback
+      const clickIdx = Math.floor(this.totalBeats / clickStepBeats);
+      if (clickIdx !== this.lastMetronomeBeatIndex) {
+        this.lastMetronomeBeatIndex = clickIdx;
+        const beatInBar = clickIdx % clicksPerBar;
+        const isAccent = this.metronome.accent && beatInBar === 0;
+        this.metronomeFlash = isAccent ? 1 : 0.7;
+        if (this.metronome.enabled) {
+          synthEngine.playMetronomeClick(isAccent, this.metronome.volume);
+        }
+        this.onMetronomeBeat?.(beatInBar, isAccent, false);
+      }
+
+      // Execute any quantized pending launch/stop/scene/punch-in actions
+      if (this.pendingActions.length > 0) {
+        const ready = this.pendingActions.filter((a) => this.totalBeats >= a.targetBeat - 1e-3);
+        if (ready.length > 0) {
+          this.pendingActions = this.pendingActions.filter((a) => this.totalBeats < a.targetBeat - 1e-3);
+          for (const act of ready) {
+            if (act.type === 'toggleRoot') {
+              this.toggleRoot(act.rootId);
+            } else if (act.type === 'launchScene') {
+              this.sceneLaunchCallback?.(act.sceneId);
+            } else if (act.type === 'punchIn') {
+              this.beginExternalInput(act.loopId);
+            }
+          }
+        }
+      }
 
       const advancing = this.loops.filter((l) => {
         const rt = this.getRuntime(l.id);
@@ -1144,6 +1334,7 @@ export class TransportEngine {
         return rt.isTriggeredRunning;
       });
 
+      const barBeats = getBeatsPerBar(this.timeSignature);
       for (const loop of advancing) {
         const rt = this.getRuntime(loop.id);
         if (rt.isWaiting || rt.isReceivingInput) continue;
@@ -1194,6 +1385,17 @@ export class TransportEngine {
         if (wrapped) {
           if (loop.parentId === null) {
             rt.phase = nextPhase;
+            // Follow actions tracking
+            if (loop.followAction && loop.followAction.action !== 'none') {
+              const loopBars = getEffectiveDurationBeats(loop, this.bpm) / barBeats;
+              const accumulated = (this.loopBarsPlayed.get(loop.id) ?? 0) + loopBars;
+              if (accumulated >= loop.followAction.bars - 0.001) {
+                this.loopBarsPlayed.set(loop.id, 0);
+                this.onFollowAction?.(loop, loop.followAction.action);
+              } else {
+                this.loopBarsPlayed.set(loop.id, accumulated);
+              }
+            }
             this.startLoopMedia(loop, nextPhase);
             this.fireLoopPoint(loop, 0, true);
           } else {

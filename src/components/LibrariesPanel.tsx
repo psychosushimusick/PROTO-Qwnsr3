@@ -627,6 +627,81 @@ export const LibrariesPanel: React.FC<LibrariesPanelProps> = ({
     }
   };
 
+  const hasSavableContent = (l: LoopNode) =>
+    (l.kind === 'midi' && (l.midi?.notes?.length ?? 0) > 0) ||
+    (l.kind === 'curve' && (l.curve?.points?.length ?? 0) > 0) ||
+    (l.kind === 'audio' && Boolean(l.audio?.assetPath));
+
+  const selectedIfMatching =
+    selectedLoopId ? loops.find((l) => l.id === selectedLoopId && l.kind === tab) ?? null : null;
+  const targetIfMatching =
+    targetLoopId ? loops.find((l) => l.id === targetLoopId && l.kind === tab) ?? null : null;
+  const selectedCanvasLoop =
+    (selectedIfMatching && hasSavableContent(selectedIfMatching) ? selectedIfMatching : null) ??
+    (targetIfMatching && hasSavableContent(targetIfMatching) ? targetIfMatching : null) ??
+    loops.find((l) => l.kind === tab && hasSavableContent(l)) ??
+    selectedIfMatching ??
+    targetIfMatching ??
+    null;
+
+  const canSaveCanvasLoopToLibrary = Boolean(
+    selectedCanvasLoop && selectedCanvasLoop.kind === tab && hasSavableContent(selectedCanvasLoop),
+  );
+
+  const handleSaveSelectedLoopToLibrary = async () => {
+    if (!selectedCanvasLoop || !canSaveCanvasLoopToLibrary) return;
+    const baseName =
+      (newFileName.trim() || selectedCanvasLoop.name)
+        .toLowerCase()
+        .replace(/[^a-z0-9._-]+/g, '-')
+        .replace(/^-|-$/g, '') || `${tab}-loop-${Date.now().toString(36).slice(-4)}`;
+    setBusy(true);
+    setErrorMsg(null);
+    setStatusMsg(null);
+    try {
+      if (tab === 'midi' && selectedCanvasLoop.midi) {
+        const targetName = baseName.endsWith('.mid') ? baseName : `${baseName}.mid`;
+        const bytes = encodeMidiFile(selectedCanvasLoop.midi.notes, bpm, 480);
+        const uploaded = await uploadCanvasAssetBytes(folderName, 'midi', targetName, bytes);
+        await loadLibrary(uploaded.assetPath);
+        setStatusMsg(`Saved ${selectedCanvasLoop.name} to library as ${uploaded.fileName}`);
+      } else if (tab === 'curve' && selectedCanvasLoop.curve) {
+        const targetName = baseName.endsWith('.json') ? baseName : `${baseName}.curve.json`;
+        const clip: CurveClipFile = {
+          schema: 'qwnsr-curve/1',
+          name: selectedCanvasLoop.name,
+          points: normalizeCurvePoints(selectedCanvasLoop.curve.points),
+        };
+        const uploaded = await saveCurveClip(folderName, targetName, clip);
+        await loadLibrary(uploaded.assetPath);
+        setStatusMsg(`Saved ${selectedCanvasLoop.name} to library as ${uploaded.fileName}`);
+      } else if (tab === 'audio' && selectedCanvasLoop.audio?.assetPath) {
+        const targetName = baseName.endsWith('.wav') ? baseName : `${baseName}.wav`;
+        const saved = await synthEngine.saveEditedAudioAsset(
+          folderName,
+          selectedCanvasLoop.audio.assetPath,
+          'audio',
+          targetName,
+          {
+            trimStart: selectedCanvasLoop.audio.trimStart,
+            trimEnd: selectedCanvasLoop.audio.trimEnd,
+            reverse: selectedCanvasLoop.audio.reverse,
+            fadeInSec: selectedCanvasLoop.audio.fadeInSec,
+            fadeOutSec: selectedCanvasLoop.audio.fadeOutSec,
+          },
+        );
+        if (saved) {
+          await loadLibrary(saved.assetPath);
+          setStatusMsg(`Saved ${selectedCanvasLoop.name} to library as ${saved.fileName}`);
+        }
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Could not save loop to library');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleLoadIntoTargetLoop = () => {
     if (!targetLoopId) return;
     if (tab === 'audio') {
@@ -881,8 +956,24 @@ export const LibrariesPanel: React.FC<LibrariesPanelProps> = ({
           <div className="flex flex-col min-h-0 overflow-hidden bg-[#151a14]">
             <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-4">
               {!selectedEntry ? (
-                <div className="h-full flex items-center justify-center font-mono text-xs text-[#7c8a7a]">
-                  Select a clip from the library to edit it.
+                <div className="h-full flex flex-col items-center justify-center gap-3 font-mono text-xs text-[#7c8a7a] text-center px-6">
+                  <p>
+                    {filteredEntries.length === 0
+                      ? `No ${tab} clips in this library yet.`
+                      : 'Select a clip from the library to edit it.'}
+                  </p>
+                  {canSaveCanvasLoopToLibrary && selectedCanvasLoop && (
+                    <button
+                      type="button"
+                      data-testid="library-save-selected-loop-btn"
+                      disabled={busy}
+                      onClick={() => void handleSaveSelectedLoopToLibrary()}
+                      className="px-3 py-1.5 rounded border border-[#4c693e] bg-[#22301d] text-[#b7ef70] hover:bg-[#2c3f26] font-mono text-[11px] flex items-center gap-1.5 cursor-pointer disabled:opacity-40"
+                    >
+                      <Save className="w-3.5 h-3.5" />
+                      Save "{selectedCanvasLoop.name}" to Library
+                    </button>
+                  )}
                 </div>
               ) : tab === 'audio' ? (
                 <div className="space-y-4" data-testid="library-audio-editor">
@@ -1446,69 +1537,96 @@ export const LibrariesPanel: React.FC<LibrariesPanelProps> = ({
             </div>
 
             {/* Bottom Action Bar: Save to Source | Save as New | Load into Loop */}
-            <div className="shrink-0 p-3 border-t border-[#262f25] bg-[#1a2019] flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5 flex-wrap">
-                <button
-                  type="button"
-                  data-testid="library-save-source-btn"
-                  disabled={!selectedEntry || busy}
-                  onClick={() => void handleSaveToSource()}
-                  className="px-2.5 py-1.5 rounded border border-[#4c693e] bg-[#23321e] text-[#b7ef70] hover:bg-[#2d4026] font-mono text-[10px] flex items-center gap-1.5 cursor-pointer disabled:opacity-40"
-                >
-                  <Save className="w-3 h-3" /> Save to Source
-                </button>
-
-                <div className="flex items-center gap-1">
-                  <input
-                    type="text"
-                    data-testid="library-new-filename-input"
-                    value={newFileName}
-                    onChange={(e) => setNewFileName(e.target.value)}
-                    placeholder="new-clip-name"
-                    aria-label="New clip filename"
-                    className="w-32 bg-[#121611] border border-[#2f392d] rounded px-2 py-1 font-mono text-[10px] text-[#e8efe3] focus:outline-none focus:border-[#b7ef70]"
-                  />
+            <div className="shrink-0 p-3 border-t border-[#262f25] bg-[#1a2019] space-y-1.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 flex-wrap">
                   <button
                     type="button"
-                    data-testid="library-save-new-btn"
+                    data-testid="library-save-source-btn"
                     disabled={!selectedEntry || busy}
-                    onClick={() => void handleSaveAsNew()}
-                    className="px-2.5 py-1.5 rounded border border-[#343e33] bg-[#222821] text-[#dbe5d7] hover:border-[#b7ef70] hover:text-[#b7ef70] font-mono text-[10px] flex items-center gap-1 cursor-pointer disabled:opacity-40"
+                    title={!selectedEntry ? `Select a ${tab} clip to overwrite` : 'Overwrite selected clip'}
+                    onClick={() => void handleSaveToSource()}
+                    className="px-2.5 py-1.5 rounded border border-[#4c693e] bg-[#23321e] text-[#b7ef70] hover:bg-[#2d4026] font-mono text-[10px] flex items-center gap-1.5 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                   >
-                    <FilePlus2 className="w-3 h-3" /> Save New
+                    <Save className="w-3 h-3" /> Save to Source
+                  </button>
+
+                  <div className="flex items-center gap-1">
+                    <input
+                      type="text"
+                      data-testid="library-new-filename-input"
+                      value={newFileName}
+                      onChange={(e) => setNewFileName(e.target.value)}
+                      placeholder="new-clip-name"
+                      aria-label="New clip filename"
+                      className="w-32 bg-[#121611] border border-[#2f392d] rounded px-2 py-1 font-mono text-[10px] text-[#e8efe3] focus:outline-none focus:border-[#b7ef70]"
+                    />
+                    <button
+                      type="button"
+                      data-testid="library-save-new-btn"
+                      disabled={(!selectedEntry && !canSaveCanvasLoopToLibrary) || busy}
+                      title={
+                        !selectedEntry && !canSaveCanvasLoopToLibrary
+                          ? `Select a clip or select a ${tab} loop with content on canvas first`
+                          : 'Save as a new library clip'
+                      }
+                      onClick={() =>
+                        void (selectedEntry ? handleSaveAsNew() : handleSaveSelectedLoopToLibrary())
+                      }
+                      className="px-2.5 py-1.5 rounded border border-[#343e33] bg-[#222821] text-[#dbe5d7] hover:border-[#b7ef70] hover:text-[#b7ef70] font-mono text-[10px] flex items-center gap-1 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                    >
+                      <FilePlus2 className="w-3 h-3" /> Save New
+                    </button>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  <select
+                    data-testid="library-target-loop-select"
+                    aria-label="Select loop to load clip into"
+                    value={targetLoopId}
+                    onChange={(e) => setTargetLoopId(e.target.value)}
+                    disabled={compatibleLoops.length === 0}
+                    className="max-w-[160px] bg-[#121611] border border-[#2f392d] rounded px-2 py-1 font-mono text-[10px] text-[#e4ece0] focus:outline-none focus:border-[#b7ef70] cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                  >
+                    {compatibleLoops.length === 0 ? (
+                      <option value="">No {tab} loops</option>
+                    ) : (
+                      compatibleLoops.map((l) => (
+                        <option key={l.id} value={l.id}>
+                          {l.name}
+                        </option>
+                      ))
+                    )}
+                  </select>
+                  <button
+                    type="button"
+                    data-testid="library-load-into-loop-btn"
+                    disabled={!selectedEntry || !targetLoopId || compatibleLoops.length === 0 || busy}
+                    title={
+                      !selectedEntry
+                        ? `Select a ${tab} clip first`
+                        : compatibleLoops.length === 0 || !targetLoopId
+                          ? `Add a ${tab} loop on the canvas first`
+                          : 'Load selected clip into target loop'
+                    }
+                    onClick={handleLoadIntoTargetLoop}
+                    className="px-2.5 py-1.5 rounded border border-[#b7ef70] bg-[#b7ef70] text-[#141e0f] hover:bg-[#c8f78b] font-mono font-semibold text-[10px] flex items-center gap-1 cursor-pointer disabled:bg-[#1e261d] disabled:border-[#2e382c] disabled:text-[#6f7c6a] disabled:opacity-75 disabled:cursor-not-allowed"
+                  >
+                    <Download className="w-3 h-3" /> Load into Loop
                   </button>
                 </div>
               </div>
 
-              <div className="flex items-center gap-1.5">
-                <select
-                  data-testid="library-target-loop-select"
-                  aria-label="Select loop to load clip into"
-                  value={targetLoopId}
-                  onChange={(e) => setTargetLoopId(e.target.value)}
-                  disabled={compatibleLoops.length === 0}
-                  className="max-w-[160px] bg-[#121611] border border-[#2f392d] rounded px-2 py-1 font-mono text-[10px] text-[#e4ece0] focus:outline-none focus:border-[#b7ef70] cursor-pointer disabled:opacity-40"
-                >
-                  {compatibleLoops.length === 0 ? (
-                    <option value="">No {tab} loops</option>
-                  ) : (
-                    compatibleLoops.map((l) => (
-                      <option key={l.id} value={l.id}>
-                        {l.name}
-                      </option>
-                    ))
-                  )}
-                </select>
-                <button
-                  type="button"
-                  data-testid="library-load-into-loop-btn"
-                  disabled={!selectedEntry || !targetLoopId || busy}
-                  onClick={handleLoadIntoTargetLoop}
-                  className="px-2.5 py-1.5 rounded border border-[#b7ef70] bg-[#b7ef70] text-[#141e0f] hover:bg-[#c8f78b] font-mono font-semibold text-[10px] flex items-center gap-1 cursor-pointer disabled:opacity-40"
-                >
-                  <Download className="w-3 h-3" /> Load into Loop
-                </button>
-              </div>
+              {(!selectedEntry || compatibleLoops.length === 0) && (
+                <div className="font-mono text-[9.5px] text-[#83907d]">
+                  {!selectedEntry && !canSaveCanvasLoopToLibrary
+                    ? `Tip: Click New, Import, or select a ${tab} loop with content on canvas to save it here.`
+                    : compatibleLoops.length === 0
+                      ? `Tip: Add a ${tab} loop node on the canvas to enable "Load into Loop".`
+                      : null}
+                </div>
+              )}
             </div>
           </div>
         </div>

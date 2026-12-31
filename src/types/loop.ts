@@ -159,6 +159,68 @@ export interface DataConnection {
   dataType: DataSignalType;
 }
 
+export type TimeSignature = '3/4' | '4/4' | '5/4' | '6/8' | '7/8';
+
+export type LaunchQuantization = 'off' | 'beat' | 'bar' | '2bars';
+
+export type CrossfadeGroup = 'none' | 'A' | 'B';
+
+export type FollowActionType = 'none' | 'stop' | 'playNext' | 'randomScene';
+
+export interface FollowActionConfig {
+  action: FollowActionType;
+  bars: number;
+}
+
+export interface MetronomeConfig {
+  enabled: boolean;
+  volume: number; // 0..1
+  accent: boolean;
+  countInBars: 0 | 1 | 2 | 4;
+}
+
+export interface SceneNodeState {
+  id: string;
+  muteSound: boolean;
+  solo: boolean;
+  volume: number;
+  radius: number;
+  x: number;
+  y: number;
+  fx?: FxNodeData;
+  crossfadeGroup: CrossfadeGroup;
+}
+
+export interface SceneSnapshot {
+  id: string;
+  name: string;
+  createdAt: number;
+  crossfader: number; // 0 = A, 0.5 = center, 1 = B
+  nodes: SceneNodeState[];
+}
+
+export type MidiMappingTarget =
+  | { type: 'transportPlayStop' }
+  | { type: 'transportStop' }
+  | { type: 'tempo' }
+  | { type: 'crossfader' }
+  | { type: 'metronomeToggle' }
+  | { type: 'nodeMute'; nodeId: string }
+  | { type: 'nodeSolo'; nodeId: string }
+  | { type: 'nodeLaunch'; nodeId: string }
+  | { type: 'nodeGain'; nodeId: string }
+  | { type: 'sceneLaunch'; sceneId: string };
+
+export interface MidiMapping {
+  id: string;
+  label: string;
+  deviceId: string | 'any';
+  channel: number; // 1..16 or 0 for any
+  messageType: 'cc' | 'note';
+  number: number; // 0..127
+  target: MidiMappingTarget;
+}
+
 export interface LoopNode {
   id: string;
   name: string;
@@ -183,6 +245,16 @@ export interface LoopNode {
   durationSeconds: number;
   /** Whether this loop emits audio/MIDI when triggered. */
   muteSound: boolean;
+  /** Whether this node is soloed (masterOut and fx are solo-safe). */
+  solo?: boolean;
+  /** Whether an audio/MIDI loop node is armed for quantized punch-in recording. */
+  recordArm?: boolean;
+  /** Whether live input monitoring is enabled while armed. */
+  inputMonitor?: boolean;
+  /** DJ crossfader A/B assignment. */
+  crossfadeGroup?: CrossfadeGroup;
+  /** Optional automatic follow action triggered after N bars of playback. */
+  followAction?: FollowActionConfig;
   /** Output gain 0..1 (linked directly to node visual size via resizing) */
   volume: number;
   /** Computed category color */
@@ -218,6 +290,14 @@ export interface StudioCanvas {
   loops: LoopNode[];
   /** Legacy wire connections (superseded by spatial proximity beams) */
   dataConnections: DataConnection[];
+  /** Optional DAW performance settings (backward-compatible with older YAML) */
+  timeSignature?: TimeSignature;
+  swing?: number; // 0..0.75
+  launchQuantization?: LaunchQuantization;
+  crossfader?: number; // 0 = A, 0.5 = center, 1 = B
+  metronome?: MetronomeConfig;
+  scenes?: SceneSnapshot[];
+  midiMappings?: MidiMapping[];
 }
 
 export interface WorkspaceSummary {

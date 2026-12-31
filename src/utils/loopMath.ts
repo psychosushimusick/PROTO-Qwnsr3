@@ -28,6 +28,7 @@ import {
   getFxLabel,
   getNodeRadiusBounds,
   radiusToGain,
+  gainToRadius,
 } from './proximityMath';
 
 export const ROOT_LOOP_ID = 'root-loop';
@@ -584,8 +585,23 @@ export function normalizeLoopNode(loop: Partial<LoopNode>, index = 0): LoopNode 
       : kind === 'audioInput' || kind === 'midiInput' || kind === 'fx'
         ? NON_LOOP_DEFAULT_RADIUS
         : ROOT_RADIUS;
-  const radius = typeof loop.radius === 'number' && loop.radius > 0 ? loop.radius : defaultR;
-  const refRadius = typeof loop.refRadius === 'number' && loop.refRadius > 0 ? loop.refRadius : radius;
+  const radius =
+    typeof loop.radius === 'number' && loop.radius > 0
+      ? loop.radius
+      : defaultR;
+  const refRadius =
+    typeof loop.refRadius === 'number' && loop.refRadius > 0
+      ? loop.refRadius
+      : radius;
+  const bounds = getNodeRadiusBounds({ kind, radius, refRadius });
+  const hasExplicitRadius = typeof loop.radius === 'number' && loop.radius > 0;
+  const hasExplicitVolume = typeof loop.volume === 'number' && Number.isFinite(loop.volume);
+  const clampedRadius = hasExplicitRadius
+    ? Number(Math.max(bounds.min, Math.min(bounds.max, radius)).toFixed(2))
+    : hasExplicitVolume
+      ? gainToRadius(loop.volume!, bounds)
+      : radius;
+  const canonicalVolume = radiusToGain(clampedRadius, bounds);
   const fxData = kind === 'fx' ? { ...createDefaultFxData('reverb'), ...(loop.fx ?? {}) } : undefined;
   const color = getNodeVisualColor(mode, kind, fxData?.signalType);
 
@@ -594,7 +610,7 @@ export function normalizeLoopNode(loop: Partial<LoopNode>, index = 0): LoopNode 
     name: typeof loop.name === 'string' && loop.name.trim() ? loop.name : `Loop ${index + 1}`,
     x: typeof loop.x === 'number' ? loop.x : 0,
     y: typeof loop.y === 'number' ? loop.y : 0,
-    radius,
+    radius: clampedRadius,
     refRadius,
     parentId: loop.parentId ?? null,
     parentPointIndex:
@@ -610,7 +626,19 @@ export function normalizeLoopNode(loop: Partial<LoopNode>, index = 0): LoopNode 
     durationBeats,
     durationSeconds,
     muteSound: loop.muteSound ?? (mode === 'waiting' && (kind === 'trigger' || kind === 'empty')),
-    volume: typeof loop.volume === 'number' ? Math.max(0, Math.min(1, loop.volume)) : 0.78,
+    solo: Boolean(loop.solo),
+    recordArm: Boolean(loop.recordArm),
+    inputMonitor: Boolean(loop.inputMonitor),
+    crossfadeGroup: loop.crossfadeGroup === 'A' || loop.crossfadeGroup === 'B' ? loop.crossfadeGroup : 'none',
+    ...(loop.followAction && loop.followAction.action !== 'none'
+      ? {
+          followAction: {
+            action: loop.followAction.action,
+            bars: Math.max(1, Math.min(64, Math.round(loop.followAction.bars || 4))),
+          },
+        }
+      : {}),
+    volume: canonicalVolume,
     color,
     ...(kind === 'audio' ? { audio: { ...createDefaultAudioData(), ...(loop.audio ?? {}) } } : {}),
     ...(kind === 'midi' ? { midi: { ...createDefaultMidiData(), ...(loop.midi ?? {}) } } : {}),
@@ -659,12 +687,38 @@ function getKindLabelPrefix(kind: LoopKind, fxType?: FxType): string {
   }
 }
 
+export function getUniqueNodeName(
+  existingLoops: ReadonlyArray<Pick<LoopNode, 'name'>>,
+  kind: LoopKind,
+  fxType?: FxType,
+  preferredName?: string,
+): string {
+  const taken = new Set(existingLoops.map((l) => l.name.trim().toLowerCase()));
+  if (preferredName && preferredName.trim() && !taken.has(preferredName.trim().toLowerCase())) {
+    return preferredName.trim();
+  }
+  const prefix = getKindLabelPrefix(kind, fxType);
+  let num = 1;
+  while (taken.has(`${prefix} ${num}`.toLowerCase())) {
+    num += 1;
+  }
+  return `${prefix} ${num}`;
+}
+
 export function createNonLoopNode(
   kind: NonLoopKind,
   worldX: number,
   worldY: number,
   existingCount: number,
-  options?: { fxType?: FxType; channelCount?: number; name?: string; busId?: string | null; deviceId?: string | null; label?: string },
+  options?: {
+    fxType?: FxType;
+    channelCount?: number;
+    name?: string;
+    busId?: string | null;
+    deviceId?: string | null;
+    label?: string;
+    existingLoops?: ReadonlyArray<Pick<LoopNode, 'name'>>;
+  },
 ): LoopNode {
   const id = `${kind}-${Date.now()}-${generatedSeq++}`;
   const radius = kind === 'masterOut' ? MASTER_OUT_DEFAULT_RADIUS : NON_LOOP_DEFAULT_RADIUS;
@@ -681,10 +735,13 @@ export function createNonLoopNode(
       : undefined;
   const bounds = getNodeRadiusBounds({ kind, radius, refRadius: radius });
   const volume = radiusToGain(radius, bounds);
+  const name = options?.existingLoops
+    ? getUniqueNodeName(options.existingLoops, kind, fx?.fxType, options.name)
+    : options?.name ?? `${getKindLabelPrefix(kind, fx?.fxType)} ${existingCount + 1}`;
 
   return {
     id,
-    name: options?.name ?? `${getKindLabelPrefix(kind, fx?.fxType)} ${existingCount + 1}`,
+    name,
     x: worldX,
     y: worldY,
     radius,
@@ -700,6 +757,8 @@ export function createNonLoopNode(
     durationBeats: 4,
     durationSeconds: 2,
     muteSound: false,
+    solo: false,
+    crossfadeGroup: 'none',
     volume,
     color: getNodeVisualColor('continuous', kind, fx?.signalType),
     ...(masterOut ? { masterOut } : {}),
@@ -716,20 +775,27 @@ export function createChildLoop(
   existingCount: number,
   mode: LoopMode = 'continuous',
   kind: LoopKind = 'empty',
+  existingLoops?: ReadonlyArray<Pick<LoopNode, 'name'>>,
 ): LoopNode {
-  const radius = parent.radius * CHILD_SCALE_RATIO;
+  const refRadius = Math.max(42, Number((parent.radius * CHILD_SCALE_RATIO).toFixed(2)));
+  const radius = refRadius;
   const id = `loop-${Date.now()}-${generatedSeq++}`;
   const numPoints = kind === 'audio' ? 4 : 8;
-  const labelPrefix = getKindLabelPrefix(kind);
-  const durationBeats = clampDurationBeats(Math.min(4, Math.max(1, parent.durationBeats / 2)));
+  const durationBeats = clampDurationBeats(parent.durationBeats || 4);
+  const durationSeconds = clampDurationSeconds(parent.durationSeconds || beatsToSeconds(durationBeats, 112));
+  const bounds = getNodeRadiusBounds({ kind, radius, refRadius });
+  const volume = radiusToGain(radius, bounds);
+  const name = existingLoops
+    ? getUniqueNodeName(existingLoops, kind)
+    : `${getKindLabelPrefix(kind)} ${existingCount + 1}`;
 
   return {
     id,
-    name: `${labelPrefix} ${existingCount + 1}`,
+    name,
     x: worldX,
     y: worldY,
     radius,
-    refRadius: radius,
+    refRadius,
     parentId: parent.id,
     parentPointIndex: pointIndex,
     kind,
@@ -739,9 +805,13 @@ export function createChildLoop(
     activePoints: new Array(numPoints).fill(false),
     durationMode: parent.durationMode,
     durationBeats,
-    durationSeconds: clampDurationSeconds(parent.durationSeconds / 2),
+    durationSeconds,
     muteSound: mode === 'waiting' && (kind === 'trigger' || kind === 'empty'),
-    volume: 0.46,
+    solo: false,
+    recordArm: false,
+    inputMonitor: false,
+    crossfadeGroup: 'none',
+    volume,
     color: getNodeVisualColor(mode, kind),
     ...(kind === 'audio' ? { audio: createDefaultAudioData() } : {}),
     ...(kind === 'midi' ? { midi: createDefaultMidiData() } : {}),
@@ -757,14 +827,19 @@ export function createRootLoop(
   kind: LoopKind = 'empty',
   customName?: string,
   useCanonicalId = false,
+  existingLoops?: ReadonlyArray<Pick<LoopNode, 'name'>>,
 ): LoopNode {
   const id = useCanonicalId ? ROOT_LOOP_ID : `root-${Date.now()}-${generatedSeq++}`;
-  const labelPrefix = getKindLabelPrefix(kind);
   const numPoints = mode === 'waiting' ? 4 : 8;
+  const bounds = getNodeRadiusBounds({ kind, radius: ROOT_RADIUS, refRadius: ROOT_RADIUS });
+  const volume = radiusToGain(ROOT_RADIUS, bounds);
+  const name = existingLoops
+    ? getUniqueNodeName(existingLoops, kind, undefined, customName)
+    : customName ?? `${getKindLabelPrefix(kind)} ${existingCount + 1}`;
 
   return {
     id,
-    name: customName ?? `${labelPrefix} ${existingCount + 1}`,
+    name,
     x: worldX,
     y: worldY,
     radius: ROOT_RADIUS,
@@ -780,7 +855,11 @@ export function createRootLoop(
     durationBeats: 4,
     durationSeconds: beatsToSeconds(4, 112),
     muteSound: mode === 'waiting' && (kind === 'trigger' || kind === 'empty'),
-    volume: 0.46,
+    solo: false,
+    recordArm: false,
+    inputMonitor: false,
+    crossfadeGroup: 'none',
+    volume,
     color: getNodeVisualColor(mode, kind),
     ...(kind === 'audio' ? { audio: createDefaultAudioData() } : {}),
     ...(kind === 'midi' ? { midi: createDefaultMidiData() } : {}),
@@ -795,13 +874,53 @@ export function getSuggestedChildPosition(
 ): { x: number; y: number } {
   const baseAngle = getPointAngle(pointIndex, parent.numPoints);
   const fanOffset =
-    siblingIndex === 0 ? 0 : (siblingIndex % 2 === 1 ? 1 : -1) * Math.ceil(siblingIndex / 2) * 0.34;
+    siblingIndex === 0 ? 0 : (siblingIndex % 2 === 1 ? 1 : -1) * Math.ceil(siblingIndex / 2) * 0.42;
   const angle = baseAngle + fanOffset;
-  const dist = parent.radius * (2.18 + siblingIndex * 0.36);
+  const childR = Math.max(42, parent.radius * CHILD_SCALE_RATIO);
+  const dist = Math.max(parent.radius + childR + 62, parent.radius * (2.25 + siblingIndex * 0.38));
   return {
     x: parent.x + Math.cos(angle) * dist,
     y: parent.y + Math.sin(angle) * dist,
   };
+}
+
+/** Searches spirally outward from `(preferredX, preferredY)` for the nearest non-overlapping spawn slot. */
+export function findNonOverlappingPosition(
+  existingLoops: LoopNode[],
+  preferredX: number,
+  preferredY: number,
+  radius: number,
+  mode: LoopMode = 'continuous',
+  extraGap = 24,
+): { x: number; y: number } {
+  const probe = { radius, mode };
+  const probeR = getNodeCollisionRadius(probe);
+  const isClear = (cx: number, cy: number): boolean => {
+    for (const node of existingLoops) {
+      const otherR = getNodeCollisionRadius(node);
+      const minDist = probeR + otherR + Math.max(extraGap, getMinNodeGap(probe, node));
+      if (Math.hypot(cx - node.x, cy - node.y) < minDist) return false;
+    }
+    return true;
+  };
+
+  if (isClear(preferredX, preferredY)) {
+    return { x: preferredX, y: preferredY };
+  }
+
+  for (let ring = 1; ring <= 14; ring++) {
+    const dist = ring * (radius * 1.15 + 32);
+    const steps = 8 + ring * 4;
+    for (let s = 0; s < steps; s++) {
+      const angle = (s / steps) * TWO_PI;
+      const cx = preferredX + Math.cos(angle) * dist;
+      const cy = preferredY + Math.sin(angle) * dist;
+      if (isClear(cx, cy)) {
+        return { x: Number(cx.toFixed(2)), y: Number(cy.toFixed(2)) };
+      }
+    }
+  }
+  return { x: preferredX + radius * 3.5, y: preferredY };
 }
 
 export function createBlankRoot(): LoopNode[] {
@@ -945,6 +1064,14 @@ export function createStarterCanvases(): StudioCanvas[] {
     volume: 0.78,
   };
 
+  const syncGain = (node: LoopNode): LoopNode => {
+    const bounds = getNodeRadiusBounds(node);
+    return {
+      ...node,
+      volume: radiusToGain(node.radius, bounds),
+    };
+  };
+
   return [
     {
       id: 'canvas-1',
@@ -952,8 +1079,15 @@ export function createStarterCanvases(): StudioCanvas[] {
       name: 'Canvas 1',
       bpm: 112,
       masterVolume: 0.72,
+      timeSignature: '4/4',
+      swing: 0,
+      launchQuantization: 'bar',
+      crossfader: 0.5,
+      metronome: { enabled: false, volume: 0.5, accent: true, countInBars: 0 },
+      scenes: [],
+      midiMappings: [],
       updatedAt: now,
-      loops: resolveNodeCollisions([root, audioNode, midiNode, audioInNode, reverbNode, masterOutNode]),
+      loops: resolveNodeCollisions([root, audioNode, midiNode, audioInNode, reverbNode, masterOutNode].map(syncGain)),
       dataConnections: [],
     },
   ];
@@ -967,6 +1101,13 @@ export function createBlankCanvas(name: string, folderName?: string): StudioCanv
     name,
     bpm: 112,
     masterVolume: 0.72,
+    timeSignature: '4/4',
+    swing: 0,
+    launchQuantization: 'bar',
+    crossfader: 0.5,
+    metronome: { enabled: false, volume: 0.5, accent: true, countInBars: 0 },
+    scenes: [],
+    midiMappings: [],
     updatedAt: Date.now(),
     loops: createBlankRoot(),
     dataConnections: [],

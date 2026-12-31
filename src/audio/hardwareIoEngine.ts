@@ -26,6 +26,14 @@ export type MidiNoteInEvent = {
   type: 'noteon' | 'noteoff';
 };
 
+export type MidiControlInEvent = {
+  deviceId: string;
+  channel: number;
+  messageType: 'cc' | 'note';
+  number: number;
+  value: number; // normalized 0..1
+};
+
 export type MidiSupportStatus = 'idle' | 'ready' | 'unsupported' | 'denied';
 
 interface InputMeterHandle {
@@ -45,8 +53,10 @@ class HardwareIoEngine {
   private midiAccess: MIDIAccess | null = null;
   private listeners = new Set<() => void>();
   private midiNoteInListeners = new Set<(ev: MidiNoteInEvent) => void>();
+  private midiControlListeners = new Set<(ev: MidiControlInEvent) => void>();
   private midiActivityTimestamps = new Map<string, number>();
   private inputMeters = new Map<string, InputMeterHandle>();
+  private monitoredBusIds = new Set<string>();
   private saveTimer: number | null = null;
   private initialized = false;
 
@@ -85,6 +95,13 @@ class HardwareIoEngine {
     this.midiNoteInListeners.add(listener);
     return () => {
       this.midiNoteInListeners.delete(listener);
+    };
+  }
+
+  public onMidiControlMessage(listener: (ev: MidiControlInEvent) => void): () => void {
+    this.midiControlListeners.add(listener);
+    return () => {
+      this.midiControlListeners.delete(listener);
     };
   }
 
@@ -279,6 +296,29 @@ class HardwareIoEngine {
       };
       for (const listener of this.midiNoteInListeners) {
         listener(ev);
+      }
+      if (msg.type === 'noteon') {
+        const ctrl: MidiControlInEvent = {
+          deviceId,
+          channel: msg.channel,
+          messageType: 'note',
+          number: msg.data1,
+          value: msg.data2 / 127,
+        };
+        for (const listener of this.midiControlListeners) {
+          listener(ctrl);
+        }
+      }
+    } else if (msg.type === 'cc') {
+      const ctrl: MidiControlInEvent = {
+        deviceId,
+        channel: msg.channel,
+        messageType: 'cc',
+        number: msg.data1,
+        value: msg.data2 / 127,
+      };
+      for (const listener of this.midiControlListeners) {
+        listener(ctrl);
       }
     }
   }
@@ -501,6 +541,31 @@ class HardwareIoEngine {
 
   public getInputSourceNode(busId: string): AudioNode | null {
     return this.inputMeters.get(busId)?.source ?? null;
+  }
+
+  public setInputMonitoring(busId: string, enabled: boolean): boolean {
+    const handle = this.inputMeters.get(busId);
+    const ctx = synthEngine.ensureContext();
+    if (!handle || !ctx) {
+      if (!enabled) this.monitoredBusIds.delete(busId);
+      return false;
+    }
+    if (enabled && !this.monitoredBusIds.has(busId)) {
+      try {
+        handle.source.connect(ctx.destination);
+        this.monitoredBusIds.add(busId);
+      } catch {
+        return false;
+      }
+    } else if (!enabled && this.monitoredBusIds.has(busId)) {
+      try {
+        handle.source.disconnect(ctx.destination);
+      } catch {
+        // Ignore already disconnected
+      }
+      this.monitoredBusIds.delete(busId);
+    }
+    return this.monitoredBusIds.has(busId);
   }
 
   /** Returns real low-resolution bipolar waveform samples [-1, 1] from an active hardware audio input analyser. */

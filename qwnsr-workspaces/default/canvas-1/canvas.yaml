@@ -3,7 +3,14 @@ id: canvas-1
 name: Canvas 1
 bpm: 112
 masterVolume: 0.72
-updatedAt: 1798744308138
+updatedAt: 1798752268228
+timeSignature: 4/4
+launchQuantization: bar
+metronome:
+  enabled: false
+  volume: 0.5
+  accent: true
+  countInBars: 0
 loops:
   - id: loop-1
     name: Loop 1

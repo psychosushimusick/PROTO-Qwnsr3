@@ -1,5 +1,5 @@
-import React from 'react';
-import { Plus, Copy, Trash2, ArrowUpRight, Folder } from 'lucide-react';
+import React, { useState } from 'react';
+import { Plus, Copy, Trash2, ArrowUpRight, Folder, Pencil, Check, X } from 'lucide-react';
 import type { StudioCanvas } from '../types/loop';
 import {
   WAITING_OUTER_RAIL_FACTOR,
@@ -13,11 +13,22 @@ import { BottomBar } from './BottomBar';
 interface CanvasLobbyProps {
   workspaceName: string;
   canvases: StudioCanvas[];
+  lastSavedAt?: number | null;
   onOpenCanvas: (canvasId: string) => void;
   onCreateCanvas: () => void;
+  onRenameCanvas: (canvasId: string, name: string) => void;
   onDuplicateCanvas: (folderName: string) => void;
   onDeleteCanvas: (folderName: string) => void;
   onOpenWorkspace: () => void;
+}
+
+function formatEditedTime(ts: number): string {
+  if (!Number.isFinite(ts) || ts <= 0) return '—';
+  const d = new Date(ts);
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  const ss = String(d.getSeconds()).padStart(2, '0');
+  return `${hh}:${mm}:${ss}`;
 }
 
 function CanvasPreviewSvg({ canvas }: { canvas: StudioCanvas }) {
@@ -79,7 +90,7 @@ function CanvasPreviewSvg({ canvas }: { canvas: StudioCanvas }) {
 
         {loops.map((loop) => {
           const isWaiting = loop.mode === 'waiting';
-          const nodeColor = getNodeVisualColor(loop.mode, loop.kind);
+          const nodeColor = getNodeVisualColor(loop.mode, loop.kind, loop.fx?.signalType);
           return (
             <g key={loop.id}>
               {isWaiting && (
@@ -121,13 +132,24 @@ function CanvasPreviewSvg({ canvas }: { canvas: StudioCanvas }) {
 export const CanvasLobby: React.FC<CanvasLobbyProps> = ({
   workspaceName,
   canvases,
+  lastSavedAt = null,
   onOpenCanvas,
   onCreateCanvas,
+  onRenameCanvas,
   onDuplicateCanvas,
   onDeleteCanvas,
   onOpenWorkspace,
 }) => {
   const { bindHover } = useHoverLabel();
+  const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState('');
+  const [confirmDeleteFolder, setConfirmDeleteFolder] = useState<string | null>(null);
+
+  const commitRename = (canvasId: string) => {
+    const trimmed = renameDraft.trim();
+    if (trimmed) onRenameCanvas(canvasId, trimmed);
+    setRenamingId(null);
+  };
 
   return (
     <div className="h-screen w-screen bg-[#101310] text-[#eaf0e5] flex flex-col overflow-hidden">
@@ -177,9 +199,14 @@ export const CanvasLobby: React.FC<CanvasLobbyProps> = ({
           <h1 className="font-['Manrope',sans-serif] font-bold text-2xl tracking-[-0.025em] text-[#f1f6ec]">
             Canvases
           </h1>
-          <span className="font-mono text-[11px] text-[#7e8b78] tabular-nums">
-            {workspaceName}
-          </span>
+          <div className="flex items-center gap-3 font-mono text-[11px] text-[#7e8b78] tabular-nums">
+            {lastSavedAt && (
+              <span data-testid="lobby-autosave-status" className="text-[#7da365]">
+                Saved {formatEditedTime(lastSavedAt)}
+              </span>
+            )}
+            <span>{workspaceName}</span>
+          </div>
         </div>
 
         <section
@@ -191,6 +218,8 @@ export const CanvasLobby: React.FC<CanvasLobbyProps> = ({
             const audioCount = canvas.loops.filter((l) => l.kind === 'audio').length;
             const midiCount = canvas.loops.filter((l) => l.kind === 'midi').length;
             const curveCount = canvas.loops.filter((l) => l.kind === 'curve').length;
+            const isRenaming = renamingId === canvas.id;
+            const isConfirmingDelete = confirmDeleteFolder === canvas.folderName;
             return (
               <article
                 key={canvas.id}
@@ -204,18 +233,67 @@ export const CanvasLobby: React.FC<CanvasLobbyProps> = ({
                   className="text-left w-full cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#b7ef70]"
                 >
                   <CanvasPreviewSvg canvas={canvas} />
-                  <div className="p-4 flex items-center justify-between gap-2">
-                    <div className="min-w-0">
-                      <h2 className="font-['Manrope',sans-serif] font-bold text-base text-[#edf3e7] group-hover:text-[#b7ef70] transition-colors truncate">
-                        {canvas.name}
-                      </h2>
-                      <div className="mt-0.5 font-mono text-[10px] text-[#7b8875] truncate">
-                        {canvas.folderName}/canvas.yaml
-                      </div>
-                    </div>
-                    <ArrowUpRight className="w-4 h-4 shrink-0 text-[#6e7b68] group-hover:text-[#b7ef70] transition-colors" />
-                  </div>
                 </button>
+
+                <div className="p-4 flex items-center justify-between gap-2">
+                  <div className="min-w-0 flex-1">
+                    {isRenaming ? (
+                      <div className="flex items-center gap-1">
+                        <input
+                          type="text"
+                          autoFocus
+                          data-testid={`rename-input-${canvas.folderName}`}
+                          value={renameDraft}
+                          onChange={(e) => setRenameDraft(e.target.value)}
+                          onBlur={() => commitRename(canvas.id)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') commitRename(canvas.id);
+                            if (e.key === 'Escape') setRenamingId(null);
+                          }}
+                          className="w-full bg-[#1b221a] border border-[#b7ef70] rounded px-2 py-0.5 font-['Manrope',sans-serif] font-bold text-sm text-[#f0f4ec] focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          aria-label="Save name"
+                          onMouseDown={(e) => {
+                            e.preventDefault();
+                            commitRename(canvas.id);
+                          }}
+                          className="w-6 h-6 rounded bg-[#23321e] text-[#b7ef70] flex items-center justify-center shrink-0 cursor-pointer"
+                        >
+                          <Check className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => onOpenCanvas(canvas.id)}
+                        className="text-left w-full cursor-pointer"
+                      >
+                        <h2 className="font-['Manrope',sans-serif] font-bold text-base text-[#edf3e7] group-hover:text-[#b7ef70] transition-colors truncate">
+                          {canvas.name}
+                        </h2>
+                      </button>
+                    )}
+                    <div className="mt-0.5 font-mono text-[10px] text-[#7b8875] flex items-center gap-1.5 truncate">
+                      <span className="truncate">{canvas.folderName}/canvas.yaml</span>
+                      <span aria-hidden="true">·</span>
+                      <span className="tabular-nums shrink-0" title="Last edited">
+                        {formatEditedTime(canvas.updatedAt)}
+                      </span>
+                    </div>
+                  </div>
+                  {!isRenaming && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenCanvas(canvas.id)}
+                      aria-label={`Open ${canvas.name}`}
+                      className="shrink-0 text-[#6e7b68] group-hover:text-[#b7ef70] transition-colors cursor-pointer"
+                    >
+                      <ArrowUpRight className="w-4 h-4" />
+                    </button>
+                  )}
+                </div>
 
                 <div className="mt-auto px-4 pb-3 pt-2.5 border-t border-[#232b22] flex items-center justify-between gap-2">
                   <div className="flex items-center gap-1.5 font-mono text-[10px] text-[#83907d] tabular-nums truncate">
@@ -242,28 +320,75 @@ export const CanvasLobby: React.FC<CanvasLobbyProps> = ({
                     )}
                     <span aria-hidden="true">·</span>
                     <span>{canvas.bpm} bpm</span>
+                    {canvas.timeSignature && canvas.timeSignature !== '4/4' && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span>{canvas.timeSignature}</span>
+                      </>
+                    )}
                   </div>
 
                   <div className="flex items-center gap-1 shrink-0">
-                    <button
-                      type="button"
-                      onClick={() => onDuplicateCanvas(canvas.folderName)}
-                      aria-label={`Duplicate ${canvas.name}`}
-                      {...bindHover(`Duplicate ${canvas.name}`)}
-                      className="w-7 h-7 rounded-md flex items-center justify-center text-[#879481] hover:text-[#edf2e8] hover:bg-[#232b21] transition-colors cursor-pointer"
-                    >
-                      <Copy className="w-3.5 h-3.5" />
-                    </button>
-                    {canvases.length > 1 && (
-                      <button
-                        type="button"
-                        onClick={() => onDeleteCanvas(canvas.folderName)}
-                        aria-label={`Delete ${canvas.name}`}
-                        {...bindHover(`Delete ${canvas.name}`)}
-                        className="w-7 h-7 rounded-md flex items-center justify-center text-[#879481] hover:text-[#f09e8b] hover:bg-[#2d1f1b] transition-colors cursor-pointer"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
+                    {isConfirmingDelete ? (
+                      <>
+                        <button
+                          type="button"
+                          data-testid={`confirm-delete-${canvas.folderName}`}
+                          onClick={() => {
+                            setConfirmDeleteFolder(null);
+                            onDeleteCanvas(canvas.folderName);
+                          }}
+                          className="h-7 px-2 rounded-md border border-[#8e4438] bg-[#3b1d18] text-[#ffaea0] font-mono text-[10px] cursor-pointer"
+                        >
+                          Delete
+                        </button>
+                        <button
+                          type="button"
+                          aria-label="Cancel delete"
+                          onClick={() => setConfirmDeleteFolder(null)}
+                          className="w-7 h-7 rounded-md flex items-center justify-center text-[#9ba896] hover:bg-[#232b21] cursor-pointer"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </>
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          data-testid={`rename-btn-${canvas.folderName}`}
+                          onClick={() => {
+                            setRenamingId(canvas.id);
+                            setRenameDraft(canvas.name);
+                          }}
+                          aria-label={`Rename ${canvas.name}`}
+                          {...bindHover(`Rename ${canvas.name}`)}
+                          className="w-7 h-7 rounded-md flex items-center justify-center text-[#879481] hover:text-[#edf2e8] hover:bg-[#232b21] transition-colors cursor-pointer"
+                        >
+                          <Pencil className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          data-testid={`duplicate-btn-${canvas.folderName}`}
+                          onClick={() => onDuplicateCanvas(canvas.folderName)}
+                          aria-label={`Duplicate ${canvas.name}`}
+                          {...bindHover(`Duplicate ${canvas.name}`)}
+                          className="w-7 h-7 rounded-md flex items-center justify-center text-[#879481] hover:text-[#edf2e8] hover:bg-[#232b21] transition-colors cursor-pointer"
+                        >
+                          <Copy className="w-3.5 h-3.5" />
+                        </button>
+                        {canvases.length > 1 && (
+                          <button
+                            type="button"
+                            data-testid={`delete-btn-${canvas.folderName}`}
+                            onClick={() => setConfirmDeleteFolder(canvas.folderName)}
+                            aria-label={`Delete ${canvas.name}`}
+                            {...bindHover(`Delete ${canvas.name}`)}
+                            className="w-7 h-7 rounded-md flex items-center justify-center text-[#879481] hover:text-[#f09e8b] hover:bg-[#2d1f1b] transition-colors cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </>
                     )}
                   </div>
                 </div>
@@ -289,6 +414,7 @@ export const CanvasLobby: React.FC<CanvasLobbyProps> = ({
         mode="lobby"
         workspaceName={workspaceName}
         canvasCount={canvases.length}
+        lastSavedAt={lastSavedAt}
       />
     </div>
   );
