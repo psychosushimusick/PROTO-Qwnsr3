@@ -5,13 +5,30 @@ import type {
   CurvePoint,
   DataSignalType,
   DurationMode,
+  FxType,
   LoopKind,
   LoopMode,
   LoopNode,
   MidiLoopData,
   MidiNoteEvent,
+  NonLoopKind,
   StudioCanvas,
 } from '../types/loop';
+import {
+  AUDIO_IN_COLOR,
+  FX_AUDIO_COLOR,
+  FX_MIDI_COLOR,
+  MASTER_OUT_COLOR,
+  MASTER_OUT_DEFAULT_RADIUS,
+  MIDI_IN_COLOR,
+  NON_LOOP_DEFAULT_RADIUS,
+  createDefaultFxData,
+  createDefaultHardwareInputData,
+  createDefaultMasterOutData,
+  getFxLabel,
+  getNodeRadiusBounds,
+  radiusToGain,
+} from './proximityMath';
 
 export const ROOT_LOOP_ID = 'root-loop';
 export const ROOT_RADIUS = 132;
@@ -42,7 +59,17 @@ export function isDataLoopKind(kind: LoopKind): kind is DataSignalType {
 }
 
 export function normalizeLoopKind(raw: unknown): LoopKind {
-  if (raw === 'audio' || raw === 'midi' || raw === 'curve' || raw === 'empty' || raw === 'trigger') {
+  if (
+    raw === 'audio' ||
+    raw === 'midi' ||
+    raw === 'curve' ||
+    raw === 'empty' ||
+    raw === 'trigger' ||
+    raw === 'masterOut' ||
+    raw === 'audioInput' ||
+    raw === 'midiInput' ||
+    raw === 'fx'
+  ) {
     return raw;
   }
   // Legacy canvases serialized trigger loops as 'loop'
@@ -52,7 +79,11 @@ export function normalizeLoopKind(raw: unknown): LoopKind {
   return 'empty';
 }
 
-export function getNodeVisualColor(mode: LoopMode, kind: LoopKind = 'empty'): string {
+export function getNodeVisualColor(mode: LoopMode, kind: LoopKind = 'empty', fxSignalType?: 'audio' | 'midi'): string {
+  if (kind === 'masterOut') return MASTER_OUT_COLOR;
+  if (kind === 'audioInput') return AUDIO_IN_COLOR;
+  if (kind === 'midiInput') return MIDI_IN_COLOR;
+  if (kind === 'fx') return fxSignalType === 'midi' ? FX_MIDI_COLOR : FX_AUDIO_COLOR;
   if (kind === 'audio') return AUDIO_COLOR;
   if (kind === 'midi') return MIDI_COLOR;
   if (kind === 'curve') return CURVE_COLOR;
@@ -60,7 +91,15 @@ export function getNodeVisualColor(mode: LoopMode, kind: LoopKind = 'empty'): st
   return mode === 'waiting' ? WAITING_COLOR : CONTINUOUS_COLOR;
 }
 
-export function getNodeKindLabel(kind: LoopKind, mode: LoopMode): string {
+export function getNodeKindLabel(kind: LoopKind, mode: LoopMode, node?: Pick<LoopNode, 'masterOut' | 'fx'>): string {
+  if (kind === 'masterOut') {
+    const ch = node?.masterOut?.channelCount ?? 2;
+    const cfg = node?.masterOut?.config ?? 'stereo';
+    return cfg === 'custom' ? `master · ${ch}ch` : `master · ${cfg}`;
+  }
+  if (kind === 'audioInput') return 'audio in';
+  if (kind === 'midiInput') return 'midi in';
+  if (kind === 'fx') return node?.fx ? getFxLabel(node.fx.fxType).toLowerCase() : 'fx';
   if (kind === 'audio') return mode === 'waiting' ? 'audio · waiting' : 'audio';
   if (kind === 'midi') return mode === 'waiting' ? 'midi · waiting' : 'midi';
   if (kind === 'curve') return mode === 'waiting' ? 'curve · waiting' : 'curve';
@@ -539,13 +578,24 @@ export function normalizeLoopNode(loop: Partial<LoopNode>, index = 0): LoopNode 
   const durationMode: DurationMode = loop.durationMode === 'time' ? 'time' : 'musical';
   const durationBeats = clampDurationBeats(loop.durationBeats ?? 4);
   const durationSeconds = clampDurationSeconds(loop.durationSeconds ?? beatsToSeconds(durationBeats, 112));
+  const defaultR =
+    kind === 'masterOut'
+      ? MASTER_OUT_DEFAULT_RADIUS
+      : kind === 'audioInput' || kind === 'midiInput' || kind === 'fx'
+        ? NON_LOOP_DEFAULT_RADIUS
+        : ROOT_RADIUS;
+  const radius = typeof loop.radius === 'number' && loop.radius > 0 ? loop.radius : defaultR;
+  const refRadius = typeof loop.refRadius === 'number' && loop.refRadius > 0 ? loop.refRadius : radius;
+  const fxData = kind === 'fx' ? { ...createDefaultFxData('reverb'), ...(loop.fx ?? {}) } : undefined;
+  const color = getNodeVisualColor(mode, kind, fxData?.signalType);
 
   return {
     id: loop.id ?? `loop-${index}`,
     name: typeof loop.name === 'string' && loop.name.trim() ? loop.name : `Loop ${index + 1}`,
     x: typeof loop.x === 'number' ? loop.x : 0,
     y: typeof loop.y === 'number' ? loop.y : 0,
-    radius: typeof loop.radius === 'number' && loop.radius > 0 ? loop.radius : ROOT_RADIUS,
+    radius,
+    refRadius,
     parentId: loop.parentId ?? null,
     parentPointIndex:
       loop.parentId !== null && typeof loop.parentPointIndex === 'number'
@@ -561,7 +611,7 @@ export function normalizeLoopNode(loop: Partial<LoopNode>, index = 0): LoopNode 
     durationSeconds,
     muteSound: loop.muteSound ?? (mode === 'waiting' && (kind === 'trigger' || kind === 'empty')),
     volume: typeof loop.volume === 'number' ? Math.max(0, Math.min(1, loop.volume)) : 0.78,
-    color: getNodeVisualColor(mode, kind),
+    color,
     ...(kind === 'audio' ? { audio: { ...createDefaultAudioData(), ...(loop.audio ?? {}) } } : {}),
     ...(kind === 'midi' ? { midi: { ...createDefaultMidiData(), ...(loop.midi ?? {}) } } : {}),
     ...(kind === 'curve'
@@ -573,12 +623,19 @@ export function normalizeLoopNode(loop: Partial<LoopNode>, index = 0): LoopNode 
           },
         }
       : {}),
+    ...(kind === 'masterOut'
+      ? { masterOut: { ...createDefaultMasterOutData(2), ...(loop.masterOut ?? {}) } }
+      : {}),
+    ...(kind === 'audioInput' || kind === 'midiInput'
+      ? { hardwareInput: { ...createDefaultHardwareInputData(kind), ...(loop.hardwareInput ?? {}) } }
+      : {}),
+    ...(kind === 'fx' && fxData ? { fx: fxData } : {}),
   };
 }
 
 let generatedSeq = 1;
 
-function getKindLabelPrefix(kind: LoopKind): string {
+function getKindLabelPrefix(kind: LoopKind, fxType?: FxType): string {
   switch (kind) {
     case 'audio':
       return 'Audio';
@@ -588,10 +645,67 @@ function getKindLabelPrefix(kind: LoopKind): string {
       return 'Curve';
     case 'trigger':
       return 'Trigger';
+    case 'masterOut':
+      return 'Master Out';
+    case 'audioInput':
+      return 'Audio In';
+    case 'midiInput':
+      return 'MIDI In';
+    case 'fx':
+      return fxType ? getFxLabel(fxType) : 'FX';
     case 'empty':
     default:
       return 'Loop';
   }
+}
+
+export function createNonLoopNode(
+  kind: NonLoopKind,
+  worldX: number,
+  worldY: number,
+  existingCount: number,
+  options?: { fxType?: FxType; channelCount?: number; name?: string; busId?: string | null; deviceId?: string | null; label?: string },
+): LoopNode {
+  const id = `${kind}-${Date.now()}-${generatedSeq++}`;
+  const radius = kind === 'masterOut' ? MASTER_OUT_DEFAULT_RADIUS : NON_LOOP_DEFAULT_RADIUS;
+  const fx = kind === 'fx' ? createDefaultFxData(options?.fxType ?? 'reverb') : undefined;
+  const masterOut = kind === 'masterOut' ? createDefaultMasterOutData(options?.channelCount ?? 2) : undefined;
+  const hardwareInput =
+    kind === 'audioInput' || kind === 'midiInput'
+      ? {
+          ...createDefaultHardwareInputData(kind),
+          ...(options?.busId !== undefined ? { busId: options.busId } : {}),
+          ...(options?.deviceId !== undefined ? { deviceId: options.deviceId } : {}),
+          ...(options?.label ? { label: options.label } : {}),
+        }
+      : undefined;
+  const bounds = getNodeRadiusBounds({ kind, radius, refRadius: radius });
+  const volume = radiusToGain(radius, bounds);
+
+  return {
+    id,
+    name: options?.name ?? `${getKindLabelPrefix(kind, fx?.fxType)} ${existingCount + 1}`,
+    x: worldX,
+    y: worldY,
+    radius,
+    refRadius: radius,
+    parentId: null,
+    parentPointIndex: null,
+    kind,
+    mode: 'continuous',
+    retriggerOnTrigger: false,
+    numPoints: 1,
+    activePoints: [false],
+    durationMode: 'musical',
+    durationBeats: 4,
+    durationSeconds: 2,
+    muteSound: false,
+    volume,
+    color: getNodeVisualColor('continuous', kind, fx?.signalType),
+    ...(masterOut ? { masterOut } : {}),
+    ...(hardwareInput ? { hardwareInput } : {}),
+    ...(fx ? { fx } : {}),
+  };
 }
 
 export function createChildLoop(
@@ -615,6 +729,7 @@ export function createChildLoop(
     x: worldX,
     y: worldY,
     radius,
+    refRadius: radius,
     parentId: parent.id,
     parentPointIndex: pointIndex,
     kind,
@@ -626,7 +741,7 @@ export function createChildLoop(
     durationBeats,
     durationSeconds: clampDurationSeconds(parent.durationSeconds / 2),
     muteSound: mode === 'waiting' && (kind === 'trigger' || kind === 'empty'),
-    volume: 0.8,
+    volume: 0.46,
     color: getNodeVisualColor(mode, kind),
     ...(kind === 'audio' ? { audio: createDefaultAudioData() } : {}),
     ...(kind === 'midi' ? { midi: createDefaultMidiData() } : {}),
@@ -653,6 +768,7 @@ export function createRootLoop(
     x: worldX,
     y: worldY,
     radius: ROOT_RADIUS,
+    refRadius: ROOT_RADIUS,
     parentId: null,
     parentPointIndex: null,
     kind,
@@ -664,7 +780,7 @@ export function createRootLoop(
     durationBeats: 4,
     durationSeconds: beatsToSeconds(4, 112),
     muteSound: mode === 'waiting' && (kind === 'trigger' || kind === 'empty'),
-    volume: 0.82,
+    volume: 0.46,
     color: getNodeVisualColor(mode, kind),
     ...(kind === 'audio' ? { audio: createDefaultAudioData() } : {}),
     ...(kind === 'midi' ? { midi: createDefaultMidiData() } : {}),
@@ -689,7 +805,10 @@ export function getSuggestedChildPosition(
 }
 
 export function createBlankRoot(): LoopNode[] {
-  return [createRootLoop(0, 0, 0, 'continuous', 'empty', 'Loop 1', true)];
+  return [
+    createRootLoop(-140, 0, 0, 'continuous', 'empty', 'Loop 1', true),
+    createNonLoopNode('masterOut', 220, 0, 0, { channelCount: 2, name: 'Master Out' }),
+  ];
 }
 
 export function createStarterCanvases(): StudioCanvas[] {
@@ -697,9 +816,10 @@ export function createStarterCanvases(): StudioCanvas[] {
   const root: LoopNode = {
     id: 'loop-1',
     name: 'Loop 1',
-    x: 0,
+    x: -140,
     y: 0,
     radius: 120,
+    refRadius: 120,
     parentId: null,
     parentPointIndex: null,
     kind: 'trigger',
@@ -719,9 +839,10 @@ export function createStarterCanvases(): StudioCanvas[] {
   const audioNode: LoopNode = {
     id: 'loop-audio-1',
     name: 'Audio 1',
-    x: audioPos.x,
-    y: audioPos.y,
-    radius: 56,
+    x: audioPos.x + 120,
+    y: audioPos.y + 70,
+    radius: 60,
+    refRadius: 56,
     parentId: root.id,
     parentPointIndex: 0,
     kind: 'audio',
@@ -761,9 +882,10 @@ export function createStarterCanvases(): StudioCanvas[] {
   const midiNode: LoopNode = {
     id: 'loop-midi-1',
     name: 'MIDI 1',
-    x: midiPos.x,
-    y: midiPos.y,
-    radius: 56,
+    x: midiPos.x + 20,
+    y: midiPos.y - 30,
+    radius: 58,
+    refRadius: 56,
     parentId: root.id,
     parentPointIndex: 2,
     kind: 'midi',
@@ -788,6 +910,41 @@ export function createStarterCanvases(): StudioCanvas[] {
     },
   };
 
+  // Non-loop Hardware Audio Input (positioned just outside beam range so Audio 1 plays immediately; drag closer to beam!)
+  const audioInNode: LoopNode = {
+    ...createNonLoopNode('audioInput', -410, -240, 0, {
+      name: 'Audio In 1',
+      busId: 'bus-in-stereo-1',
+      label: 'Stereo In',
+    }),
+    id: 'hw-audio-in-1',
+    volume: 0.65,
+  };
+
+  // Non-loop Reverb FX node in beam range of Audio 1 & Master Out
+  const reverbNode: LoopNode = {
+    ...createNonLoopNode('fx', 220, -140, 0, {
+      fxType: 'reverb',
+      name: 'Reverb',
+    }),
+    id: 'fx-reverb-1',
+    radius: 76,
+    refRadius: 72,
+    volume: 0.62,
+  };
+
+  // Non-loop Master Out node receiving proximity beams from Audio 1 and Reverb
+  const masterOutNode: LoopNode = {
+    ...createNonLoopNode('masterOut', 440, 20, 0, {
+      channelCount: 2,
+      name: 'Master Out',
+    }),
+    id: 'master-out-1',
+    radius: 90,
+    refRadius: 84,
+    volume: 0.78,
+  };
+
   return [
     {
       id: 'canvas-1',
@@ -796,7 +953,7 @@ export function createStarterCanvases(): StudioCanvas[] {
       bpm: 112,
       masterVolume: 0.72,
       updatedAt: now,
-      loops: resolveNodeCollisions([root, audioNode, midiNode]),
+      loops: resolveNodeCollisions([root, audioNode, midiNode, audioInNode, reverbNode, masterOutNode]),
       dataConnections: [],
     },
   ];
@@ -838,7 +995,7 @@ export function cameraToFitLoops(loops: LoopNode[], viewportWidth: number, viewp
   const cy = (minY + maxY) / 2;
   const worldW = Math.max(200, maxX - minX);
   const worldH = Math.max(200, maxY - minY);
-  const pad = 0.72;
+  const pad = 0.76;
   const zoom = clampZoom(Math.min((viewportWidth * pad) / worldW, (viewportHeight * pad) / worldH, 1.15));
   return { x: cx, y: cy, zoom };
 }

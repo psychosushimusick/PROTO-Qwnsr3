@@ -31,6 +31,7 @@ export interface YamlLoopNode {
   parentPointIndex?: number;
   position: { x: number; y: number };
   radius: number;
+  refRadius?: number;
   duration: {
     mode: DurationMode;
     beats: number;
@@ -69,6 +70,25 @@ export interface YamlLoopNode {
   curve?: {
     points: CurvePoint[];
   };
+  masterOut?: {
+    channelCount: number;
+    config: 'mono' | 'stereo' | 'quad' | '5.1' | '7.1' | 'custom';
+    hardwareOutputId?: string | null;
+  };
+  hardwareInput?: {
+    busId?: string | null;
+    deviceId?: string | null;
+    label?: string;
+    channels?: 'mono' | 'stereo';
+    liveEnabled?: boolean;
+  };
+  fx?: {
+    signalType: 'audio' | 'midi';
+    fxType: 'reverb' | 'delay' | 'filter' | 'distortion' | 'midiEcho' | 'midiTranspose';
+    mix: number;
+    param1: number;
+    param2: number;
+  };
   children?: YamlLoopNode[];
 }
 
@@ -98,6 +118,9 @@ function buildTreeNode(loop: LoopNode, childrenMap: Map<string, LoopNode[]>): Ya
       y: Number(loop.y.toFixed(2)),
     },
     radius: Number(loop.radius.toFixed(2)),
+    ...(typeof loop.refRadius === 'number' && loop.refRadius > 0
+      ? { refRadius: Number(loop.refRadius.toFixed(2)) }
+      : {}),
     duration: {
       mode: loop.durationMode,
       beats: Number(loop.durationBeats.toFixed(4)),
@@ -150,6 +173,36 @@ function buildTreeNode(loop: LoopNode, childrenMap: Map<string, LoopNode[]>): Ya
   if (loop.kind === 'curve' && loop.curve) {
     node.curve = {
       points: normalizeCurvePoints(loop.curve.points),
+    };
+  }
+
+  if (loop.kind === 'masterOut' && loop.masterOut) {
+    node.masterOut = {
+      channelCount: Math.max(1, Math.min(32, Math.round(loop.masterOut.channelCount || 2))),
+      config: loop.masterOut.config,
+      ...(loop.masterOut.hardwareOutputId ? { hardwareOutputId: loop.masterOut.hardwareOutputId } : {}),
+    };
+  }
+
+  if ((loop.kind === 'audioInput' || loop.kind === 'midiInput') && loop.hardwareInput) {
+    node.hardwareInput = {
+      ...(loop.hardwareInput.busId ? { busId: loop.hardwareInput.busId } : {}),
+      ...(loop.hardwareInput.deviceId ? { deviceId: loop.hardwareInput.deviceId } : {}),
+      ...(loop.hardwareInput.label ? { label: loop.hardwareInput.label } : {}),
+      ...(loop.hardwareInput.channels ? { channels: loop.hardwareInput.channels } : {}),
+      ...(typeof loop.hardwareInput.liveEnabled === 'boolean'
+        ? { liveEnabled: loop.hardwareInput.liveEnabled }
+        : {}),
+    };
+  }
+
+  if (loop.kind === 'fx' && loop.fx) {
+    node.fx = {
+      signalType: loop.fx.signalType,
+      fxType: loop.fx.fxType,
+      mix: Number(loop.fx.mix.toFixed(3)),
+      param1: Number(loop.fx.param1.toFixed(3)),
+      param2: Number(loop.fx.param2.toFixed(3)),
     };
   }
 
@@ -229,12 +282,17 @@ function flattenYamlNode(
 
   const id = typeof node.id === 'string' && node.id.trim() ? node.id : `loop-${index}`;
 
+  const radius = typeof node.radius === 'number' && node.radius > 0 ? node.radius : 120;
+  const refRadius = typeof node.refRadius === 'number' && node.refRadius > 0 ? node.refRadius : radius;
+  const fxSignal = kind === 'fx' && node.fx?.signalType === 'midi' ? 'midi' : 'audio';
+
   const loop: LoopNode = {
     id,
     name: typeof node.name === 'string' ? node.name : `Loop ${index + 1}`,
     x: typeof node.position?.x === 'number' ? node.position.x : 0,
     y: typeof node.position?.y === 'number' ? node.position.y : 0,
-    radius: typeof node.radius === 'number' && node.radius > 0 ? node.radius : 120,
+    radius,
+    refRadius,
     parentId,
     parentPointIndex: parentId !== null && typeof node.parentPointIndex === 'number' ? node.parentPointIndex : null,
     kind,
@@ -247,7 +305,7 @@ function flattenYamlNode(
     durationSeconds,
     muteSound: Boolean(node.muteSound),
     volume: typeof node.volume === 'number' ? Math.max(0, Math.min(1, node.volume)) : 0.78,
-    color: getNodeVisualColor(mode, kind),
+    color: getNodeVisualColor(mode, kind, fxSignal),
     ...(typeof node.audioInputBusId === 'string' && node.audioInputBusId.trim()
       ? { audioInputBusId: node.audioInputBusId }
       : {}),
@@ -312,6 +370,54 @@ function flattenYamlNode(
         ? normalizeCurvePoints(node.curve.points)
         : createDefaultCurveData().points,
     };
+  }
+
+  if (kind === 'masterOut') {
+    const ch = Math.max(1, Math.min(32, Math.round(Number(node.masterOut?.channelCount) || 2)));
+    const cfg = node.masterOut?.config;
+    const validCfg =
+      cfg === 'mono' || cfg === 'stereo' || cfg === 'quad' || cfg === '5.1' || cfg === '7.1' || cfg === 'custom'
+        ? cfg
+        : ch === 1 ? 'mono' : ch === 2 ? 'stereo' : ch === 4 ? 'quad' : ch === 6 ? '5.1' : ch === 8 ? '7.1' : 'custom';
+    loop.masterOut = {
+      channelCount: ch,
+      config: validCfg,
+      ...(node.masterOut?.hardwareOutputId ? { hardwareOutputId: node.masterOut.hardwareOutputId } : {}),
+    };
+  }
+
+  if (kind === 'audioInput' || kind === 'midiInput') {
+    loop.hardwareInput = {
+      ...(node.hardwareInput?.busId ? { busId: node.hardwareInput.busId } : {}),
+      ...(node.hardwareInput?.deviceId ? { deviceId: node.hardwareInput.deviceId } : {}),
+      ...(node.hardwareInput?.label ? { label: node.hardwareInput.label } : {}),
+      ...(node.hardwareInput?.channels === 'mono' || node.hardwareInput?.channels === 'stereo'
+        ? { channels: node.hardwareInput.channels }
+        : {}),
+      liveEnabled: Boolean(node.hardwareInput?.liveEnabled),
+    };
+  }
+
+  if (kind === 'fx') {
+    const rawFx = node.fx?.fxType;
+    const fxType =
+      rawFx === 'reverb' ||
+      rawFx === 'delay' ||
+      rawFx === 'filter' ||
+      rawFx === 'distortion' ||
+      rawFx === 'midiEcho' ||
+      rawFx === 'midiTranspose'
+        ? rawFx
+        : 'reverb';
+    const signalType = fxType === 'midiEcho' || fxType === 'midiTranspose' ? 'midi' : 'audio';
+    loop.fx = {
+      signalType,
+      fxType,
+      mix: Math.max(0, Math.min(1, Number(node.fx?.mix ?? 0.55))),
+      param1: Math.max(0, Math.min(1, Number(node.fx?.param1 ?? 0.55))),
+      param2: Math.max(0, Math.min(1, Number(node.fx?.param2 ?? 0.4))),
+    };
+    loop.color = getNodeVisualColor(mode, kind, signalType);
   }
 
   out.push(loop);

@@ -1,10 +1,12 @@
 import type {
   CurveLoopData,
   DataConnection,
+  DataSignalType,
   LoopNode,
   LoopRuntimeState,
   MidiLoopData,
   MidiNoteEvent,
+  ProximityBeam,
   SignalPulse,
   TransportStatus,
 } from '../types/loop';
@@ -17,6 +19,7 @@ import {
   isDataLoopKind,
   sampleCurveValue,
 } from '../utils/loopMath';
+import { computeProximityBeams, getNodeOutputSignal } from '../utils/proximityMath';
 import { synthEngine } from '../audio/synthEngine';
 import {
   RetrospectiveAudioBuffer,
@@ -89,6 +92,7 @@ export class TransportEngine {
   private pulseSeq = 1;
   private loops: LoopNode[] = [];
   private dataConnections: DataConnection[] = [];
+  public proximityBeams: ProximityBeam[] = [];
 
   // Monotonic clock used for retrospective capture windows (advances whenever receiving input)
   private captureBeatClock = 0;
@@ -140,7 +144,13 @@ export class TransportEngine {
       }
     }
 
+    this.proximityBeams = computeProximityBeams(this.loops);
+    synthEngine.syncProximityGraph(this.loops, this.proximityBeams);
     this.syncGlobalStatus();
+  }
+
+  public getProximityBeams(): ProximityBeam[] {
+    return this.proximityBeams;
   }
 
   public setDataConnections(connections: DataConnection[]) {
@@ -164,14 +174,44 @@ export class TransportEngine {
     return this.loops.find((l) => l.id === loopId);
   }
 
-  private getOutgoingDataConnections(loopId: string): DataConnection[] {
+  private getOutgoingSignalEdges(
+    loopId: string,
+  ): Array<{ toLoopId: string; dataType: DataSignalType; proximity: number; effectiveGain: number }> {
     const src = this.getLoopById(loopId);
-    if (!src || !isDataLoopKind(src.kind)) return [];
-    return this.dataConnections.filter((c) => {
-      if (c.fromLoopId !== loopId || c.dataType !== src.kind) return false;
-      const dst = this.getLoopById(c.toLoopId);
-      return Boolean(dst && dst.kind === src.kind);
-    });
+    if (!src) return [];
+    const outSig = getNodeOutputSignal(src);
+    if (!outSig) return [];
+
+    const byTarget = new Map<string, { toLoopId: string; dataType: DataSignalType; proximity: number; effectiveGain: number }>();
+
+    // Primary: spatial proximity beams
+    for (const beam of this.proximityBeams) {
+      if (beam.fromId === loopId && beam.dataType === outSig) {
+        byTarget.set(beam.toId, {
+          toLoopId: beam.toId,
+          dataType: beam.dataType,
+          proximity: beam.proximity,
+          effectiveGain: beam.effectiveGain,
+        });
+      }
+    }
+
+    // Backwards-compatible explicit connections (for legacy canvases/tests)
+    for (const c of this.dataConnections) {
+      if (c.fromLoopId === loopId && c.dataType === outSig && !byTarget.has(c.toLoopId)) {
+        const dst = this.getLoopById(c.toLoopId);
+        if (dst && dst.kind === src.kind) {
+          byTarget.set(c.toLoopId, {
+            toLoopId: c.toLoopId,
+            dataType: c.dataType,
+            proximity: 1,
+            effectiveGain: src.volume,
+          });
+        }
+      }
+    }
+
+    return [...byTarget.values()];
   }
 
   private syncGlobalStatus() {
@@ -222,7 +262,15 @@ export class TransportEngine {
 
   public pushExternalMidiNote(loopId: string, note: Omit<MidiNoteEvent, 'id'>) {
     const loop = this.getLoopById(loopId);
-    if (!loop || loop.kind !== 'midi') return;
+    if (!loop) return;
+    if (loop.kind === 'midiInput') {
+      const rt = this.getRuntime(loopId);
+      rt.outgoingPulse = 1;
+      rt.ringPulse = 0.9;
+      this.forwardMidiNoteDownstream(loopId, note, new Set([loopId]));
+      return;
+    }
+    if (loop.kind !== 'midi') return;
     if (!this.externalInputIds.has(loopId)) {
       this.beginExternalInput(loopId);
     }
@@ -628,19 +676,23 @@ export class TransportEngine {
   }
 
   private recomputeSignalRouting(beatsDelta: number) {
-    // 1. Find all loops that should currently be receiving incoming data via BFS
+    // 1. Find all nodes that should currently be receiving incoming data via BFS
     const shouldReceive = new Set<string>();
     const activeSources = new Set<string>();
 
     for (const id of this.externalInputIds) {
       const loop = this.getLoopById(id);
-      if (loop && isDataLoopKind(loop.kind)) {
+      if (loop && (isDataLoopKind(loop.kind) || loop.kind === 'audioInput' || loop.kind === 'midiInput')) {
         shouldReceive.add(id);
         activeSources.add(id);
       }
     }
 
     for (const loop of this.loops) {
+      // Armed hardware input nodes continuously emit live signal along proximity beams
+      if ((loop.kind === 'audioInput' || loop.kind === 'midiInput') && loop.hardwareInput?.liveEnabled) {
+        activeSources.add(loop.id);
+      }
       if (this.isLoopActivelyEmittingBufferedData(loop)) {
         activeSources.add(loop.id);
       }
@@ -649,12 +701,12 @@ export class TransportEngine {
     const queue = [...activeSources];
     while (queue.length > 0) {
       const srcId = queue.shift()!;
-      const outgoing = this.getOutgoingDataConnections(srcId);
-      for (const conn of outgoing) {
-        if (!shouldReceive.has(conn.toLoopId)) {
-          shouldReceive.add(conn.toLoopId);
+      const outgoing = this.getOutgoingSignalEdges(srcId);
+      for (const edge of outgoing) {
+        if (!shouldReceive.has(edge.toLoopId)) {
+          shouldReceive.add(edge.toLoopId);
           // Passthrough propagates downstream immediately!
-          queue.push(conn.toLoopId);
+          queue.push(edge.toLoopId);
         }
       }
     }
@@ -666,6 +718,28 @@ export class TransportEngine {
 
     for (const loop of this.loops) {
       const rt = this.getRuntime(loop.id);
+
+      // Non-loop hardware inputs
+      if (loop.kind === 'audioInput' || loop.kind === 'midiInput') {
+        const live = Boolean(loop.hardwareInput?.liveEnabled) || this.externalInputIds.has(loop.id);
+        rt.isReceivingInput = false;
+        rt.isPassingThrough = false;
+        rt.isOutputActive = live;
+        continue;
+      }
+
+      // Non-loop FX and Master Out nodes never clear buffers or block triggers — they mix live beams!
+      if (loop.kind === 'fx' || loop.kind === 'masterOut') {
+        const wantReceive = shouldReceive.has(loop.id);
+        rt.isReceivingInput = wantReceive;
+        rt.isPassingThrough = loop.kind === 'fx' && wantReceive;
+        rt.isOutputActive = loop.kind === 'fx' && wantReceive;
+        if (wantReceive) {
+          rt.incomingPulse = Math.max(rt.incomingPulse, 0.35);
+        }
+        continue;
+      }
+
       if (!isDataLoopKind(loop.kind)) {
         rt.isReceivingInput = false;
         rt.isPassingThrough = false;
@@ -691,9 +765,9 @@ export class TransportEngine {
     sampleRate: number,
     visited: Set<string>,
   ) {
-    for (const conn of this.getOutgoingDataConnections(sourceId)) {
-      if (visited.has(conn.toLoopId)) continue;
-      const dst = this.getLoopById(conn.toLoopId);
+    for (const edge of this.getOutgoingSignalEdges(sourceId)) {
+      if (visited.has(edge.toLoopId)) continue;
+      const dst = this.getLoopById(edge.toLoopId);
       if (!dst || dst.kind !== 'audio') continue;
       visited.add(dst.id);
 
@@ -703,12 +777,17 @@ export class TransportEngine {
         buf = new RetrospectiveAudioBuffer(sampleRate, getEffectiveDurationSeconds(dst, this.bpm));
         this.audioCaptureBuffers.set(dst.id, buf);
       }
-      buf.write(chunk);
+      // Scale incoming audio samples by proximity beam gain
+      const scaled = new Float32Array(chunk.length);
+      for (let i = 0; i < chunk.length; i++) {
+        scaled[i] = chunk[i] * edge.effectiveGain;
+      }
+      buf.write(scaled);
       const dstRt = this.getRuntime(dst.id);
       dstRt.incomingPulse = 1;
       dstRt.outgoingPulse = 1;
 
-      this.forwardAudioChunkDownstream(dst.id, chunk, sampleRate, visited);
+      this.forwardAudioChunkDownstream(dst.id, scaled, sampleRate, visited);
     }
   }
 
@@ -720,6 +799,39 @@ export class TransportEngine {
     if (visited.has(targetLoop.id)) return;
     visited.add(targetLoop.id);
 
+    const rt = this.getRuntime(targetLoop.id);
+    rt.incomingPulse = 1;
+    rt.outgoingPulse = 1;
+    rt.ringPulse = Math.max(rt.ringPulse, 0.45);
+    if (!rt.activeMidiNotes.includes(note.pitch)) {
+      rt.activeMidiNotes = [...rt.activeMidiNotes.slice(-7), note.pitch];
+    }
+
+    // MIDI FX node transforms notes (transpose / echo) and beams them onward!
+    if (targetLoop.kind === 'fx' && targetLoop.fx?.signalType === 'midi') {
+      const fx = targetLoop.fx;
+      if (fx.fxType === 'midiTranspose') {
+        const shift = Math.round((fx.param1 - 0.5) * 24);
+        const shiftedPitch = Math.max(0, Math.min(127, note.pitch + shift));
+        const transformed = { ...note, pitch: shiftedPitch };
+        this.onMidiNoteOut?.(targetLoop, transformed.pitch, 0.28, transformed.velocity * targetLoop.volume);
+        this.forwardMidiNoteDownstream(targetLoop.id, transformed, visited);
+      } else if (fx.fxType === 'midiEcho') {
+        this.forwardMidiNoteDownstream(targetLoop.id, note, visited);
+        const echoDelayMs = Math.round((0.08 + fx.param1 * 0.42) * 1000);
+        const echoVel = Math.max(0.05, note.velocity * (0.3 + fx.param2 * 0.55) * targetLoop.volume);
+        if (typeof window !== 'undefined') {
+          window.setTimeout(() => {
+            synthEngine.triggerMidiNote(note.pitch, 0.24, echoVel, 'triangle', targetLoop.volume, targetLoop.id);
+            this.forwardMidiNoteDownstream(targetLoop.id, { ...note, velocity: echoVel }, new Set([targetLoop.id]));
+          }, echoDelayMs);
+        }
+      } else {
+        this.forwardMidiNoteDownstream(targetLoop.id, note, visited);
+      }
+      return;
+    }
+
     this.ensureReceivingInput(targetLoop);
     let buf = this.midiCaptureBuffers.get(targetLoop.id);
     if (!buf) {
@@ -729,21 +841,8 @@ export class TransportEngine {
     const windowBeats = getEffectiveDurationBeats(targetLoop, this.bpm);
     buf.recordNote(note, this.captureBeatClock, windowBeats);
 
-    const rt = this.getRuntime(targetLoop.id);
-    rt.incomingPulse = 1;
-    rt.outgoingPulse = 1;
-    rt.ringPulse = Math.max(rt.ringPulse, 0.45);
-    if (!rt.activeMidiNotes.includes(note.pitch)) {
-      rt.activeMidiNotes = [...rt.activeMidiNotes.slice(-7), note.pitch];
-    }
-
-    // Passthrough to downstream MIDI loops
-    for (const conn of this.getOutgoingDataConnections(targetLoop.id)) {
-      const dst = this.getLoopById(conn.toLoopId);
-      if (dst && dst.kind === 'midi') {
-        this.recordAndForwardMidiNote(dst, note, visited);
-      }
-    }
+    // Passthrough to downstream MIDI nodes via proximity beams (velocity scaled by proximity!)
+    this.forwardMidiNoteDownstream(targetLoop.id, note, visited);
   }
 
   private forwardMidiNoteDownstream(
@@ -751,10 +850,14 @@ export class TransportEngine {
     note: Omit<MidiNoteEvent, 'id'>,
     visited: Set<string>,
   ) {
-    for (const conn of this.getOutgoingDataConnections(sourceId)) {
-      const dst = this.getLoopById(conn.toLoopId);
-      if (dst && dst.kind === 'midi') {
-        this.recordAndForwardMidiNote(dst, note, visited);
+    const src = this.getLoopById(sourceId);
+    const srcGain = src ? clamp01(src.volume) : 1;
+    for (const edge of this.getOutgoingSignalEdges(sourceId)) {
+      const dst = this.getLoopById(edge.toLoopId);
+      if (!dst) continue;
+      if (dst.kind === 'midi' || (dst.kind === 'fx' && dst.fx?.signalType === 'midi')) {
+        const scaledVelocity = Math.max(0.04, Math.min(1, note.velocity * edge.proximity * (srcGain > 0 ? Math.max(0.2, srcGain) : 0.2)));
+        this.recordAndForwardMidiNote(dst, { ...note, velocity: scaledVelocity }, visited);
       }
     }
   }
@@ -782,11 +885,11 @@ export class TransportEngine {
     rt.incomingPulse = 1;
     rt.outgoingPulse = 1;
 
-    // Passthrough to downstream Curve loops
-    for (const conn of this.getOutgoingDataConnections(targetLoop.id)) {
-      const dst = this.getLoopById(conn.toLoopId);
+    // Passthrough to downstream Curve loops via proximity beams
+    for (const edge of this.getOutgoingSignalEdges(targetLoop.id)) {
+      const dst = this.getLoopById(edge.toLoopId);
       if (dst && dst.kind === 'curve') {
-        this.recordAndForwardCurveValue(dst, clamped, visited);
+        this.recordAndForwardCurveValue(dst, clamped * edge.proximity, visited);
       }
     }
   }
@@ -796,10 +899,10 @@ export class TransportEngine {
     value: number,
     visited: Set<string>,
   ) {
-    for (const conn of this.getOutgoingDataConnections(sourceId)) {
-      const dst = this.getLoopById(conn.toLoopId);
+    for (const edge of this.getOutgoingSignalEdges(sourceId)) {
+      const dst = this.getLoopById(edge.toLoopId);
       if (dst && dst.kind === 'curve') {
-        this.recordAndForwardCurveValue(dst, value, visited);
+        this.recordAndForwardCurveValue(dst, value * edge.proximity, visited);
       }
     }
   }
@@ -852,11 +955,11 @@ export class TransportEngine {
         rt.ringPulse = Math.max(rt.ringPulse, 0.52);
 
         if (!loop.muteSound) {
-          synthEngine.triggerMidiNote(pitch, durSec, note.velocity, loop.midi.wave, loop.volume);
+          synthEngine.triggerMidiNote(pitch, durSec, note.velocity, loop.midi.wave, loop.volume, loop.id);
         }
         this.onMidiNoteOut?.(loop, pitch, durSec, note.velocity);
 
-        // Send MIDI note event out through central Output handle to connected MIDI loops
+        // Send MIDI note event out through proximity beams to nearby compatible MIDI nodes
         this.forwardMidiNoteDownstream(
           loop.id,
           { pitch, startBeat: 0, durationBeats: note.durationBeats, velocity: note.velocity },
@@ -1135,6 +1238,14 @@ export class TransportEngine {
 
     // Advance signal routing & retrospective buffer window edges
     this.recomputeSignalRouting(beatsDelta);
+
+    // Refresh live level meters on FX & Master Out nodes
+    for (const loop of this.loops) {
+      if (loop.kind === 'fx' || loop.kind === 'masterOut') {
+        const rt = this.getRuntime(loop.id);
+        rt.meterLevel = synthEngine.getNodeMeterLevel(loop.id);
+      }
+    }
 
     return {
       beatPosition: this.totalBeats,

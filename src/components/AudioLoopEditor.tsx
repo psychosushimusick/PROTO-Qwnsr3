@@ -1,8 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   Upload,
-  Mic,
-  Square,
   Scissors,
   FlipHorizontal2,
   ArrowLeftRight,
@@ -17,7 +15,6 @@ import {
   secondsToBeats,
 } from '../utils/loopMath';
 import { synthEngine } from '../audio/synthEngine';
-import { hardwareIoEngine } from '../audio/hardwareIoEngine';
 import { transportEngine } from '../engine/transportEngine';
 import { useHoverLabel } from './HoverLabelContext';
 
@@ -39,11 +36,7 @@ export const AudioLoopEditor: React.FC<AudioLoopEditorProps> = ({
   const waveCanvasRef = useRef<HTMLCanvasElement>(null);
   const playheadRef = useRef<HTMLDivElement>(null);
   const dragHandleRef = useRef<'start' | 'end' | null>(null);
-  const audioStreamRef = useRef<MediaStream | null>(null);
-  const captureNodeRef = useRef<ScriptProcessorNode | null>(null);
-  const captureSourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
 
-  const [isRecording, setIsRecording] = useState(false);
   const [busy, setBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -169,7 +162,7 @@ export const AudioLoopEditor: React.FC<AudioLoopEditorProps> = ({
       const el = playheadRef.current;
       if (el) {
         const rt = transportEngine.getRuntime(loop.id);
-        const active = (rt.isRootPlaying || rt.isTriggeredRunning || rt.isAuditioning) && !rt.isReceivingInput;
+        const active = rt.isRootPlaying || rt.isTriggeredRunning || rt.isAuditioning;
         if (active) {
           const p = rt.isAuditioning ? rt.auditionPhase : rt.phase;
           const pos = audio.trimStart + p * (audio.trimEnd - audio.trimStart);
@@ -184,25 +177,6 @@ export const AudioLoopEditor: React.FC<AudioLoopEditorProps> = ({
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
   }, [loop.id, audio.trimStart, audio.trimEnd]);
-
-  // Cleanup any live mic stream if unmounted while listening
-  useEffect(() => {
-    return () => {
-      if (captureNodeRef.current) {
-        captureNodeRef.current.disconnect();
-        captureNodeRef.current = null;
-      }
-      if (captureSourceRef.current) {
-        captureSourceRef.current.disconnect();
-        captureSourceRef.current = null;
-      }
-      if (audioStreamRef.current) {
-        audioStreamRef.current.getTracks().forEach((t) => t.stop());
-        audioStreamRef.current = null;
-        transportEngine.endExternalInput(loop.id);
-      }
-    };
-  }, [loop.id]);
 
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -234,68 +208,6 @@ export const AudioLoopEditor: React.FC<AudioLoopEditorProps> = ({
       setErrorMsg(err instanceof Error ? err.message : 'Audio import failed');
     } finally {
       setBusy(false);
-    }
-  };
-
-  /**
-   * Retrospective audio input capture:
-   * Keeps accepting audio into a rolling ring buffer sized to this loop's duration.
-   * When stopped, the exact trailing loop-duration segment is saved & committed.
-   */
-  const handleToggleRecord = async () => {
-    if (isRecording) {
-      if (captureNodeRef.current) {
-        captureNodeRef.current.disconnect();
-        captureNodeRef.current = null;
-      }
-      if (captureSourceRef.current) {
-        captureSourceRef.current.disconnect();
-        captureSourceRef.current = null;
-      }
-      if (audioStreamRef.current) {
-        audioStreamRef.current.getTracks().forEach((t) => t.stop());
-        audioStreamRef.current = null;
-      }
-      setIsRecording(false);
-      transportEngine.endExternalInput(loop.id);
-      return;
-    }
-
-    setErrorMsg(null);
-    try {
-      const ctx = synthEngine.ensureContext();
-      if (!ctx) {
-        setErrorMsg('Audio context unavailable');
-        return;
-      }
-      const selectedDeviceId = hardwareIoEngine.resolveInputDeviceId(loop.audioInputBusId);
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: selectedDeviceId ? { deviceId: { exact: selectedDeviceId } } : true,
-      });
-      const source = ctx.createMediaStreamSource(stream);
-      const processor = ctx.createScriptProcessor(2048, 1, 1);
-
-      transportEngine.beginExternalInput(loop.id, ctx.sampleRate);
-
-      processor.onaudioprocess = (ev) => {
-        const input = ev.inputBuffer.getChannelData(0);
-        // Copy chunk so ring buffer holds immutable samples
-        transportEngine.pushExternalAudioChunk(loop.id, new Float32Array(input), ctx.sampleRate);
-      };
-
-      source.connect(processor);
-      // Connect to destination with silent output so onaudioprocess fires without feedback howl
-      const silentGain = ctx.createGain();
-      silentGain.gain.value = 0;
-      processor.connect(silentGain);
-      silentGain.connect(ctx.destination);
-
-      audioStreamRef.current = stream;
-      captureSourceRef.current = source;
-      captureNodeRef.current = processor;
-      setIsRecording(true);
-    } catch {
-      setErrorMsg('Microphone unavailable');
     }
   };
 
@@ -397,20 +309,6 @@ export const AudioLoopEditor: React.FC<AudioLoopEditorProps> = ({
             className="w-7 h-7 rounded border border-[#2d3b3e] bg-[#172123] text-[#7bd3e8] hover:bg-[#203034] flex items-center justify-center cursor-pointer disabled:opacity-40"
           >
             <Upload className="w-3.5 h-3.5" />
-          </button>
-          <button
-            type="button"
-            aria-label={isRecording ? 'Stop recording' : 'Record audio'}
-            disabled={busy}
-            onClick={() => void handleToggleRecord()}
-            {...bindHover(isRecording ? 'Stop recording' : 'Record audio')}
-            className={`w-7 h-7 rounded border flex items-center justify-center cursor-pointer disabled:opacity-40 ${
-              isRecording
-                ? 'border-[#b95a4b] bg-[#3b201c] text-[#f59c8b]'
-                : 'border-[#2d3b3e] bg-[#172123] text-[#c7d5d8] hover:text-[#f59c8b]'
-            }`}
-          >
-            {isRecording ? <Square className="w-3 h-3 fill-current" /> : <Mic className="w-3.5 h-3.5" />}
           </button>
         </div>
       </div>
@@ -535,18 +433,31 @@ export const AudioLoopEditor: React.FC<AudioLoopEditorProps> = ({
       <div className="space-y-2.5">
         <div>
           <div className="flex justify-between font-mono text-[10px] text-[#8d9a87] mb-1">
-            <label htmlFor="audio-stretch">Elongate</label>
-            <span className="tabular-nums text-[#cde5ea]">{audio.stretchRatio.toFixed(2)}×</span>
+            <label htmlFor="audio-stretch">Stretch / Compress</label>
+            <span className="tabular-nums text-[#cde5ea]">
+              {audio.stretchRatio > 1 ? `+${Math.round((audio.stretchRatio - 1) * 100)}%` : audio.stretchRatio < 1 ? `-${Math.round((1 - audio.stretchRatio) * 100)}%` : '0%'} ({audio.stretchRatio.toFixed(2)}×)
+            </span>
           </div>
           <input
             id="audio-stretch"
             data-testid="audio-stretch-slider"
             type="range"
-            min="0.25"
-            max="4"
+            min="-1.5"
+            max="1.5"
             step="0.05"
-            value={audio.stretchRatio}
-            onChange={(e) => patchAudio({ stretchRatio: Number(e.target.value) })}
+            value={Math.log2(Math.max(0.125, Math.min(8, audio.stretchRatio)))}
+            onChange={(e) => {
+              const val = Number(e.target.value);
+              const nextStretch = Math.max(0.125, Math.min(8, Math.pow(2, val)));
+              const updatedAudio = { ...audio, stretchRatio: nextStretch };
+              const playable = clampDurationSeconds(getAudioPlayableDurationSec(updatedAudio));
+              onUpdateLoop(loop.id, {
+                durationMode: 'time',
+                durationSeconds: playable,
+                durationBeats: Number(secondsToBeats(playable, bpm).toFixed(4)),
+                audio: updatedAudio,
+              });
+            }}
             className="loop-slider w-full"
           />
         </div>

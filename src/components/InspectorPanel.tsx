@@ -20,14 +20,22 @@ import {
   Spline,
   RotateCcw,
   ArrowRight,
-  Link2,
   Library,
-  Sliders,
+  Radio,
+  Speaker,
+  Mic,
+  Keyboard,
+  SlidersHorizontal,
 } from 'lucide-react';
-import type { DataConnection, DurationUnit, LoopKind, LoopMode, LoopNode } from '../types/loop';
-import type { HardwareIoState, LibraryClipKind } from '../types/hardware';
-import { hardwareIoEngine } from '../audio/hardwareIoEngine';
-import { buildAudioBusChannelLabel } from '../audio/hardwareIoLogic';
+import type {
+  DurationUnit,
+  FxType,
+  LoopKind,
+  LoopMode,
+  LoopNode,
+  SpeakerConfig,
+} from '../types/loop';
+import type { LibraryClipKind } from '../types/hardware';
 import {
   MAX_DIVISIONS,
   RESOLUTION_PRESETS,
@@ -49,6 +57,17 @@ import {
   secondsToBeats,
   secondsToHms,
 } from '../utils/loopMath';
+import {
+  SPEAKER_CONFIGS,
+  computeProximityBeams,
+  createDefaultFxData,
+  getBeamColor,
+  getFxLabel,
+  getSpeakerChannelCount,
+  isNonLoopKind,
+} from '../utils/proximityMath';
+import { hardwareIoEngine } from '../audio/hardwareIoEngine';
+import { synthEngine } from '../audio/synthEngine';
 import { AudioLoopEditor } from './AudioLoopEditor';
 import { MidiLoopEditor } from './MidiLoopEditor';
 import { CurveLoopEditor } from './CurveLoopEditor';
@@ -58,7 +77,6 @@ interface InspectorPanelProps {
   folderName: string;
   bpm: number;
   loops: LoopNode[];
-  dataConnections: DataConnection[];
   selectedLoop: LoopNode;
   isRootPlaying: boolean;
   isAuditioning: boolean;
@@ -76,17 +94,40 @@ interface InspectorPanelProps {
   onDeleteBranch: (loopId: string) => void;
   onToggleRootPlay: (rootId: string) => void;
   onToggleAudition: (loopId: string) => void;
-  onAddDataConnection: (fromLoopId: string, toLoopId: string) => void;
-  onRemoveDataConnection: (connectionId: string) => void;
   onOpenLibrary?: (kind: LibraryClipKind) => void;
   onOpenHardwareIo?: () => void;
+}
+
+const FX_TYPES: ReadonlyArray<{ id: FxType; label: string; group: 'audio' | 'midi' }> = [
+  { id: 'reverb', label: 'Reverb', group: 'audio' },
+  { id: 'delay', label: 'Delay', group: 'audio' },
+  { id: 'filter', label: 'Filter', group: 'audio' },
+  { id: 'distortion', label: 'Drive', group: 'audio' },
+  { id: 'midiEcho', label: 'MIDI Echo', group: 'midi' },
+  { id: 'midiTranspose', label: 'Transpose', group: 'midi' },
+];
+
+function getFxParamMeta(fxType: FxType): { p1Label: string; p2Label: string | null } {
+  switch (fxType) {
+    case 'reverb':
+      return { p1Label: 'Decay', p2Label: 'Tone' };
+    case 'delay':
+      return { p1Label: 'Time', p2Label: 'Feedback' };
+    case 'filter':
+      return { p1Label: 'Cutoff', p2Label: 'Resonance' };
+    case 'distortion':
+      return { p1Label: 'Drive', p2Label: 'Tone' };
+    case 'midiEcho':
+      return { p1Label: 'Delay', p2Label: 'Decay' };
+    case 'midiTranspose':
+      return { p1Label: 'Semitones', p2Label: null };
+  }
 }
 
 export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   folderName,
   bpm,
   loops,
-  dataConnections,
   selectedLoop,
   isRootPlaying,
   isAuditioning,
@@ -104,14 +145,11 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   onDeleteBranch,
   onToggleRootPlay,
   onToggleAudition,
-  onAddDataConnection,
-  onRemoveDataConnection,
   onOpenLibrary,
   onOpenHardwareIo,
 }) => {
   const { bindHover } = useHoverLabel();
-  const [hwState, setHwState] = useState<HardwareIoState>(() => hardwareIoEngine.getState());
-  useEffect(() => hardwareIoEngine.subscribe(() => setHwState(hardwareIoEngine.getState())), []);
+  const nonLoop = isNonLoopKind(selectedLoop.kind);
   const isRoot = selectedLoop.parentId === null;
   const depth = getLoopDepth(loops, selectedLoop.id);
   const directChildren = loops
@@ -236,26 +274,98 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
 
   const effectiveBeats = getEffectiveDurationBeats(selectedLoop, bpm);
   const effectiveSec = getEffectiveDurationSeconds(selectedLoop, bpm);
-  const nodeColor = getNodeVisualColor(selectedLoop.mode, selectedLoop.kind);
+  const nodeColor = getNodeVisualColor(selectedLoop.mode, selectedLoop.kind, selectedLoop.fx?.signalType);
   const isDataLoop = isDataLoopKind(selectedLoop.kind);
   const retriggerOn = selectedLoop.retriggerOnTrigger !== false;
 
-  const incomingConns = isDataLoop
-    ? dataConnections.filter((c) => c.toLoopId === selectedLoop.id && c.dataType === selectedLoop.kind)
-    : [];
-  const outgoingConns = isDataLoop
-    ? dataConnections.filter((c) => c.fromLoopId === selectedLoop.id && c.dataType === selectedLoop.kind)
-    : [];
-  const compatibleTargets = isDataLoop
-    ? loops.filter(
-        (l) =>
-          l.id !== selectedLoop.id &&
-          l.kind === selectedLoop.kind &&
-          !outgoingConns.some((c) => c.toLoopId === l.id),
-      )
-    : [];
+  const allBeams = computeProximityBeams(loops);
+  const incomingBeams = allBeams.filter((b) => b.toId === selectedLoop.id);
+  const outgoingBeams = allBeams.filter((b) => b.fromId === selectedLoop.id);
+  const hwState = hardwareIoEngine.getState();
+  const maxHwChannels = synthEngine.getMaxHardwareChannels();
 
   const handleDismiss = onClose ?? onCloseMobile;
+
+  const renderProximityBeamsList = () => {
+    const hasAny = incomingBeams.length > 0 || outgoingBeams.length > 0;
+    return (
+      <div className="p-3.5 border-b border-[#262e24] space-y-2" data-testid="proximity-beams-section">
+        <div className="flex items-center justify-between gap-2">
+          <span className="flex items-center gap-1.5 font-mono text-[10px] text-[#8d9a87]">
+            <Radio className="w-3 h-3" style={{ color: nodeColor }} />
+            Proximity Beams
+          </span>
+          <div className="flex items-center gap-1.5">
+            {isReceivingInput && !nonLoop && (
+              <span className="font-mono text-[9px]" style={{ color: nodeColor }}>
+                input live
+              </span>
+            )}
+            {!nonLoop && isDataLoop && onOpenLibrary && (
+              <button
+                type="button"
+                data-testid="inspector-open-library-btn"
+                onClick={() => onOpenLibrary(selectedLoop.kind as LibraryClipKind)}
+                {...bindHover(`Browse ${selectedLoop.kind} library`)}
+                className="px-1.5 py-0.5 rounded border border-[#303a2f] bg-[#1a2019] text-[#c8d4c2] hover:text-[#b7ef70] hover:border-[#506a3f] font-mono text-[9px] flex items-center gap-1 cursor-pointer"
+              >
+                <Library className="w-2.5 h-2.5" /> Library
+              </button>
+            )}
+          </div>
+        </div>
+
+        {!hasAny ? (
+          <p className="font-mono text-[10px] text-[#6d7968]">
+            Move compatible nodes closer to beam signals automatically.
+          </p>
+        ) : (
+          <div className="space-y-1">
+            {incomingBeams.map((beam) => {
+              const src = loops.find((l) => l.id === beam.fromId);
+              const color = getBeamColor(beam.dataType);
+              return (
+                <button
+                  key={beam.id}
+                  type="button"
+                  onClick={() => src && onFocusLoop(src.id)}
+                  className="w-full flex items-center justify-between gap-2 px-2 py-1 rounded bg-[#1a2019] border border-[#2a3328] hover:border-[#495744] font-mono text-[10px] cursor-pointer text-left"
+                >
+                  <span className="flex items-center gap-1.5 text-[#dce6d3] truncate">
+                    <ArrowRight className="w-3 h-3 shrink-0" style={{ color }} />
+                    <span className="truncate">in · {src?.name ?? beam.fromId}</span>
+                  </span>
+                  <span className="tabular-nums text-[#aebaa8] shrink-0">
+                    {Math.round(beam.effectiveGain * 100)}%
+                  </span>
+                </button>
+              );
+            })}
+            {outgoingBeams.map((beam) => {
+              const dst = loops.find((l) => l.id === beam.toId);
+              const color = getBeamColor(beam.dataType);
+              return (
+                <button
+                  key={beam.id}
+                  type="button"
+                  onClick={() => dst && onFocusLoop(dst.id)}
+                  className="w-full flex items-center justify-between gap-2 px-2 py-1 rounded bg-[#1a2019] border border-[#2a3328] hover:border-[#495744] font-mono text-[10px] cursor-pointer text-left"
+                >
+                  <span className="flex items-center gap-1.5 text-[#dce6d3] truncate">
+                    <span className="truncate">out · {dst?.name ?? beam.toId}</span>
+                    <ArrowRight className="w-3 h-3 shrink-0" style={{ color }} />
+                  </span>
+                  <span className="tabular-nums text-[#aebaa8] shrink-0">
+                    {Math.round(beam.effectiveGain * 100)}%
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    );
+  };
 
   return (
     <aside
@@ -268,22 +378,22 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
         <div className="p-3.5 border-b border-[#262e24]">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 font-mono text-[10px] text-[#8d9a87] min-w-0 truncate">
-              <span data-testid="selected-kind-label">{getNodeKindLabel(selectedLoop.kind, selectedLoop.mode)}</span>
+              <span data-testid="selected-kind-label">{getNodeKindLabel(selectedLoop.kind, selectedLoop.mode, selectedLoop)}</span>
               <span aria-hidden="true">·</span>
-              <span>{isRoot ? 'root' : `d${depth}`}</span>
-              {parentLoop && (
+              <span>{nonLoop ? 'non-loop' : isRoot ? 'root' : `d${depth}`}</span>
+              {!nonLoop && parentLoop && (
                 <>
                   <span aria-hidden="true">·</span>
                   <span>pt {(selectedLoop.parentPointIndex ?? 0) + 1}</span>
                 </>
               )}
-              {isWaiting && (
+              {!nonLoop && isWaiting && (
                 <>
                   <span aria-hidden="true">·</span>
                   <span className="text-[#f0c96d]">wait {(waitingPointIndex ?? 0) + 1}</span>
                 </>
               )}
-              {isReceivingInput && (
+              {!nonLoop && isReceivingInput && (
                 <>
                   <span aria-hidden="true">·</span>
                   <span style={{ color: nodeColor }}>input live</span>
@@ -318,26 +428,28 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               onChange={(e) => onUpdateLoop(selectedLoop.id, { name: e.target.value })}
               className="flex-1 min-w-0 bg-transparent font-['Manrope',sans-serif] font-bold text-lg text-[#edf2e8] focus:outline-none focus:border-b focus:border-[#b7ef70] truncate"
             />
-            <button
-              type="button"
-              aria-label={isRoot ? (isRootPlaying ? 'Stop root' : 'Play root') : isAuditioning ? 'Stop preview' : 'Preview loop'}
-              onClick={() => (isRoot ? onToggleRootPlay(selectedLoop.id) : onToggleAudition(selectedLoop.id))}
-              {...bindHover(isRoot ? (isRootPlaying ? 'Stop root' : 'Play root') : isAuditioning ? 'Stop preview' : 'Preview')}
-              className="w-8 h-8 rounded-md border flex items-center justify-center cursor-pointer transition-colors shrink-0"
-              style={{
-                backgroundColor: isRootPlaying || isAuditioning ? nodeColor : '#1d241c',
-                borderColor: nodeColor,
-                color: isRootPlaying || isAuditioning ? '#131910' : nodeColor,
-              }}
-            >
-              {isRoot ? (
-                isRootPlaying ? <Square className="w-3.5 h-3.5 fill-current" /> : <Play className="w-3.5 h-3.5 fill-current translate-x-[0.5px]" />
-              ) : isAuditioning ? (
-                <Pause className="w-3.5 h-3.5 fill-current" />
-              ) : (
-                <Play className="w-3.5 h-3.5 fill-current translate-x-[0.5px]" />
-              )}
-            </button>
+            {!nonLoop && (
+              <button
+                type="button"
+                aria-label={isRoot ? (isRootPlaying ? 'Stop root' : 'Play root') : isAuditioning ? 'Stop preview' : 'Preview loop'}
+                onClick={() => (isRoot ? onToggleRootPlay(selectedLoop.id) : onToggleAudition(selectedLoop.id))}
+                {...bindHover(isRoot ? (isRootPlaying ? 'Stop root' : 'Play root') : isAuditioning ? 'Stop preview' : 'Preview')}
+                className="w-8 h-8 rounded-md border flex items-center justify-center cursor-pointer transition-colors shrink-0"
+                style={{
+                  backgroundColor: isRootPlaying || isAuditioning ? nodeColor : '#1d241c',
+                  borderColor: nodeColor,
+                  color: isRootPlaying || isAuditioning ? '#131910' : nodeColor,
+                }}
+              >
+                {isRoot ? (
+                  isRootPlaying ? <Square className="w-3.5 h-3.5 fill-current" /> : <Play className="w-3.5 h-3.5 fill-current translate-x-[0.5px]" />
+                ) : isAuditioning ? (
+                  <Pause className="w-3.5 h-3.5 fill-current" />
+                ) : (
+                  <Play className="w-3.5 h-3.5 fill-current translate-x-[0.5px]" />
+                )}
+              </button>
+            )}
             <button
               type="button"
               aria-label="Focus node"
@@ -350,694 +462,837 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
           </div>
         </div>
 
-        {/* Loop Content Type (empty, trigger, audio, midi, curve) */}
-        <div className="p-3.5 border-b border-[#262e24] space-y-2.5">
-          <div className="grid grid-cols-5 gap-1 bg-[#1a2019] p-1 rounded-lg border border-[#2a3328]">
+        {nonLoop ? (
+          <>
+            {/* MASTER OUT CONTROLS */}
+            {selectedLoop.kind === 'masterOut' && (() => {
+              const mo = selectedLoop.masterOut ?? { channelCount: 2, config: 'stereo' as SpeakerConfig, hardwareOutputId: null };
+              return (
+                <div className="p-3.5 border-b border-[#262e24] space-y-3" data-testid="master-out-inspector">
+                  <div className="flex items-center justify-between font-mono text-[10px] text-[#8d9a87]">
+                    <span className="flex items-center gap-1.5">
+                      <Speaker className="w-3 h-3 text-[#ef9a47]" />
+                      Output Channels
+                    </span>
+                    <span className="tabular-nums text-[#f7d3a8]">
+                      {mo.channelCount} ch · hw max {maxHwChannels}
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-3 gap-1 bg-[#1a2019] p-1 rounded-lg border border-[#2a3328]">
+                    {SPEAKER_CONFIGS.map((sc) => (
+                      <button
+                        key={sc.id}
+                        type="button"
+                        data-testid={`speaker-config-${sc.id}`}
+                        aria-pressed={mo.config === sc.id}
+                        onClick={() => {
+                          const nextCount = sc.id === 'custom' ? mo.channelCount : getSpeakerChannelCount(sc.id);
+                          onUpdateLoop(selectedLoop.id, {
+                            masterOut: { ...mo, config: sc.id, channelCount: nextCount },
+                          });
+                        }}
+                        className={`py-1 rounded font-mono text-[10px] cursor-pointer transition-colors ${
+                          mo.config === sc.id
+                            ? 'bg-[#3b2a19] text-[#f5b46e] font-semibold'
+                            : 'text-[#8e9b88] hover:text-white'
+                        }`}
+                      >
+                        {sc.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  {mo.config === 'custom' && (
+                    <label className="flex items-center justify-between gap-2 font-mono text-[10px] text-[#8d9a87]">
+                      <span>Channel count</span>
+                      <input
+                        type="number"
+                        data-testid="custom-channel-count-input"
+                        min={1}
+                        max={32}
+                        value={mo.channelCount}
+                        onChange={(e) => {
+                          const next = getSpeakerChannelCount('custom', Number(e.target.value));
+                          onUpdateLoop(selectedLoop.id, {
+                            masterOut: { ...mo, config: 'custom', channelCount: next },
+                          });
+                        }}
+                        className="w-16 bg-[#1b221a] border border-[#2f392d] rounded px-2 py-1 text-right text-xs font-mono tabular-nums text-[#e6ede0] focus:outline-none focus:border-[#ef9a47]"
+                      />
+                    </label>
+                  )}
+
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between font-mono text-[10px] text-[#8d9a87]">
+                      <label htmlFor="master-out-bus">Hardware Output Bus</label>
+                      {onOpenHardwareIo && (
+                        <button
+                          type="button"
+                          onClick={onOpenHardwareIo}
+                          className="text-[#ef9a47] hover:underline cursor-pointer"
+                        >
+                          Configure
+                        </button>
+                      )}
+                    </div>
+                    <select
+                      id="master-out-bus"
+                      value={mo.hardwareOutputId ?? ''}
+                      onChange={(e) =>
+                        onUpdateLoop(selectedLoop.id, {
+                          masterOut: { ...mo, hardwareOutputId: e.target.value || null },
+                        })
+                      }
+                      className="w-full bg-[#1b221a] border border-[#2f392d] rounded-md px-2 py-1.5 text-[10.5px] font-mono text-[#e2eadb] focus:outline-none focus:border-[#ef9a47] cursor-pointer"
+                    >
+                      <option value="">System Default Output</option>
+                      {hwState.audioOutputs.map((bus) => (
+                        <option key={bus.id} value={bus.id}>
+                          {bus.name} ({bus.channels})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+              );
+            })()}
+
+            {/* HARDWARE AUDIO INPUT CONTROLS */}
+            {selectedLoop.kind === 'audioInput' && (() => {
+              const hw = selectedLoop.hardwareInput ?? { busId: null, deviceId: null, label: 'Audio In', liveEnabled: false };
+              return (
+                <div className="p-3.5 border-b border-[#262e24] space-y-3" data-testid="audio-input-inspector">
+                  <div className="flex items-center justify-between font-mono text-[10px] text-[#8d9a87]">
+                    <span className="flex items-center gap-1.5">
+                      <Mic className="w-3 h-3 text-[#58d1b5]" />
+                      Hardware Audio Input
+                    </span>
+                    {onOpenHardwareIo && (
+                      <button
+                        type="button"
+                        onClick={onOpenHardwareIo}
+                        className="text-[#58d1b5] hover:underline cursor-pointer"
+                      >
+                        Configure
+                      </button>
+                    )}
+                  </div>
+
+                  <select
+                    aria-label="Audio input bus"
+                    value={hw.busId ?? ''}
+                    onChange={(e) => {
+                      const bus = hwState.audioInputs.find((b) => b.id === e.target.value);
+                      onUpdateLoop(selectedLoop.id, {
+                        hardwareInput: {
+                          ...hw,
+                          busId: e.target.value || null,
+                          label: bus?.name ?? hw.label,
+                          channels: bus?.channels,
+                        },
+                      });
+                    }}
+                    className="w-full bg-[#1b221a] border border-[#2f392d] rounded-md px-2 py-1.5 text-[10.5px] font-mono text-[#e2eadb] focus:outline-none focus:border-[#58d1b5] cursor-pointer"
+                  >
+                    <option value="">Default Input</option>
+                    {hwState.audioInputs.map((bus) => (
+                      <option key={bus.id} value={bus.id}>
+                        {bus.name} ({bus.channels})
+                      </option>
+                    ))}
+                  </select>
+
+                  <button
+                    type="button"
+                    data-testid="toggle-hardware-live-btn"
+                    aria-pressed={Boolean(hw.liveEnabled)}
+                    onClick={() =>
+                      onUpdateLoop(selectedLoop.id, {
+                        hardwareInput: { ...hw, liveEnabled: !hw.liveEnabled },
+                      })
+                    }
+                    className={`w-full py-2 rounded-lg border font-mono text-[10.5px] cursor-pointer transition-colors ${
+                      hw.liveEnabled
+                        ? 'border-[#58d1b5] bg-[#18332f] text-[#b8f7e8]'
+                        : 'border-[#2f392d] bg-[#1a2019] text-[#98a692] hover:text-white'
+                    }`}
+                  >
+                    {hw.liveEnabled ? 'Live Beam Armed' : 'Arm Live Beam'}
+                  </button>
+                </div>
+              );
+            })()}
+
+            {/* HARDWARE MIDI INPUT CONTROLS */}
+            {selectedLoop.kind === 'midiInput' && (() => {
+              const hw = selectedLoop.hardwareInput ?? { busId: null, deviceId: null, label: 'MIDI In', liveEnabled: false };
+              const midiInputs = hwState.midiDevices.filter((d) => d.direction === 'in');
+              return (
+                <div className="p-3.5 border-b border-[#262e24] space-y-3" data-testid="midi-input-inspector">
+                  <div className="flex items-center justify-between font-mono text-[10px] text-[#8d9a87]">
+                    <span className="flex items-center gap-1.5">
+                      <Keyboard className="w-3 h-3 text-[#b08ef7]" />
+                      Hardware MIDI Input
+                    </span>
+                    {onOpenHardwareIo && (
+                      <button
+                        type="button"
+                        onClick={onOpenHardwareIo}
+                        className="text-[#b08ef7] hover:underline cursor-pointer"
+                      >
+                        Configure
+                      </button>
+                    )}
+                  </div>
+
+                  <select
+                    aria-label="MIDI input device"
+                    value={hw.deviceId ?? ''}
+                    onChange={(e) => {
+                      const dev = midiInputs.find((d) => d.id === e.target.value);
+                      onUpdateLoop(selectedLoop.id, {
+                        hardwareInput: {
+                          ...hw,
+                          deviceId: e.target.value || null,
+                          label: dev?.name ?? 'MIDI In',
+                        },
+                      });
+                    }}
+                    className="w-full bg-[#1b221a] border border-[#2f392d] rounded-md px-2 py-1.5 text-[10.5px] font-mono text-[#e2eadb] focus:outline-none focus:border-[#b08ef7] cursor-pointer"
+                  >
+                    <option value="">All MIDI Inputs</option>
+                    {midiInputs.map((dev) => (
+                      <option key={dev.id} value={dev.id}>
+                        {dev.name}
+                      </option>
+                    ))}
+                  </select>
+
+                  <button
+                    type="button"
+                    data-testid="toggle-hardware-live-btn"
+                    aria-pressed={Boolean(hw.liveEnabled)}
+                    onClick={() =>
+                      onUpdateLoop(selectedLoop.id, {
+                        hardwareInput: { ...hw, liveEnabled: !hw.liveEnabled },
+                      })
+                    }
+                    className={`w-full py-2 rounded-lg border font-mono text-[10.5px] cursor-pointer transition-colors ${
+                      hw.liveEnabled
+                        ? 'border-[#b08ef7] bg-[#2a213d] text-[#e5dafc]'
+                        : 'border-[#2f392d] bg-[#1a2019] text-[#98a692] hover:text-white'
+                    }`}
+                  >
+                    {hw.liveEnabled ? 'Live Beam Armed' : 'Arm Live Beam'}
+                  </button>
+                </div>
+              );
+            })()}
+
+            {/* FX NODE CONTROLS */}
+            {selectedLoop.kind === 'fx' && (() => {
+              const fx = selectedLoop.fx ?? createDefaultFxData('reverb');
+              const meta = getFxParamMeta(fx.fxType);
+              const transposeSemi = Math.round((fx.param1 - 0.5) * 24);
+              return (
+                <div className="p-3.5 border-b border-[#262e24] space-y-3" data-testid="fx-inspector">
+                  <div className="flex items-center justify-between font-mono text-[10px] text-[#8d9a87]">
+                    <span className="flex items-center gap-1.5">
+                      <SlidersHorizontal className="w-3 h-3" style={{ color: nodeColor }} />
+                      Effect Processor
+                    </span>
+                    <span style={{ color: nodeColor }}>{fx.signalType}</span>
+                  </div>
+
+                  <div className="grid grid-cols-3 gap-1 bg-[#1a2019] p-1 rounded-lg border border-[#2a3328]">
+                    {FX_TYPES.map((item) => (
+                      <button
+                        key={item.id}
+                        type="button"
+                        data-testid={`fx-type-${item.id}`}
+                        aria-pressed={fx.fxType === item.id}
+                        onClick={() => {
+                          const fresh = createDefaultFxData(item.id);
+                          onUpdateLoop(selectedLoop.id, {
+                            fx: { ...fresh, mix: fx.mix },
+                            color: getNodeVisualColor('continuous', 'fx', fresh.signalType),
+                          });
+                        }}
+                        className={`py-1 px-1 rounded font-mono text-[9.5px] cursor-pointer transition-colors truncate ${
+                          fx.fxType === item.id
+                            ? item.group === 'midi'
+                              ? 'bg-[#2f2242] text-[#d6b3fc] font-semibold'
+                              : 'bg-[#362c18] text-[#f7cf79] font-semibold'
+                            : 'text-[#8e9b88] hover:text-white'
+                        }`}
+                      >
+                        {getFxLabel(item.id)}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="space-y-2.5">
+                    <div>
+                      <div className="flex justify-between font-mono text-[10px] text-[#8d9a87] mb-1">
+                        <span>Mix</span>
+                        <span className="tabular-nums text-[#e6ede0]">{Math.round(fx.mix * 100)}%</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0}
+                        max={1}
+                        step={0.01}
+                        value={fx.mix}
+                        onChange={(e) =>
+                          onUpdateLoop(selectedLoop.id, {
+                            fx: { ...fx, mix: Number(e.target.value) },
+                          })
+                        }
+                        className="loop-slider w-full"
+                      />
+                    </div>
+
+                    <div>
+                      <div className="flex justify-between font-mono text-[10px] text-[#8d9a87] mb-1">
+                        <span>{meta.p1Label}</span>
+                        <span className="tabular-nums text-[#e6ede0]">
+                          {fx.fxType === 'midiTranspose'
+                            ? `${transposeSemi >= 0 ? '+' : ''}${transposeSemi} st`
+                            : `${Math.round(fx.param1 * 100)}%`}
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0}
+                        max={1}
+                        step={0.01}
+                        value={fx.param1}
+                        onChange={(e) =>
+                          onUpdateLoop(selectedLoop.id, {
+                            fx: { ...fx, param1: Number(e.target.value) },
+                          })
+                        }
+                        className="loop-slider w-full"
+                      />
+                    </div>
+
+                    {meta.p2Label && (
+                      <div>
+                        <div className="flex justify-between font-mono text-[10px] text-[#8d9a87] mb-1">
+                          <span>{meta.p2Label}</span>
+                          <span className="tabular-nums text-[#e6ede0]">{Math.round(fx.param2 * 100)}%</span>
+                        </div>
+                        <input
+                          type="range"
+                          min={0}
+                          max={1}
+                          step={0.01}
+                          value={fx.param2}
+                          onChange={(e) =>
+                            onUpdateLoop(selectedLoop.id, {
+                              fx: { ...fx, param2: Number(e.target.value) },
+                            })
+                          }
+                          className="loop-slider w-full"
+                        />
+                      </div>
+                    )}
+                  </div>
+
+                  <p className="font-mono text-[9.5px] text-[#758270]">
+                    Multiple nearby {fx.signalType} nodes automatically mix together inside this FX.
+                  </p>
+                </div>
+              );
+            })()}
+
+            {renderProximityBeamsList()}
+          </>
+        ) : (
+          <>
+            {/* Loop Content Type (empty, trigger, audio, midi, curve) */}
+            <div className="p-3.5 border-b border-[#262e24] space-y-2.5">
+              <div className="grid grid-cols-5 gap-1 bg-[#1a2019] p-1 rounded-lg border border-[#2a3328]">
+                <button
+                  type="button"
+                  data-testid="kind-empty-btn"
+                  aria-label="Empty loop"
+                  aria-pressed={selectedLoop.kind === 'empty'}
+                  onClick={() => handleChangeKind('empty')}
+                  {...bindHover('Empty loop')}
+                  className={`h-7 rounded flex items-center justify-center cursor-pointer transition-colors ${
+                    selectedLoop.kind === 'empty' ? 'bg-[#283127] text-[#dce6d3]' : 'text-[#7e8b78] hover:text-white'
+                  }`}
+                >
+                  <Circle className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  data-testid="kind-trigger-btn"
+                  aria-label="Trigger loop"
+                  aria-pressed={selectedLoop.kind === 'trigger'}
+                  onClick={() => handleChangeKind('trigger')}
+                  {...bindHover('Trigger loop')}
+                  className={`h-7 rounded flex items-center justify-center cursor-pointer transition-colors ${
+                    selectedLoop.kind === 'trigger' ? 'bg-[#283522] text-[#b7ef70]' : 'text-[#8e9b88] hover:text-white'
+                  }`}
+                >
+                  <CircleDot className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  data-testid="kind-audio-btn"
+                  aria-label="Audio loop"
+                  aria-pressed={selectedLoop.kind === 'audio'}
+                  onClick={() => handleChangeKind('audio')}
+                  {...bindHover('Audio loop')}
+                  className={`h-7 rounded flex items-center justify-center cursor-pointer transition-colors ${
+                    selectedLoop.kind === 'audio' ? 'bg-[#1d343a] text-[#7bd3e8]' : 'text-[#8e9b88] hover:text-white'
+                  }`}
+                >
+                  <AudioWaveform className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  data-testid="kind-midi-btn"
+                  aria-label="MIDI loop"
+                  aria-pressed={selectedLoop.kind === 'midi'}
+                  onClick={() => handleChangeKind('midi')}
+                  {...bindHover('MIDI loop')}
+                  className={`h-7 rounded flex items-center justify-center cursor-pointer transition-colors ${
+                    selectedLoop.kind === 'midi' ? 'bg-[#2e243b] text-[#c9a6f7]' : 'text-[#8e9b88] hover:text-white'
+                  }`}
+                >
+                  <Music className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  data-testid="kind-curve-btn"
+                  aria-label="Curve loop"
+                  aria-pressed={selectedLoop.kind === 'curve'}
+                  onClick={() => handleChangeKind('curve')}
+                  {...bindHover('Curve loop (0–1 XY)')}
+                  className={`h-7 rounded flex items-center justify-center cursor-pointer transition-colors ${
+                    selectedLoop.kind === 'curve' ? 'bg-[#38271b] text-[#f2a66d]' : 'text-[#8e9b88] hover:text-white'
+                  }`}
+                >
+                  <Spline className="w-3.5 h-3.5" />
+                </button>
+              </div>
+
+              {/* Base Category (Non-waiting / Waiting), Retrigger toggle & Mute */}
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1 bg-[#1a2019] p-1 rounded-lg border border-[#2a3328]">
+                  <button
+                    type="button"
+                    data-testid="mode-continuous-btn"
+                    aria-label="Non-waiting mode"
+                    aria-pressed={selectedLoop.mode === 'continuous'}
+                    onClick={() => onUpdateLoop(selectedLoop.id, { mode: 'continuous' })}
+                    {...bindHover('Non-waiting')}
+                    className={`w-8 h-7 rounded flex items-center justify-center cursor-pointer transition-colors ${
+                      selectedLoop.mode === 'continuous' ? 'bg-[#263520] text-[#b7ef70]' : 'text-[#8e9b88] hover:text-white'
+                    }`}
+                  >
+                    <Repeat className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="mode-waiting-btn"
+                    aria-label="Waiting mode"
+                    aria-pressed={selectedLoop.mode === 'waiting'}
+                    onClick={() => onUpdateLoop(selectedLoop.id, { mode: 'waiting' })}
+                    {...bindHover('Waiting')}
+                    className={`w-8 h-7 rounded flex items-center justify-center cursor-pointer transition-colors ${
+                      selectedLoop.mode === 'waiting' ? 'bg-[#362d1a] text-[#f0c96d]' : 'text-[#8e9b88] hover:text-white'
+                    }`}
+                  >
+                    <Hourglass className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+
+                <button
+                  type="button"
+                  data-testid="retrigger-toggle-btn"
+                  aria-label={retriggerOn ? 'Retrigger on trigger enabled' : 'Retrigger on trigger disabled'}
+                  aria-pressed={retriggerOn}
+                  onClick={() => onUpdateLoop(selectedLoop.id, { retriggerOnTrigger: !retriggerOn })}
+                  {...bindHover(retriggerOn ? 'Retrigger ON (restarts when triggered)' : 'Retrigger OFF (ignores trigger while running)')}
+                  className={`flex-1 h-9 rounded-lg border px-2.5 flex items-center justify-center gap-1.5 font-mono text-[10px] cursor-pointer transition-colors ${
+                    retriggerOn
+                      ? 'border-[#506a3f] bg-[#212c1d] text-[#b7ef70]'
+                      : 'border-[#2f392d] bg-[#1a2019] text-[#8d9a87] hover:text-white'
+                  }`}
+                >
+                  <RotateCcw className="w-3 h-3 shrink-0" />
+                  <span>{retriggerOn ? 'Retrigger' : 'No retrig'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  aria-label={selectedLoop.muteSound ? 'Unmute node' : 'Mute node'}
+                  onClick={() => onUpdateLoop(selectedLoop.id, { muteSound: !selectedLoop.muteSound })}
+                  {...bindHover(selectedLoop.muteSound ? 'Unmute' : 'Mute')}
+                  className={`w-9 h-9 rounded-lg border flex items-center justify-center cursor-pointer transition-colors shrink-0 ${
+                    selectedLoop.muteSound
+                      ? 'border-[#5a4337] bg-[#291e1a] text-[#e09d88]'
+                      : 'border-[#2f392d] bg-[#1c221b] text-[#9aa894] hover:text-[#b7ef70]'
+                  }`}
+                >
+                  {selectedLoop.muteSound ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
+                </button>
+              </div>
+            </div>
+
+            {/* Duration (also serves as the retrospective recording buffer length for data loops) */}
+            <div className="p-3.5 border-b border-[#262e24] space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-mono text-[10px] text-[#8d9a87]">
+                  {isDataLoop ? 'Duration · Buffer' : 'Duration'}
+                </span>
+                <div className="flex bg-[#1a2019] border border-[#2d362b] rounded-md p-0.5">
+                  {(['beats', 'bars', 'time'] as DurationUnit[]).map((u) => (
+                    <button
+                      key={u}
+                      type="button"
+                      data-testid={`duration-unit-${u}`}
+                      onClick={() => switchDurationUnit(u)}
+                      {...bindHover(u === 'time' ? 'Hours : Minutes : Seconds' : u === 'bars' ? 'Bars' : 'Beats')}
+                      className={`px-2 py-0.5 rounded text-[10px] font-mono cursor-pointer transition-colors ${
+                        durationUnit === u ? 'bg-[#283522] text-[#b7ef70]' : 'text-[#8e9b88] hover:text-white'
+                      }`}
+                    >
+                      {u}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {durationUnit === 'time' ? (
+                <div className="grid grid-cols-3 gap-1.5">
+                  <label className="flex flex-col gap-0.5">
+                    <span className="font-mono text-[9px] text-[#7c8976]">hr</span>
+                    <input
+                      type="number"
+                      data-testid="duration-hours-input"
+                      min="0"
+                      max="24"
+                      value={hoursDraft}
+                      onChange={(e) => setHoursDraft(e.target.value)}
+                      onBlur={() => commitTimeDuration(hoursDraft, minsDraft, secsDraft)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') commitTimeDuration(hoursDraft, minsDraft, secsDraft);
+                      }}
+                      className="bg-[#1b221a] border border-[#2f392d] rounded px-2 py-1 text-xs font-mono tabular-nums text-[#e6ede0] focus:outline-none focus:border-[#b7ef70]"
+                    />
+                  </label>
+                  <label className="flex flex-col gap-0.5">
+                    <span className="font-mono text-[9px] text-[#7c8976]">min</span>
+                    <input
+                      type="number"
+                      data-testid="duration-minutes-input"
+                      min="0"
+                      max="59"
+                      value={minsDraft}
+                      onChange={(e) => setMinsDraft(e.target.value)}
+                      onBlur={() => commitTimeDuration(hoursDraft, minsDraft, secsDraft)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') commitTimeDuration(hoursDraft, minsDraft, secsDraft);
+                      }}
+                      className="bg-[#1b221a] border border-[#2f392d] rounded px-2 py-1 text-xs font-mono tabular-nums text-[#e6ede0] focus:outline-none focus:border-[#b7ef70]"
+                    />
+                  </label>
+                  <label className="flex flex-col gap-0.5">
+                    <span className="font-mono text-[9px] text-[#7c8976]">sec</span>
+                    <input
+                      type="number"
+                      data-testid="duration-seconds-input"
+                      step="any"
+                      min="0"
+                      max="59.99"
+                      value={secsDraft}
+                      onChange={(e) => setSecsDraft(e.target.value)}
+                      onBlur={() => commitTimeDuration(hoursDraft, minsDraft, secsDraft)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') commitTimeDuration(hoursDraft, minsDraft, secsDraft);
+                      }}
+                      className="bg-[#1b221a] border border-[#2f392d] rounded px-2 py-1 text-xs font-mono tabular-nums text-[#e6ede0] focus:outline-none focus:border-[#b7ef70]"
+                    />
+                  </label>
+                </div>
+              ) : (
+                <input
+                  data-testid="duration-input"
+                  aria-label={`Duration in ${durationUnit}`}
+                  type="number"
+                  step="any"
+                  min="0.0625"
+                  max="4096"
+                  value={musicalDraft}
+                  onChange={(e) => setMusicalDraft(e.target.value)}
+                  onBlur={(e) => commitMusicalDuration(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') commitMusicalDuration((e.target as HTMLInputElement).value);
+                  }}
+                  className="w-full bg-[#1b221a] border border-[#2f392d] rounded-md px-2.5 py-1.5 text-xs font-mono tabular-nums text-[#e6ede0] focus:outline-none focus:border-[#b7ef70]"
+                />
+              )}
+
+              <div className="flex items-center justify-between font-mono text-[10px] tabular-nums text-[#818f7a]">
+                <span>{formatDurationCompact(effectiveBeats, 'musical')}</span>
+                <span>{formatTimeClock(effectiveSec)}</span>
+              </div>
+            </div>
+
+            {/* Node-specific Data Editors */}
+            {selectedLoop.kind === 'audio' && (
+              <AudioLoopEditor
+                folderName={folderName}
+                loop={selectedLoop}
+                bpm={bpm}
+                onUpdateLoop={onUpdateLoop}
+              />
+            )}
+
+            {selectedLoop.kind === 'midi' && (
+              <MidiLoopEditor
+                folderName={folderName}
+                loop={selectedLoop}
+                bpm={bpm}
+                onUpdateLoop={onUpdateLoop}
+              />
+            )}
+
+            {selectedLoop.kind === 'curve' && (
+              <CurveLoopEditor
+                loop={selectedLoop}
+                onUpdateLoop={onUpdateLoop}
+              />
+            )}
+
+            {/* Read-only Proximity Beams for data loops */}
+            {isDataLoop && renderProximityBeamsList()}
+
+            {/* Waiting Node: Attached Child Branches List */}
+            {selectedLoop.mode === 'waiting' && directChildren.length > 0 && (
+              <div className="p-3.5 border-b border-[#262e24] space-y-1.5">
+                <span className="block font-mono text-[10px] text-[#f0c96d]">
+                  Sequence ({directChildren.length})
+                </span>
+                <div className="space-y-1">
+                  {directChildren.map((child) => (
+                    <button
+                      key={child.id}
+                      type="button"
+                      onClick={() => onFocusLoop(child.id)}
+                      {...bindHover(`Focus ${child.name}`)}
+                      className="w-full px-2.5 py-1.5 rounded-md bg-[#1b2019] border border-[#2b3328] hover:border-[#55614a] flex items-center justify-between gap-2 text-left cursor-pointer"
+                    >
+                      <span className="flex items-center gap-2 min-w-0">
+                        <span className="font-mono text-[10px] text-[#7f8c79] tabular-nums">
+                          pt {(child.parentPointIndex ?? 0) + 1}
+                        </span>
+                        <span className="text-xs text-[#e6ede0] truncate">{child.name}</span>
+                      </span>
+                      <span className="font-mono text-[10px] text-[#9aa894] tabular-nums shrink-0">
+                        {formatDurationCompact(
+                          getEffectiveDurationBeats(child, bpm),
+                          child.durationMode,
+                          getEffectiveDurationSeconds(child, bpm),
+                        )}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Divisions & Step Triggers (circumference handles remain available for all loops) */}
+            <div className="p-3.5 border-b border-[#262e24] space-y-2.5">
+              <div className="flex items-center justify-between">
+                <label htmlFor="divisions-input" className="font-mono text-[10px] text-[#8d9a87]">
+                  Divisions
+                </label>
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    aria-label="Decrease divisions"
+                    disabled={selectedLoop.numPoints <= 1}
+                    onClick={() => onResizePoints(selectedLoop.id, selectedLoop.numPoints - 1)}
+                    {...bindHover('Decrease divisions')}
+                    className="w-6 h-6 rounded bg-[#1d241c] border border-[#2e382c] flex items-center justify-center text-[#b7ef70] hover:bg-[#2a3525] disabled:opacity-30 cursor-pointer"
+                  >
+                    <Minus className="w-3 h-3" />
+                  </button>
+                  <input
+                    id="divisions-input"
+                    data-testid="divisions-input"
+                    type="number"
+                    min="1"
+                    max={MAX_DIVISIONS}
+                    value={divisionsDraft}
+                    onChange={(e) => setDivisionsDraft(e.target.value)}
+                    onBlur={(e) => commitDivisions(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') commitDivisions((e.target as HTMLInputElement).value);
+                    }}
+                    className="w-11 bg-[#1b221a] border border-[#2f392d] rounded px-1 py-0.5 text-center font-mono text-xs tabular-nums text-[#e8efe2] focus:outline-none focus:border-[#b7ef70]"
+                  />
+                  <button
+                    type="button"
+                    aria-label="Increase divisions"
+                    disabled={selectedLoop.numPoints >= MAX_DIVISIONS}
+                    onClick={() => onResizePoints(selectedLoop.id, selectedLoop.numPoints + 1)}
+                    {...bindHover('Increase divisions')}
+                    className="w-6 h-6 rounded bg-[#1d241c] border border-[#2e382c] flex items-center justify-center text-[#b7ef70] hover:bg-[#2a3525] disabled:opacity-30 cursor-pointer"
+                  >
+                    <Plus className="w-3 h-3" />
+                  </button>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-6 gap-1">
+                {RESOLUTION_PRESETS.map((res) => (
+                  <button
+                    key={res}
+                    type="button"
+                    onClick={() => onResizePoints(selectedLoop.id, res)}
+                    {...bindHover(`${res} divisions`)}
+                    className={`py-1 rounded text-[10px] font-mono tabular-nums cursor-pointer border ${
+                      selectedLoop.numPoints === res
+                        ? 'bg-[#283522] text-[#b7ef70] border-[#567443]'
+                        : 'bg-[#1a2019] text-[#98a492] border-[#293227] hover:text-white'
+                    }`}
+                  >
+                    {res}
+                  </button>
+                ))}
+              </div>
+
+              {selectedLoop.kind === 'trigger' && (
+                <div className="grid grid-cols-8 gap-1 max-h-32 overflow-y-auto pr-0.5 pt-1">
+                  {selectedLoop.activePoints.map((isActive, idx) => {
+                    const hasChild = directChildren.some((c) => c.parentPointIndex === idx);
+                    return (
+                      <button
+                        key={idx}
+                        type="button"
+                        aria-label={`Step ${idx + 1} ${isActive ? 'active' : 'inactive'}`}
+                        aria-pressed={isActive}
+                        onClick={() => onTogglePoint(selectedLoop.id, idx)}
+                        {...bindHover(`Step ${idx + 1}${hasChild ? ' (child)' : ''}`)}
+                        className={`relative h-6 rounded font-mono text-[9px] tabular-nums cursor-pointer border ${
+                          isActive
+                            ? 'text-[#141c10] font-semibold border-transparent'
+                            : 'bg-[#1a2019] text-[#8d9987] border-[#2b3429] hover:border-[#4c5e44]'
+                        }`}
+                        style={isActive ? { backgroundColor: nodeColor } : undefined}
+                      >
+                        {idx + 1}
+                        {hasChild && (
+                          <span
+                            className="absolute -top-0.5 -right-0.5 w-2 h-2 rounded-full bg-[#f0c96d] border border-[#151a14]"
+                            aria-hidden="true"
+                          />
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </>
+        )}
+
+        {/* Read-only Output Gain readout — adjusted strictly by resizing the node on canvas */}
+        <div className="p-3.5 space-y-1.5" data-testid="gain-readout">
+          <div className="flex items-center justify-between font-mono text-[10px] text-[#8d9a87]">
+            <span>Output Gain</span>
+            <span className="tabular-nums text-[#e6ede0]" data-testid="gain-percent-value">
+              {Math.round(selectedLoop.volume * 100)}%
+            </span>
+          </div>
+          <div className="h-1.5 w-full rounded-full bg-[#1e261d] overflow-hidden">
+            <div
+              className="h-full rounded-full transition-[width] duration-75"
+              style={{
+                width: `${Math.max(0, Math.min(100, selectedLoop.volume * 100))}%`,
+                backgroundColor: nodeColor,
+              }}
+            />
+          </div>
+          <p className="font-mono text-[9.5px] text-[#758270]">
+            Resize node on canvas to adjust gain · r {Math.round(selectedLoop.radius)}
+          </p>
+        </div>
+      </div>
+
+      {/* Pinned icon-only child spawn (loop nodes only) & delete action */}
+      <div className="shrink-0 p-3 border-t border-[#262e24] bg-[#151a14] flex items-center justify-between gap-1.5">
+        {!nonLoop ? (
+          <div className="flex items-center gap-1">
             <button
               type="button"
-              data-testid="kind-empty-btn"
-              aria-label="Empty loop"
-              aria-pressed={selectedLoop.kind === 'empty'}
-              onClick={() => handleChangeKind('empty')}
-              {...bindHover('Empty loop')}
-              className={`h-7 rounded flex items-center justify-center cursor-pointer transition-colors ${
-                selectedLoop.kind === 'empty' ? 'bg-[#283127] text-[#dce6d3]' : 'text-[#7e8b78] hover:text-white'
-              }`}
+              data-testid="add-empty-child-btn"
+              aria-label="Add empty child"
+              onClick={() => onAddChild(selectedLoop.id, 'continuous', 'empty')}
+              {...bindHover('Add empty loop')}
+              className="w-7 h-7 rounded-md bg-[#242b23] border border-[#424f3e] text-[#dce6d3] hover:bg-[#2d362b] flex items-center justify-center cursor-pointer"
             >
               <Circle className="w-3.5 h-3.5" />
             </button>
             <button
               type="button"
-              data-testid="kind-trigger-btn"
-              aria-label="Trigger loop"
-              aria-pressed={selectedLoop.kind === 'trigger'}
-              onClick={() => handleChangeKind('trigger')}
-              {...bindHover('Trigger loop')}
-              className={`h-7 rounded flex items-center justify-center cursor-pointer transition-colors ${
-                selectedLoop.kind === 'trigger' ? 'bg-[#283522] text-[#b7ef70]' : 'text-[#8e9b88] hover:text-white'
-              }`}
+              aria-label="Add trigger child"
+              onClick={() => onAddChild(selectedLoop.id, 'continuous', 'trigger')}
+              {...bindHover('Add trigger loop')}
+              className="w-7 h-7 rounded-md bg-[#b7ef70] text-[#151f10] hover:bg-[#c8f78b] flex items-center justify-center cursor-pointer"
             >
-              <CircleDot className="w-3.5 h-3.5" />
+              <GitBranch className="w-3.5 h-3.5" />
             </button>
             <button
               type="button"
-              data-testid="kind-audio-btn"
-              aria-label="Audio loop"
-              aria-pressed={selectedLoop.kind === 'audio'}
-              onClick={() => handleChangeKind('audio')}
-              {...bindHover('Audio loop')}
-              className={`h-7 rounded flex items-center justify-center cursor-pointer transition-colors ${
-                selectedLoop.kind === 'audio' ? 'bg-[#1d343a] text-[#7bd3e8]' : 'text-[#8e9b88] hover:text-white'
-              }`}
+              aria-label="Add waiting child"
+              onClick={() => onAddChild(selectedLoop.id, 'waiting', 'empty')}
+              {...bindHover('Add waiting loop')}
+              className="w-7 h-7 rounded-md bg-[#332a17] border border-[#725f31] text-[#f0c96d] hover:bg-[#3f341d] flex items-center justify-center cursor-pointer"
+            >
+              <Hourglass className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              aria-label="Add audio child"
+              onClick={() => onAddChild(selectedLoop.id, 'continuous', 'audio')}
+              {...bindHover('Add audio loop')}
+              className="w-7 h-7 rounded-md bg-[#192c31] border border-[#3c6975] text-[#7bd3e8] hover:bg-[#213b41] flex items-center justify-center cursor-pointer"
             >
               <AudioWaveform className="w-3.5 h-3.5" />
             </button>
             <button
               type="button"
-              data-testid="kind-midi-btn"
-              aria-label="MIDI loop"
-              aria-pressed={selectedLoop.kind === 'midi'}
-              onClick={() => handleChangeKind('midi')}
-              {...bindHover('MIDI loop')}
-              className={`h-7 rounded flex items-center justify-center cursor-pointer transition-colors ${
-                selectedLoop.kind === 'midi' ? 'bg-[#2e243b] text-[#c9a6f7]' : 'text-[#8e9b88] hover:text-white'
-              }`}
+              aria-label="Add MIDI child"
+              onClick={() => onAddChild(selectedLoop.id, 'continuous', 'midi')}
+              {...bindHover('Add MIDI loop')}
+              className="w-7 h-7 rounded-md bg-[#281f34] border border-[#5d467d] text-[#c9a6f7] hover:bg-[#352844] flex items-center justify-center cursor-pointer"
             >
               <Music className="w-3.5 h-3.5" />
             </button>
             <button
               type="button"
-              data-testid="kind-curve-btn"
-              aria-label="Curve loop"
-              aria-pressed={selectedLoop.kind === 'curve'}
-              onClick={() => handleChangeKind('curve')}
-              {...bindHover('Curve loop (0–1 XY)')}
-              className={`h-7 rounded flex items-center justify-center cursor-pointer transition-colors ${
-                selectedLoop.kind === 'curve' ? 'bg-[#38271b] text-[#f2a66d]' : 'text-[#8e9b88] hover:text-white'
-              }`}
+              aria-label="Add curve child"
+              onClick={() => onAddChild(selectedLoop.id, 'continuous', 'curve')}
+              {...bindHover('Add curve loop')}
+              className="w-7 h-7 rounded-md bg-[#332318] border border-[#754f34] text-[#f2a66d] hover:bg-[#3f2c1e] flex items-center justify-center cursor-pointer"
             >
               <Spline className="w-3.5 h-3.5" />
             </button>
           </div>
-
-          {/* Base Category (Non-waiting / Waiting), Retrigger toggle & Mute */}
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-1 bg-[#1a2019] p-1 rounded-lg border border-[#2a3328]">
-              <button
-                type="button"
-                data-testid="mode-continuous-btn"
-                aria-label="Non-waiting mode"
-                aria-pressed={selectedLoop.mode === 'continuous'}
-                onClick={() => onUpdateLoop(selectedLoop.id, { mode: 'continuous' })}
-                {...bindHover('Non-waiting')}
-                className={`w-8 h-7 rounded flex items-center justify-center cursor-pointer transition-colors ${
-                  selectedLoop.mode === 'continuous' ? 'bg-[#263520] text-[#b7ef70]' : 'text-[#8e9b88] hover:text-white'
-                }`}
-              >
-                <Repeat className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                data-testid="mode-waiting-btn"
-                aria-label="Waiting mode"
-                aria-pressed={selectedLoop.mode === 'waiting'}
-                onClick={() => onUpdateLoop(selectedLoop.id, { mode: 'waiting' })}
-                {...bindHover('Waiting')}
-                className={`w-8 h-7 rounded flex items-center justify-center cursor-pointer transition-colors ${
-                  selectedLoop.mode === 'waiting' ? 'bg-[#362d1a] text-[#f0c96d]' : 'text-[#8e9b88] hover:text-white'
-                }`}
-              >
-                <Hourglass className="w-3.5 h-3.5" />
-              </button>
-            </div>
-
-            <button
-              type="button"
-              data-testid="retrigger-toggle-btn"
-              aria-label={retriggerOn ? 'Retrigger on trigger enabled' : 'Retrigger on trigger disabled'}
-              aria-pressed={retriggerOn}
-              onClick={() => onUpdateLoop(selectedLoop.id, { retriggerOnTrigger: !retriggerOn })}
-              {...bindHover(retriggerOn ? 'Retrigger ON (restarts when triggered)' : 'Retrigger OFF (ignores trigger while running)')}
-              className={`flex-1 h-9 rounded-lg border px-2.5 flex items-center justify-center gap-1.5 font-mono text-[10px] cursor-pointer transition-colors ${
-                retriggerOn
-                  ? 'border-[#506a3f] bg-[#212c1d] text-[#b7ef70]'
-                  : 'border-[#2f392d] bg-[#1a2019] text-[#8d9a87] hover:text-white'
-              }`}
-            >
-              <RotateCcw className="w-3 h-3 shrink-0" />
-              <span>{retriggerOn ? 'Retrigger' : 'No retrig'}</span>
-            </button>
-
-            <button
-              type="button"
-              aria-label={selectedLoop.muteSound ? 'Unmute node' : 'Mute node'}
-              onClick={() => onUpdateLoop(selectedLoop.id, { muteSound: !selectedLoop.muteSound })}
-              {...bindHover(selectedLoop.muteSound ? 'Unmute' : 'Mute')}
-              className={`w-9 h-9 rounded-lg border flex items-center justify-center cursor-pointer transition-colors shrink-0 ${
-                selectedLoop.muteSound
-                  ? 'border-[#5a4337] bg-[#291e1a] text-[#e09d88]'
-                  : 'border-[#2f392d] bg-[#1c221b] text-[#9aa894] hover:text-[#b7ef70]'
-              }`}
-            >
-              {selectedLoop.muteSound ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
-            </button>
-          </div>
-        </div>
-
-        {/* Duration (also serves as the retrospective recording buffer length for data loops) */}
-        <div className="p-3.5 border-b border-[#262e24] space-y-2.5">
-          <div className="flex items-center justify-between gap-2">
-            <span className="font-mono text-[10px] text-[#8d9a87]">
-              {isDataLoop ? 'Duration · Buffer' : 'Duration'}
-            </span>
-            <div className="flex bg-[#1a2019] border border-[#2d362b] rounded-md p-0.5">
-              {(['beats', 'bars', 'time'] as DurationUnit[]).map((u) => (
-                <button
-                  key={u}
-                  type="button"
-                  data-testid={`duration-unit-${u}`}
-                  onClick={() => switchDurationUnit(u)}
-                  {...bindHover(u === 'time' ? 'Hours : Minutes : Seconds' : u === 'bars' ? 'Bars' : 'Beats')}
-                  className={`px-2 py-0.5 rounded text-[10px] font-mono cursor-pointer transition-colors ${
-                    durationUnit === u ? 'bg-[#283522] text-[#b7ef70]' : 'text-[#8e9b88] hover:text-white'
-                  }`}
-                >
-                  {u}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          {durationUnit === 'time' ? (
-            <div className="grid grid-cols-3 gap-1.5">
-              <label className="flex flex-col gap-0.5">
-                <span className="font-mono text-[9px] text-[#7c8976]">hr</span>
-                <input
-                  type="number"
-                  data-testid="duration-hours-input"
-                  min="0"
-                  max="24"
-                  value={hoursDraft}
-                  onChange={(e) => setHoursDraft(e.target.value)}
-                  onBlur={() => commitTimeDuration(hoursDraft, minsDraft, secsDraft)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') commitTimeDuration(hoursDraft, minsDraft, secsDraft);
-                  }}
-                  className="bg-[#1b221a] border border-[#2f392d] rounded px-2 py-1 text-xs font-mono tabular-nums text-[#e6ede0] focus:outline-none focus:border-[#b7ef70]"
-                />
-              </label>
-              <label className="flex flex-col gap-0.5">
-                <span className="font-mono text-[9px] text-[#7c8976]">min</span>
-                <input
-                  type="number"
-                  data-testid="duration-minutes-input"
-                  min="0"
-                  max="59"
-                  value={minsDraft}
-                  onChange={(e) => setMinsDraft(e.target.value)}
-                  onBlur={() => commitTimeDuration(hoursDraft, minsDraft, secsDraft)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') commitTimeDuration(hoursDraft, minsDraft, secsDraft);
-                  }}
-                  className="bg-[#1b221a] border border-[#2f392d] rounded px-2 py-1 text-xs font-mono tabular-nums text-[#e6ede0] focus:outline-none focus:border-[#b7ef70]"
-                />
-              </label>
-              <label className="flex flex-col gap-0.5">
-                <span className="font-mono text-[9px] text-[#7c8976]">sec</span>
-                <input
-                  type="number"
-                  data-testid="duration-seconds-input"
-                  step="any"
-                  min="0"
-                  max="59.99"
-                  value={secsDraft}
-                  onChange={(e) => setSecsDraft(e.target.value)}
-                  onBlur={() => commitTimeDuration(hoursDraft, minsDraft, secsDraft)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') commitTimeDuration(hoursDraft, minsDraft, secsDraft);
-                  }}
-                  className="bg-[#1b221a] border border-[#2f392d] rounded px-2 py-1 text-xs font-mono tabular-nums text-[#e6ede0] focus:outline-none focus:border-[#b7ef70]"
-                />
-              </label>
-            </div>
-          ) : (
-            <input
-              data-testid="duration-input"
-              aria-label={`Duration in ${durationUnit}`}
-              type="number"
-              step="any"
-              min="0.0625"
-              max="4096"
-              value={musicalDraft}
-              onChange={(e) => setMusicalDraft(e.target.value)}
-              onBlur={(e) => commitMusicalDuration(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') commitMusicalDuration((e.target as HTMLInputElement).value);
-              }}
-              className="w-full bg-[#1b221a] border border-[#2f392d] rounded-md px-2.5 py-1.5 text-xs font-mono tabular-nums text-[#e6ede0] focus:outline-none focus:border-[#b7ef70]"
-            />
-          )}
-
-          <div className="flex items-center justify-between font-mono text-[10px] tabular-nums text-[#818f7a]">
-            <span>{formatDurationCompact(effectiveBeats, 'musical')}</span>
-            <span>{formatTimeClock(effectiveSec)}</span>
-          </div>
-        </div>
-
-        {/* Node-specific Data Editors */}
-        {selectedLoop.kind === 'audio' && (
-          <AudioLoopEditor
-            folderName={folderName}
-            loop={selectedLoop}
-            bpm={bpm}
-            onUpdateLoop={onUpdateLoop}
-          />
+        ) : (
+          <span className="font-mono text-[9.5px] text-[#768471]">
+            Proximity routing active
+          </span>
         )}
-
-        {selectedLoop.kind === 'midi' && (
-          <MidiLoopEditor
-            folderName={folderName}
-            loop={selectedLoop}
-            bpm={bpm}
-            onUpdateLoop={onUpdateLoop}
-          />
-        )}
-
-        {selectedLoop.kind === 'curve' && (
-          <CurveLoopEditor
-            loop={selectedLoop}
-            onUpdateLoop={onUpdateLoop}
-          />
-        )}
-
-        {/* Central Data I/O Routing & Hardware Bus Assignment (for audio, midi, curve loops) */}
-        {isDataLoop && (
-          <div className="p-3.5 border-b border-[#262e24] space-y-2.5" data-testid="data-io-section">
-            <div className="flex items-center justify-between gap-2">
-              <span className="flex items-center gap-1.5 font-mono text-[10px] text-[#8d9a87]">
-                <Link2 className="w-3 h-3" style={{ color: nodeColor }} />
-                Data I/O ({selectedLoop.kind})
-              </span>
-              <div className="flex items-center gap-1">
-                {isReceivingInput && (
-                  <span className="font-mono text-[9px]" style={{ color: nodeColor }}>
-                    passthrough
-                  </span>
-                )}
-                {onOpenLibrary && (
-                  <button
-                    type="button"
-                    data-testid="inspector-open-library-btn"
-                    onClick={() => onOpenLibrary(selectedLoop.kind as LibraryClipKind)}
-                    {...bindHover(`Browse ${selectedLoop.kind} library`)}
-                    className="px-1.5 py-0.5 rounded border border-[#303a2f] bg-[#1a2019] text-[#c8d4c2] hover:text-[#b7ef70] hover:border-[#506a3f] font-mono text-[9px] flex items-center gap-1 cursor-pointer"
-                  >
-                    <Library className="w-2.5 h-2.5" /> Library
-                  </button>
-                )}
-              </div>
-            </div>
-
-            {/* Hardware Audio / MIDI Bus Assignment */}
-            {(selectedLoop.kind === 'audio' || selectedLoop.kind === 'midi') && (
-              <div className="rounded-md border border-[#283127] bg-[#181d17] p-2 space-y-1.5">
-                <div className="flex items-center justify-between">
-                  <span className="font-mono text-[9px] uppercase tracking-wider text-[#909e8c]">
-                    Hardware {selectedLoop.kind === 'audio' ? 'Audio' : 'MIDI'}
-                  </span>
-                  {onOpenHardwareIo && (
-                    <button
-                      type="button"
-                      onClick={onOpenHardwareIo}
-                      className="font-mono text-[9px] text-[#ff9f38] hover:underline flex items-center gap-0.5 cursor-pointer"
-                    >
-                      <Sliders className="w-2.5 h-2.5" /> Setup
-                    </button>
-                  )}
-                </div>
-
-                {selectedLoop.kind === 'audio' ? (
-                  <div className="grid grid-cols-1 gap-1.5">
-                    <label className="flex items-center justify-between gap-2 font-mono text-[10px]">
-                      <span className="text-[#8a9887] shrink-0">In</span>
-                      <select
-                        aria-label="Audio input bus"
-                        value={selectedLoop.audioInputBusId ?? ''}
-                        onChange={(e) =>
-                          onUpdateLoop(selectedLoop.id, { audioInputBusId: e.target.value || null })
-                        }
-                        className="flex-1 min-w-0 bg-[#131712] border border-[#2e372c] rounded px-1.5 py-0.5 text-[10px] text-[#dce5d7] focus:outline-none focus:border-[#7bd3e8] cursor-pointer"
-                      >
-                        <option value="">Default Input</option>
-                        {hwState.audioInputs.filter((b) => b.enabled).map((b) => (
-                          <option key={b.id} value={b.id}>
-                            {b.name} ({buildAudioBusChannelLabel(b)})
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-                    <label className="flex items-center justify-between gap-2 font-mono text-[10px]">
-                      <span className="text-[#8a9887] shrink-0">Out</span>
-                      <select
-                        aria-label="Audio output bus"
-                        value={selectedLoop.audioOutputBusId ?? ''}
-                        onChange={(e) =>
-                          onUpdateLoop(selectedLoop.id, { audioOutputBusId: e.target.value || null })
-                        }
-                        className="flex-1 min-w-0 bg-[#131712] border border-[#2e372c] rounded px-1.5 py-0.5 text-[10px] text-[#dce5d7] focus:outline-none focus:border-[#ff9f38] cursor-pointer"
-                      >
-                        <option value="">Main Output</option>
-                        {hwState.audioOutputs.filter((b) => b.enabled).map((b) => (
-                          <option key={b.id} value={b.id}>
-                            {b.name} ({buildAudioBusChannelLabel(b)})
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-                  </div>
-                ) : (
-                  <div className="grid grid-cols-1 gap-1.5">
-                    <label className="flex items-center justify-between gap-2 font-mono text-[10px]">
-                      <span className="text-[#8a9887] shrink-0">In</span>
-                      <select
-                        aria-label="MIDI input device"
-                        value={selectedLoop.midiInputDeviceId ?? ''}
-                        onChange={(e) =>
-                          onUpdateLoop(selectedLoop.id, { midiInputDeviceId: e.target.value || null })
-                        }
-                        className="flex-1 min-w-0 bg-[#131712] border border-[#2e372c] rounded px-1.5 py-0.5 text-[10px] text-[#dce5d7] focus:outline-none focus:border-[#c9a6f7] cursor-pointer"
-                      >
-                        <option value="">All MIDI In</option>
-                        {hwState.midiDevices
-                          .filter((d) => d.direction === 'in' && d.enabled)
-                          .map((d) => (
-                            <option key={d.id} value={d.id}>
-                              {d.name}
-                            </option>
-                          ))}
-                      </select>
-                    </label>
-                    <label className="flex items-center justify-between gap-2 font-mono text-[10px]">
-                      <span className="text-[#8a9887] shrink-0">Out</span>
-                      <select
-                        aria-label="MIDI output device"
-                        value={selectedLoop.midiOutputDeviceId ?? ''}
-                        onChange={(e) =>
-                          onUpdateLoop(selectedLoop.id, { midiOutputDeviceId: e.target.value || null })
-                        }
-                        className="flex-1 min-w-0 bg-[#131712] border border-[#2e372c] rounded px-1.5 py-0.5 text-[10px] text-[#dce5d7] focus:outline-none focus:border-[#c9a6f7] cursor-pointer"
-                      >
-                        <option value="">Internal Synth</option>
-                        {hwState.midiDevices
-                          .filter((d) => d.direction === 'out' && d.enabled)
-                          .map((d) => (
-                            <option key={d.id} value={d.id}>
-                              {d.name}
-                            </option>
-                          ))}
-                      </select>
-                    </label>
-                  </div>
-                )}
-              </div>
-            )}
-
-            {/* Active incoming cables */}
-            {incomingConns.length > 0 && (
-              <div className="space-y-1">
-                {incomingConns.map((conn) => {
-                  const src = loops.find((l) => l.id === conn.fromLoopId);
-                  return (
-                    <div
-                      key={conn.id}
-                      className="flex items-center justify-between gap-2 px-2 py-1 rounded bg-[#1a2019] border border-[#2a3328] font-mono text-[10px]"
-                    >
-                      <button
-                        type="button"
-                        onClick={() => src && onFocusLoop(src.id)}
-                        className="flex items-center gap-1.5 text-[#dce6d3] hover:text-white truncate cursor-pointer"
-                      >
-                        <ArrowRight className="w-3 h-3 shrink-0" style={{ color: nodeColor }} />
-                        <span className="truncate">in · {src?.name ?? conn.fromLoopId}</span>
-                      </button>
-                      <button
-                        type="button"
-                        aria-label="Disconnect incoming data cable"
-                        onClick={() => onRemoveDataConnection(conn.id)}
-                        className="text-[#8e9b88] hover:text-[#f0a594] cursor-pointer"
-                      >
-                        <X className="w-3 h-3" />
-                      </button>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-
-            {/* Active outgoing cables */}
-            {outgoingConns.length > 0 && (
-              <div className="space-y-1">
-                {outgoingConns.map((conn) => {
-                  const dst = loops.find((l) => l.id === conn.toLoopId);
-                  return (
-                    <div
-                      key={conn.id}
-                      className="flex items-center justify-between gap-2 px-2 py-1 rounded bg-[#1a2019] border border-[#2a3328] font-mono text-[10px]"
-                    >
-                      <button
-                        type="button"
-                        onClick={() => dst && onFocusLoop(dst.id)}
-                        className="flex items-center gap-1.5 text-[#dce6d3] hover:text-white truncate cursor-pointer"
-                      >
-                        <span className="truncate">out · {dst?.name ?? conn.toLoopId}</span>
-                        <ArrowRight className="w-3 h-3 shrink-0" style={{ color: nodeColor }} />
-                      </button>
-                      <button
-                        type="button"
-                        aria-label="Disconnect outgoing data cable"
-                        onClick={() => onRemoveDataConnection(conn.id)}
-                        className="text-[#8e9b88] hover:text-[#f0a594] cursor-pointer"
-                      >
-                        <X className="w-3 h-3" />
-                      </button>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-
-            {compatibleTargets.length > 0 && (
-              <select
-                data-testid="data-connect-select"
-                aria-label="Send data output to loop"
-                defaultValue=""
-                onChange={(e) => {
-                  const targetId = e.target.value;
-                  if (targetId) {
-                    onAddDataConnection(selectedLoop.id, targetId);
-                    e.target.value = '';
-                  }
-                }}
-                className="w-full bg-[#1b221a] border border-[#2f392d] rounded-md px-2 py-1 text-[10px] font-mono text-[#cfd8c8] focus:outline-none focus:border-[#b7ef70] cursor-pointer"
-              >
-                <option value="">+ Send output to…</option>
-                {compatibleTargets.map((t) => (
-                  <option key={t.id} value={t.id}>
-                    {t.name}
-                  </option>
-                ))}
-              </select>
-            )}
-          </div>
-        )}
-
-        {/* Waiting Node: Attached Child Branches List */}
-        {selectedLoop.mode === 'waiting' && directChildren.length > 0 && (
-          <div className="p-3.5 border-b border-[#262e24] space-y-1.5">
-            <span className="block font-mono text-[10px] text-[#f0c96d]">
-              Sequence ({directChildren.length})
-            </span>
-            <div className="space-y-1">
-              {directChildren.map((child) => (
-                <button
-                  key={child.id}
-                  type="button"
-                  onClick={() => onFocusLoop(child.id)}
-                  {...bindHover(`Focus ${child.name}`)}
-                  className="w-full px-2.5 py-1.5 rounded-md bg-[#1b2019] border border-[#2b3328] hover:border-[#55614a] flex items-center justify-between gap-2 text-left cursor-pointer"
-                >
-                  <span className="flex items-center gap-2 min-w-0">
-                    <span className="font-mono text-[10px] text-[#7f8c79] tabular-nums">
-                      pt {(child.parentPointIndex ?? 0) + 1}
-                    </span>
-                    <span className="text-xs text-[#e6ede0] truncate">{child.name}</span>
-                  </span>
-                  <span className="font-mono text-[10px] text-[#9aa894] tabular-nums shrink-0">
-                    {formatDurationCompact(
-                      getEffectiveDurationBeats(child, bpm),
-                      child.durationMode,
-                      getEffectiveDurationSeconds(child, bpm),
-                    )}
-                  </span>
-                </button>
-              ))}
-            </div>
-          </div>
-        )}
-
-        {/* Divisions & Step Triggers (circumference handles remain available for all loops) */}
-        <div className="p-3.5 border-b border-[#262e24] space-y-2.5">
-          <div className="flex items-center justify-between">
-            <label htmlFor="divisions-input" className="font-mono text-[10px] text-[#8d9a87]">
-              Divisions
-            </label>
-            <div className="flex items-center gap-1">
-              <button
-                type="button"
-                aria-label="Decrease divisions"
-                disabled={selectedLoop.numPoints <= 1}
-                onClick={() => onResizePoints(selectedLoop.id, selectedLoop.numPoints - 1)}
-                {...bindHover('Decrease divisions')}
-                className="w-6 h-6 rounded bg-[#1d241c] border border-[#2e382c] flex items-center justify-center text-[#b7ef70] hover:bg-[#2a3525] disabled:opacity-30 cursor-pointer"
-              >
-                <Minus className="w-3 h-3" />
-              </button>
-              <input
-                id="divisions-input"
-                data-testid="divisions-input"
-                type="number"
-                min="1"
-                max={MAX_DIVISIONS}
-                value={divisionsDraft}
-                onChange={(e) => setDivisionsDraft(e.target.value)}
-                onBlur={(e) => commitDivisions(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') commitDivisions((e.target as HTMLInputElement).value);
-                }}
-                className="w-11 bg-[#1b221a] border border-[#2f392d] rounded px-1 py-0.5 text-center font-mono text-xs tabular-nums text-[#e8efe2] focus:outline-none focus:border-[#b7ef70]"
-              />
-              <button
-                type="button"
-                aria-label="Increase divisions"
-                disabled={selectedLoop.numPoints >= MAX_DIVISIONS}
-                onClick={() => onResizePoints(selectedLoop.id, selectedLoop.numPoints + 1)}
-                {...bindHover('Increase divisions')}
-                className="w-6 h-6 rounded bg-[#1d241c] border border-[#2e382c] flex items-center justify-center text-[#b7ef70] hover:bg-[#2a3525] disabled:opacity-30 cursor-pointer"
-              >
-                <Plus className="w-3 h-3" />
-              </button>
-            </div>
-          </div>
-
-          <div className="grid grid-cols-6 gap-1">
-            {RESOLUTION_PRESETS.map((res) => (
-              <button
-                key={res}
-                type="button"
-                onClick={() => onResizePoints(selectedLoop.id, res)}
-                {...bindHover(`${res} divisions`)}
-                className={`py-1 rounded text-[10px] font-mono tabular-nums cursor-pointer border ${
-                  selectedLoop.numPoints === res
-                    ? 'bg-[#283522] text-[#b7ef70] border-[#567443]'
-                    : 'bg-[#1a2019] text-[#98a492] border-[#293227] hover:text-white'
-                }`}
-              >
-                {res}
-              </button>
-            ))}
-          </div>
-
-          {selectedLoop.kind === 'trigger' && (
-            <div className="grid grid-cols-8 gap-1 max-h-32 overflow-y-auto pr-0.5 pt-1">
-              {selectedLoop.activePoints.map((isActive, idx) => {
-                const hasChild = directChildren.some((c) => c.parentPointIndex === idx);
-                return (
-                  <button
-                    key={idx}
-                    type="button"
-                    aria-label={`Step ${idx + 1} ${isActive ? 'active' : 'inactive'}`}
-                    aria-pressed={isActive}
-                    onClick={() => onTogglePoint(selectedLoop.id, idx)}
-                    {...bindHover(`Step ${idx + 1}${hasChild ? ' (child)' : ''}`)}
-                    className={`relative h-6 rounded font-mono text-[9px] tabular-nums cursor-pointer border ${
-                      isActive
-                        ? 'text-[#141c10] font-semibold border-transparent'
-                        : 'bg-[#1a2019] text-[#8d9987] border-[#2b3429] hover:border-[#4c5e44]'
-                    }`}
-                    style={isActive ? { backgroundColor: nodeColor } : undefined}
-                  >
-                    {idx + 1}
-                    {hasChild && (
-                      <span
-                        className="absolute -top-0.5 -right-0.5 w-2 h-2 rounded-full bg-[#f0c96d] border border-[#151a14]"
-                        aria-hidden="true"
-                      />
-                    )}
-                  </button>
-                );
-              })}
-            </div>
-          )}
-        </div>
-
-        {/* Output Level */}
-        <div className="p-3.5">
-          <div className="flex justify-between font-mono text-[10px] text-[#8d9a87] mb-1">
-            <label htmlFor="loop-volume">Level</label>
-            <span className="tabular-nums text-[#d8e2cf]">{Math.round(selectedLoop.volume * 100)}%</span>
-          </div>
-          <input
-            id="loop-volume"
-            type="range"
-            min="0"
-            max="1"
-            step="0.02"
-            value={selectedLoop.volume}
-            onChange={(e) => onUpdateLoop(selectedLoop.id, { volume: Number(e.target.value) })}
-            className="loop-slider w-full"
-          />
-        </div>
-      </div>
-
-      {/* Pinned icon-only child spawn & delete actions */}
-      <div className="shrink-0 p-3 border-t border-[#262e24] bg-[#151a14] flex items-center justify-between gap-1.5">
-        <div className="flex items-center gap-1">
-          <button
-            type="button"
-            data-testid="add-empty-child-btn"
-            aria-label="Add empty child"
-            onClick={() => onAddChild(selectedLoop.id, 'continuous', 'empty')}
-            {...bindHover('Add empty loop')}
-            className="w-7 h-7 rounded-md bg-[#242b23] border border-[#424f3e] text-[#dce6d3] hover:bg-[#2d362b] flex items-center justify-center cursor-pointer"
-          >
-            <Circle className="w-3.5 h-3.5" />
-          </button>
-          <button
-            type="button"
-            aria-label="Add trigger child"
-            onClick={() => onAddChild(selectedLoop.id, 'continuous', 'trigger')}
-            {...bindHover('Add trigger loop')}
-            className="w-7 h-7 rounded-md bg-[#b7ef70] text-[#151f10] hover:bg-[#c8f78b] flex items-center justify-center cursor-pointer"
-          >
-            <GitBranch className="w-3.5 h-3.5" />
-          </button>
-          <button
-            type="button"
-            aria-label="Add waiting child"
-            onClick={() => onAddChild(selectedLoop.id, 'waiting', 'empty')}
-            {...bindHover('Add waiting loop')}
-            className="w-7 h-7 rounded-md bg-[#332a17] border border-[#725f31] text-[#f0c96d] hover:bg-[#3f341d] flex items-center justify-center cursor-pointer"
-          >
-            <Hourglass className="w-3.5 h-3.5" />
-          </button>
-          <button
-            type="button"
-            aria-label="Add audio child"
-            onClick={() => onAddChild(selectedLoop.id, 'continuous', 'audio')}
-            {...bindHover('Add audio loop')}
-            className="w-7 h-7 rounded-md bg-[#192c31] border border-[#3c6975] text-[#7bd3e8] hover:bg-[#213b41] flex items-center justify-center cursor-pointer"
-          >
-            <AudioWaveform className="w-3.5 h-3.5" />
-          </button>
-          <button
-            type="button"
-            aria-label="Add MIDI child"
-            onClick={() => onAddChild(selectedLoop.id, 'continuous', 'midi')}
-            {...bindHover('Add MIDI loop')}
-            className="w-7 h-7 rounded-md bg-[#281f34] border border-[#5d467d] text-[#c9a6f7] hover:bg-[#352844] flex items-center justify-center cursor-pointer"
-          >
-            <Music className="w-3.5 h-3.5" />
-          </button>
-          <button
-            type="button"
-            aria-label="Add curve child"
-            onClick={() => onAddChild(selectedLoop.id, 'continuous', 'curve')}
-            {...bindHover('Add curve loop')}
-            className="w-7 h-7 rounded-md bg-[#332318] border border-[#754f34] text-[#f2a66d] hover:bg-[#3f2c1e] flex items-center justify-center cursor-pointer"
-          >
-            <Spline className="w-3.5 h-3.5" />
-          </button>
-        </div>
 
         {canDeleteLoop && (
           <button

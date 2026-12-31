@@ -1,4 +1,4 @@
-import type { AudioLoopData, LoopNode, MidiWaveType } from '../types/loop';
+import type { AudioLoopData, FxNodeData, LoopNode, MidiWaveType, ProximityBeam } from '../types/loop';
 import { midiPitchToFrequency } from '../utils/midiCodec';
 import {
   encodeWavPcm16,
@@ -13,6 +13,65 @@ interface ActiveAudioHandle {
   gain: GainNode;
 }
 
+interface FxBusNodes {
+  inputSum: GainNode;
+  dryGain: GainNode;
+  wetGain: GainNode;
+  outputGain: GainNode;
+  analyser: AnalyserNode;
+  analyserData: Float32Array<ArrayBuffer>;
+  fxType: FxNodeData['fxType'];
+  effectNodes: AudioNode[];
+  disposeEffect: () => void;
+  convolver?: ConvolverNode;
+  delay?: DelayNode;
+  feedback?: GainNode;
+  filter?: BiquadFilterNode;
+  shaper?: WaveShaperNode;
+  lastParam1: number;
+  lastParam2: number;
+}
+
+interface MasterBusNodes {
+  inputSum: GainNode;
+  outputGain: GainNode;
+  compressor: DynamicsCompressorNode;
+  analyser: AnalyserNode;
+  analyserData: Float32Array<ArrayBuffer>;
+  channelCount: number;
+}
+
+function createReverbImpulse(ctx: AudioContext, decaySec: number, damping: number): AudioBuffer {
+  const safeDecay = Math.max(0.25, Math.min(6.0, decaySec));
+  const length = Math.max(1024, Math.floor(ctx.sampleRate * safeDecay));
+  const buffer = ctx.createBuffer(2, length, ctx.sampleRate);
+  const dampFactor = 1.4 + damping * 2.6;
+  for (let ch = 0; ch < 2; ch++) {
+    const data = buffer.getChannelData(ch);
+    let lp = 0;
+    for (let i = 0; i < length; i++) {
+      const t = i / length;
+      const env = Math.pow(1 - t, dampFactor);
+      const white = Math.random() * 2 - 1;
+      lp = lp * (0.2 + damping * 0.55) + white * (0.8 - damping * 0.55);
+      data[i] = lp * env * 0.7;
+    }
+  }
+  return buffer;
+}
+
+function makeDistortionCurve(drive01: number): Float32Array<ArrayBuffer> {
+  const amount = 2 + drive01 * 90;
+  const samples = 512;
+  const curve = new Float32Array(new ArrayBuffer(samples * 4));
+  const deg = Math.PI / 180;
+  for (let i = 0; i < samples; i++) {
+    const x = (i * 2) / samples - 1;
+    curve[i] = ((3 + amount) * x * 20 * deg) / (Math.PI + amount * Math.abs(x));
+  }
+  return curve;
+}
+
 class SynthEngine {
   private ctx: AudioContext | null = null;
   private masterGain: GainNode | null = null;
@@ -22,6 +81,13 @@ class SynthEngine {
   private pendingLoads = new Map<string, Promise<AudioBuffer | null>>();
   private activeSources = new Map<string, ActiveAudioHandle>();
   private activeMidiOscs = new Set<OscillatorNode>();
+
+  // Spatial proximity routing graph
+  private sourceBuses = new Map<string, GainNode>();
+  private fxBuses = new Map<string, FxBusNodes>();
+  private masterBuses = new Map<string, MasterBusNodes>();
+  private beamGains = new Map<string, { gain: GainNode; fromId: string; toId: string }>();
+  private hasMasterOutNodes = false;
 
   public ensureContext(): AudioContext | null {
     if (typeof window === 'undefined') return null;
@@ -54,6 +120,11 @@ class SynthEngine {
     }
   }
 
+  public getMaxHardwareChannels(): number {
+    if (!this.ctx) return 8;
+    return Math.max(2, this.ctx.destination.maxChannelCount || 2);
+  }
+
   public setMasterVolume(volume: number) {
     this.masterVolume = Math.max(0, Math.min(1, volume));
     if (this.masterGain && this.ctx) {
@@ -61,10 +132,375 @@ class SynthEngine {
     }
   }
 
+  private getOrCreateSourceBus(sourceId: string): GainNode | null {
+    if (!this.ctx || !this.masterGain) return null;
+    let bus = this.sourceBuses.get(sourceId);
+    if (!bus) {
+      bus = this.ctx.createGain();
+      bus.gain.value = 1;
+      // Fallback straight to global masterGain when no Master Out nodes exist on canvas
+      if (!this.hasMasterOutNodes) {
+        bus.connect(this.masterGain);
+      }
+      this.sourceBuses.set(sourceId, bus);
+    }
+    return bus;
+  }
+
+  private getOrCreateMasterBus(node: LoopNode): MasterBusNodes | null {
+    if (!this.ctx) return null;
+    const requestedCh = Math.max(1, Math.min(this.getMaxHardwareChannels(), node.masterOut?.channelCount ?? 2));
+    let bus = this.masterBuses.get(node.id);
+    if (!bus) {
+      const inputSum = this.ctx.createGain();
+      inputSum.gain.value = 1;
+      const outputGain = this.ctx.createGain();
+      outputGain.gain.value = Math.max(0, Math.min(1, node.volume));
+      const compressor = this.ctx.createDynamicsCompressor();
+      compressor.threshold.value = -8;
+      compressor.knee.value = 14;
+      compressor.ratio.value = 5;
+      const analyser = this.ctx.createAnalyser();
+      analyser.fftSize = 256;
+
+      try {
+        outputGain.channelCount = requestedCh;
+        outputGain.channelCountMode = 'explicit';
+        this.ctx.destination.channelCount = Math.max(2, requestedCh);
+      } catch {
+        // Ignore if host audio device locks channel count
+      }
+
+      inputSum.connect(outputGain);
+      outputGain.connect(compressor);
+      compressor.connect(analyser);
+      analyser.connect(this.ctx.destination);
+
+      bus = {
+        inputSum,
+        outputGain,
+        compressor,
+        analyser,
+        analyserData: new Float32Array(new ArrayBuffer(analyser.fftSize * 4)),
+        channelCount: requestedCh,
+      };
+      this.masterBuses.set(node.id, bus);
+    } else {
+      bus.outputGain.gain.setTargetAtTime(
+        node.muteSound ? 0 : Math.max(0, Math.min(1, node.volume)) * this.masterVolume,
+        this.ctx.currentTime,
+        0.02,
+      );
+      if (bus.channelCount !== requestedCh) {
+        bus.channelCount = requestedCh;
+        try {
+          bus.outputGain.channelCount = requestedCh;
+          this.ctx.destination.channelCount = Math.max(2, requestedCh);
+        } catch {
+          // Ignore locked channel count
+        }
+      }
+    }
+    return bus;
+  }
+
+  private buildFxChain(ctx: AudioContext, fx: FxNodeData, inputSum: GainNode, wetGain: GainNode) {
+    const effectNodes: AudioNode[] = [];
+    let convolver: ConvolverNode | undefined;
+    let delay: DelayNode | undefined;
+    let feedback: GainNode | undefined;
+    let filter: BiquadFilterNode | undefined;
+    let shaper: WaveShaperNode | undefined;
+
+    if (fx.fxType === 'reverb') {
+      convolver = ctx.createConvolver();
+      convolver.buffer = createReverbImpulse(ctx, 0.6 + fx.param1 * 4.2, fx.param2);
+      inputSum.connect(convolver);
+      convolver.connect(wetGain);
+      effectNodes.push(convolver);
+    } else if (fx.fxType === 'delay') {
+      delay = ctx.createDelay(2.5);
+      delay.delayTime.value = 0.06 + fx.param1 * 0.94;
+      feedback = ctx.createGain();
+      feedback.gain.value = Math.min(0.86, fx.param2 * 0.85);
+      const damp = ctx.createBiquadFilter();
+      damp.type = 'lowpass';
+      damp.frequency.value = 3200;
+
+      inputSum.connect(delay);
+      delay.connect(damp);
+      damp.connect(feedback);
+      feedback.connect(delay);
+      damp.connect(wetGain);
+      effectNodes.push(delay, feedback, damp);
+    } else if (fx.fxType === 'filter') {
+      filter = ctx.createBiquadFilter();
+      filter.type = 'lowpass';
+      filter.frequency.value = 140 * Math.pow(100, fx.param1);
+      filter.Q.value = 0.7 + fx.param2 * 14;
+      inputSum.connect(filter);
+      filter.connect(wetGain);
+      effectNodes.push(filter);
+    } else if (fx.fxType === 'distortion') {
+      shaper = ctx.createWaveShaper();
+      shaper.curve = makeDistortionCurve(fx.param1);
+      shaper.oversample = '2x';
+      const tone = ctx.createBiquadFilter();
+      tone.type = 'lowpass';
+      tone.frequency.value = 900 + fx.param2 * 7000;
+      inputSum.connect(shaper);
+      shaper.connect(tone);
+      tone.connect(wetGain);
+      effectNodes.push(shaper, tone);
+    } else {
+      inputSum.connect(wetGain);
+    }
+
+    const disposeEffect = () => {
+      for (const n of effectNodes) {
+        try {
+          n.disconnect();
+        } catch {
+          // Already disconnected
+        }
+      }
+    };
+
+    return { effectNodes, disposeEffect, convolver, delay, feedback, filter, shaper };
+  }
+
+  private getOrCreateFxBus(node: LoopNode): FxBusNodes | null {
+    if (!this.ctx || !node.fx || node.fx.signalType !== 'audio') return null;
+    const fx = node.fx;
+    let bus = this.fxBuses.get(node.id);
+
+    if (!bus) {
+      const inputSum = this.ctx.createGain();
+      inputSum.gain.value = 1;
+      const dryGain = this.ctx.createGain();
+      const wetGain = this.ctx.createGain();
+      const outputGain = this.ctx.createGain();
+      const analyser = this.ctx.createAnalyser();
+      analyser.fftSize = 256;
+
+      inputSum.connect(dryGain);
+      dryGain.connect(outputGain);
+      wetGain.connect(outputGain);
+      outputGain.connect(analyser);
+
+      const built = this.buildFxChain(this.ctx, fx, inputSum, wetGain);
+      bus = {
+        inputSum,
+        dryGain,
+        wetGain,
+        outputGain,
+        analyser,
+        analyserData: new Float32Array(new ArrayBuffer(analyser.fftSize * 4)),
+        fxType: fx.fxType,
+        ...built,
+        lastParam1: fx.param1,
+        lastParam2: fx.param2,
+      };
+      this.fxBuses.set(node.id, bus);
+    } else if (bus.fxType !== fx.fxType) {
+      bus.disposeEffect();
+      try {
+        bus.inputSum.disconnect();
+        bus.inputSum.connect(bus.dryGain);
+      } catch {
+        // Ignore
+      }
+      const built = this.buildFxChain(this.ctx, fx, bus.inputSum, bus.wetGain);
+      bus.fxType = fx.fxType;
+      bus.effectNodes = built.effectNodes;
+      bus.disposeEffect = built.disposeEffect;
+      bus.convolver = built.convolver;
+      bus.delay = built.delay;
+      bus.feedback = built.feedback;
+      bus.filter = built.filter;
+      bus.shaper = built.shaper;
+      bus.lastParam1 = fx.param1;
+      bus.lastParam2 = fx.param2;
+    }
+
+    const now = this.ctx.currentTime;
+    const mix = Math.max(0, Math.min(1, fx.mix));
+    bus.dryGain.gain.setTargetAtTime(1 - mix * 0.72, now, 0.02);
+    bus.wetGain.gain.setTargetAtTime(mix, now, 0.02);
+    bus.outputGain.gain.setTargetAtTime(node.muteSound ? 0 : Math.max(0, Math.min(1, node.volume)), now, 0.02);
+
+    if (bus.delay) {
+      bus.delay.delayTime.setTargetAtTime(0.06 + fx.param1 * 0.94, now, 0.04);
+      if (bus.feedback) {
+        bus.feedback.gain.setTargetAtTime(Math.min(0.86, fx.param2 * 0.85), now, 0.03);
+      }
+    }
+    if (bus.filter) {
+      bus.filter.frequency.setTargetAtTime(140 * Math.pow(100, fx.param1), now, 0.03);
+      bus.filter.Q.setTargetAtTime(0.7 + fx.param2 * 14, now, 0.03);
+    }
+    if (bus.shaper && Math.abs(bus.lastParam1 - fx.param1) > 0.02) {
+      bus.shaper.curve = makeDistortionCurve(fx.param1);
+      bus.lastParam1 = fx.param1;
+    }
+    if (bus.convolver && (Math.abs(bus.lastParam1 - fx.param1) > 0.05 || Math.abs(bus.lastParam2 - fx.param2) > 0.05)) {
+      bus.convolver.buffer = createReverbImpulse(this.ctx, 0.6 + fx.param1 * 4.2, fx.param2);
+      bus.lastParam1 = fx.param1;
+      bus.lastParam2 = fx.param2;
+    }
+
+    return bus;
+  }
+
+  /**
+   * Synchronizes the live Web Audio graph with the current spatial proximity beams.
+   * Multiple audio loops beaming into a single FX node literally sum into that FX's inputSum node.
+   */
+  public syncProximityGraph(loops: LoopNode[], beams: ProximityBeam[]) {
+    if (!this.ctx || !this.masterGain) return;
+    const now = this.ctx.currentTime;
+    const nodeMap = new Map(loops.map((l) => [l.id, l]));
+    const nextHasMaster = loops.some((l) => l.kind === 'masterOut');
+    const masterModeChanged = nextHasMaster !== this.hasMasterOutNodes;
+    this.hasMasterOutNodes = nextHasMaster;
+
+    if (masterModeChanged) {
+      for (const bus of this.sourceBuses.values()) {
+        try {
+          if (this.hasMasterOutNodes) bus.disconnect(this.masterGain);
+          else bus.connect(this.masterGain);
+        } catch {
+          // Ignore unconnected edge
+        }
+      }
+    }
+
+    // Ensure / update Master Out and FX buses
+    const validMasterIds = new Set<string>();
+    const validFxIds = new Set<string>();
+    for (const loop of loops) {
+      if (loop.kind === 'masterOut') {
+        validMasterIds.add(loop.id);
+        this.getOrCreateMasterBus(loop);
+      } else if (loop.kind === 'fx' && loop.fx?.signalType === 'audio') {
+        validFxIds.add(loop.id);
+        this.getOrCreateFxBus(loop);
+      }
+    }
+
+    // Prune removed buses
+    for (const [id, bus] of this.masterBuses.entries()) {
+      if (!validMasterIds.has(id)) {
+        try {
+          bus.inputSum.disconnect();
+          bus.outputGain.disconnect();
+          bus.compressor.disconnect();
+          bus.analyser.disconnect();
+        } catch {
+          // Ignore
+        }
+        this.masterBuses.delete(id);
+      }
+    }
+    for (const [id, bus] of this.fxBuses.entries()) {
+      if (!validFxIds.has(id)) {
+        bus.disposeEffect();
+        try {
+          bus.inputSum.disconnect();
+          bus.dryGain.disconnect();
+          bus.wetGain.disconnect();
+          bus.outputGain.disconnect();
+          bus.analyser.disconnect();
+        } catch {
+          // Ignore
+        }
+        this.fxBuses.delete(id);
+      }
+    }
+
+    // Reconcile audio beam GainNodes
+    const activeBeamIds = new Set<string>();
+    if (this.hasMasterOutNodes) {
+      for (const beam of beams) {
+        if (beam.dataType !== 'audio') continue;
+        const src = nodeMap.get(beam.fromId);
+        const dst = nodeMap.get(beam.toId);
+        if (!src || !dst) continue;
+
+        const srcNode: AudioNode | null =
+          src.kind === 'fx'
+            ? this.fxBuses.get(src.id)?.outputGain ?? null
+            : this.getOrCreateSourceBus(src.id);
+        const dstNode: AudioNode | null =
+          dst.kind === 'masterOut'
+            ? this.masterBuses.get(dst.id)?.inputSum ?? null
+            : dst.kind === 'fx'
+              ? this.fxBuses.get(dst.id)?.inputSum ?? null
+              : null;
+
+        if (!srcNode || !dstNode) continue;
+
+        activeBeamIds.add(beam.id);
+        let edge = this.beamGains.get(beam.id);
+        if (!edge) {
+          const g = this.ctx.createGain();
+          g.gain.value = beam.proximity;
+          srcNode.connect(g);
+          g.connect(dstNode);
+          edge = { gain: g, fromId: beam.fromId, toId: beam.toId };
+          this.beamGains.set(beam.id, edge);
+        } else {
+          edge.gain.gain.setTargetAtTime(beam.proximity, now, 0.025);
+        }
+      }
+    }
+
+    for (const [id, edge] of this.beamGains.entries()) {
+      if (!activeBeamIds.has(id)) {
+        try {
+          edge.gain.disconnect();
+        } catch {
+          // Ignore
+        }
+        this.beamGains.delete(id);
+      }
+    }
+  }
+
+  public getNodeMeterLevel(nodeId: string): number {
+    const master = this.masterBuses.get(nodeId);
+    if (master) {
+      master.analyser.getFloatTimeDomainData(master.analyserData);
+      let sum = 0;
+      for (let i = 0; i < master.analyserData.length; i++) {
+        sum += master.analyserData[i] * master.analyserData[i];
+      }
+      return Math.min(1, Math.sqrt(sum / master.analyserData.length) * 3.4);
+    }
+    const fx = this.fxBuses.get(nodeId);
+    if (fx) {
+      fx.analyser.getFloatTimeDomainData(fx.analyserData);
+      let sum = 0;
+      for (let i = 0; i < fx.analyserData.length; i++) {
+        sum += fx.analyserData[i] * fx.analyserData[i];
+      }
+      return Math.min(1, Math.sqrt(sum / fx.analyserData.length) * 3.6);
+    }
+    return 0;
+  }
+
+  private getOutputDestination(sourceId?: string): AudioNode | null {
+    if (sourceId && this.hasMasterOutNodes) {
+      return this.getOrCreateSourceBus(sourceId);
+    }
+    return this.masterGain;
+  }
+
   /** Soft neutral click/pulse when a generic loop node has an active unmuted step. */
   public triggerLoopPulse(loop: LoopNode, accent = 1) {
     const ctx = this.ensureContext();
-    if (!ctx || !this.masterGain) return;
+    const dest = this.getOutputDestination(loop.id);
+    if (!ctx || !dest) return;
     const now = ctx.currentTime;
     const level = Math.max(0.01, Math.min(1, loop.volume * accent));
 
@@ -79,7 +515,7 @@ class SynthEngine {
     gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.085);
 
     osc.connect(gain);
-    gain.connect(this.masterGain);
+    gain.connect(dest);
     osc.start(now);
     osc.stop(now + 0.095);
   }
@@ -91,14 +527,16 @@ class SynthEngine {
     velocity: number,
     wave: MidiWaveType,
     volume: number,
+    sourceId?: string,
   ) {
     const ctx = this.ensureContext();
-    if (!ctx || !this.masterGain) return;
+    const dest = this.getOutputDestination(sourceId);
+    if (!ctx || !dest) return;
 
     const now = ctx.currentTime;
     const freq = midiPitchToFrequency(Math.max(0, Math.min(127, pitch)));
     const dur = Math.max(0.05, Math.min(8, durationSec));
-    const level = Math.max(0.01, Math.min(1, velocity * volume * 0.32));
+    const level = Math.max(0.01, Math.min(1, velocity * volume * 0.34));
 
     const osc = ctx.createOscillator();
     const filter = ctx.createBiquadFilter();
@@ -117,7 +555,7 @@ class SynthEngine {
 
     osc.connect(filter);
     filter.connect(gain);
-    gain.connect(this.masterGain);
+    gain.connect(dest);
 
     this.activeMidiOscs.add(osc);
     osc.onended = () => {
@@ -239,10 +677,6 @@ class SynthEngine {
     }
   }
 
-  /**
-   * Renders an audio asset with trim/reverse/fade baked in and saves either to the
-   * existing source file or to a new file in the requested category.
-   */
   public async saveEditedAudioAsset(
     folderName: string,
     sourceAssetPath: string,
@@ -333,10 +767,6 @@ class SynthEngine {
     this.stopAllMidiNotes();
   }
 
-  /**
-   * Starts playback of an audio loop's selected section starting from `offsetPhase` (0..1),
-   * respecting reverse, stretchRatio (elongate), pitchSemitones, and fadeIn/fadeOut.
-   */
   public startAudioLoop(
     loopId: string,
     folderName: string,
@@ -346,12 +776,12 @@ class SynthEngine {
   ) {
     if (!audio.assetPath) return;
     const ctx = this.ensureContext();
-    if (!ctx || !this.masterGain) return;
+    const dest = this.getOutputDestination(loopId);
+    if (!ctx || !dest) return;
 
     const key = this.getAssetKey(folderName, audio.assetPath);
     const rawBuffer = this.bufferCache.get(key);
     if (!rawBuffer) {
-      // Kick off async decode so subsequent cycles play immediately
       void this.loadAudioAsset(folderName, audio.assetPath);
       return;
     }
@@ -363,7 +793,6 @@ class SynthEngine {
     const tStart = Math.max(0, Math.min(0.99, audio.trimStart));
     const tEnd = Math.max(tStart + 0.01, Math.min(1, audio.trimEnd));
 
-    // When reversed, map the selected [trimStart, trimEnd] region symmetrically
     const regionStartSec = audio.reverse ? (1 - tEnd) * totalDur : tStart * totalDur;
     const regionDurSec = Math.max(0.02, (tEnd - tStart) * totalDur);
     const safeOffset = Math.max(0, Math.min(0.98, offsetPhase));
@@ -393,7 +822,7 @@ class SynthEngine {
     gain.gain.exponentialRampToValueAtTime(0.0001, now + realRemainingSec);
 
     source.connect(gain);
-    gain.connect(this.masterGain);
+    gain.connect(dest);
 
     this.activeSources.set(loopId, { source, gain });
     source.onended = () => {
@@ -409,10 +838,6 @@ class SynthEngine {
     }
   }
 
-  /**
-   * Decodes any audio File/Blob uploaded or recorded by the user, computes peaks,
-   * and uploads the file to the canvas workspace asset folder.
-   */
   public async importAudioBlob(
     folderName: string,
     category: 'audio' | 'recordings',
@@ -450,10 +875,6 @@ class SynthEngine {
     };
   }
 
-  /**
-   * Destructively cuts/crops an audio asset to its current [trimStart, trimEnd] selection
-   * (and bakes reverse if active), saves a new WAV file inside `assets/audio/`, and caches it.
-   */
   public async cropAudioAsset(
     folderName: string,
     audio: AudioLoopData,

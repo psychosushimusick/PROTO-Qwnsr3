@@ -67,6 +67,8 @@ test('retriggerOnTrigger restarts running loop by default and ignores triggers w
     id: 'child-retrig',
     parentId: root.id,
     parentPointIndex: 0,
+    x: -600,
+    y: 0,
     durationMode: 'musical' as const,
     durationBeats: 8, // 4.0s at 120 BPM
     retriggerOnTrigger: true,
@@ -76,6 +78,8 @@ test('retriggerOnTrigger restarts running loop by default and ignores triggers w
     id: 'child-no-retrig',
     parentId: root.id,
     parentPointIndex: 0,
+    x: 600,
+    y: 0,
     durationMode: 'musical' as const,
     durationBeats: 8,
     retriggerOnTrigger: false,

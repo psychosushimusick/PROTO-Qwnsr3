@@ -18,6 +18,7 @@ import {
 import { uploadCanvasAssetBytes } from '../utils/workspaceApi';
 import { transportEngine } from '../engine/transportEngine';
 import { synthEngine } from '../audio/synthEngine';
+import { beatsToSeconds } from '../utils/loopMath';
 import { useHoverLabel } from './HoverLabelContext';
 
 interface MidiLoopEditorProps {
@@ -351,17 +352,30 @@ export const MidiLoopEditor: React.FC<MidiLoopEditorProps> = ({
         </div>
         <div>
           <div className="flex justify-between font-mono text-[10px] text-[#8d9a87] mb-1">
-            <label htmlFor="midi-stretch">Stretch</label>
-            <span className="tabular-nums text-[#ddd0ee]">{midi.stretchRatio.toFixed(2)}×</span>
+            <label htmlFor="midi-stretch">Stretch / Compress</label>
+            <span className="tabular-nums text-[#ddd0ee]">
+              {midi.stretchRatio > 1 ? `+${Math.round((midi.stretchRatio - 1) * 100)}%` : midi.stretchRatio < 1 ? `-${Math.round((1 - midi.stretchRatio) * 100)}%` : '0%'} ({midi.stretchRatio.toFixed(2)}×)
+            </span>
           </div>
           <input
             id="midi-stretch"
             type="range"
-            min="0.25"
-            max="4"
+            min="-1.5"
+            max="1.5"
             step="0.05"
-            value={midi.stretchRatio}
-            onChange={(e) => patchMidi({ stretchRatio: Number(e.target.value) })}
+            value={Math.log2(Math.max(0.125, Math.min(8, midi.stretchRatio)))}
+            onChange={(e) => {
+              const val = Number(e.target.value);
+              const nextStretch = Math.max(0.125, Math.min(8, Math.pow(2, val)));
+              const nextBeats = Math.max(0.25, midi.lengthBeats * nextStretch);
+              const updatedMidi = { ...midi, stretchRatio: nextStretch };
+              onUpdateLoop(loop.id, {
+                durationMode: 'musical',
+                durationBeats: Number(nextBeats.toFixed(4)),
+                durationSeconds: Number(beatsToSeconds(nextBeats, bpm).toFixed(4)),
+                midi: updatedMidi,
+              });
+            }}
             className="loop-slider w-full"
           />
         </div>

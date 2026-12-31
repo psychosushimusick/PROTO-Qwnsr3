@@ -1,15 +1,76 @@
 /**
- * Node content kind:
- * - 'empty': blank container loop (default for new loops; can still be waiting or non-waiting)
- * - 'trigger': generic rhythmic trigger loop (emits triggers on circumference divisions)
- * - 'audio': audio sample/retrospective recording loop with central I/O handles
- * - 'midi': MIDI event sequence/retrospective recording loop with central I/O handles
- * - 'curve': normalized 0..1 XY curve loop with central I/O handles
+ * Node category:
+ * - 'loop': rhythmic/media loop nodes with circumference trigger points
+ * - 'non-loop': hardware I/O, FX DSP, and Master Out nodes connected strictly by proximity beams
  */
-export type LoopKind = 'empty' | 'trigger' | 'audio' | 'midi' | 'curve';
+export type NodeCategory = 'loop' | 'non-loop';
 
-/** Data signal types carried by central input/output handles (distinct from circumference triggers). */
+export type LoopOnlyKind = 'empty' | 'trigger' | 'audio' | 'midi' | 'curve';
+export type NonLoopKind = 'masterOut' | 'audioInput' | 'midiInput' | 'fx';
+
+/**
+ * Node content kind:
+ * Loop nodes:
+ * - 'empty': blank container loop
+ * - 'trigger': rhythmic trigger loop (emits triggers on circumference divisions)
+ * - 'audio': audio sample/retrospective recording loop
+ * - 'midi': MIDI event sequence/retrospective recording loop
+ * - 'curve': normalized 0..1 XY curve loop
+ * Non-loop nodes:
+ * - 'masterOut': hardware audio output sink with configurable channel layout (mono/stereo/quad/5.1/7.1/custom)
+ * - 'audioInput': hardware audio input source beaming live audio to nearby compatible nodes
+ * - 'midiInput': hardware MIDI input source beaming live MIDI to nearby compatible nodes
+ * - 'fx': audio or MIDI effect processor mixing all beamed-in signals together
+ */
+export type LoopKind = LoopOnlyKind | NonLoopKind;
+
+/** Data signal types carried by proximity beams (distinct from circumference triggers). */
 export type DataSignalType = 'audio' | 'midi' | 'curve';
+
+export type FxType = 'reverb' | 'delay' | 'filter' | 'distortion' | 'midiEcho' | 'midiTranspose';
+
+export type SpeakerConfig = 'mono' | 'stereo' | 'quad' | '5.1' | '7.1' | 'custom';
+
+export interface MasterOutData {
+  channelCount: number;
+  config: SpeakerConfig;
+  hardwareOutputId?: string | null;
+}
+
+export interface HardwareInputData {
+  busId?: string | null;
+  deviceId?: string | null;
+  label?: string;
+  channels?: 'mono' | 'stereo';
+  /** Whether a hardware input node is armed to beam live signal when in proximity */
+  liveEnabled?: boolean;
+}
+
+export interface FxNodeData {
+  signalType: 'audio' | 'midi';
+  fxType: FxType;
+  /** Dry/wet mix 0..1 */
+  mix: number;
+  /** Primary FX parameter 0..1 (decay / time / cutoff / drive / echo delay / transpose norm) */
+  param1: number;
+  /** Secondary FX parameter 0..1 (damping / feedback / resonance / tone / echo decay / spread) */
+  param2: number;
+}
+
+export interface ProximityBeam {
+  id: string;
+  fromId: string;
+  toId: string;
+  dataType: DataSignalType;
+  /** Edge-to-edge world distance between nodes */
+  distance: number;
+  /** Maximum edge-to-edge distance at which a beam connects */
+  maxRange: number;
+  /** Normalized proximity intensity in [0, 1] (1 = touching, 0 = at cutoff) */
+  proximity: number;
+  /** Combined output intensity: source node gain * proximity */
+  effectiveGain: number;
+}
 
 /**
  * - 'continuous': non-waiting loop (fires triggers on circumference and keeps advancing)
@@ -104,6 +165,8 @@ export interface LoopNode {
   x: number;
   y: number;
   radius: number;
+  /** Reference radius corresponding to default scale; resizing relative to this sets output gain (volume). */
+  refRadius?: number;
   parentId: string | null;
   parentPointIndex: number | null;
   kind: LoopKind;
@@ -120,7 +183,7 @@ export interface LoopNode {
   durationSeconds: number;
   /** Whether this loop emits audio/MIDI when triggered. */
   muteSound: boolean;
-  /** Output gain 0..1 */
+  /** Output gain 0..1 (linked directly to node visual size via resizing) */
   volume: number;
   /** Computed category color */
   color: string;
@@ -136,6 +199,12 @@ export interface LoopNode {
   midi?: MidiLoopData;
   /** Unique properties for curve loops (normalized 0..1 X and Y axes) */
   curve?: CurveLoopData;
+  /** Unique properties for Master Out non-loop nodes */
+  masterOut?: MasterOutData;
+  /** Unique properties for Hardware Input non-loop nodes (audioInput / midiInput) */
+  hardwareInput?: HardwareInputData;
+  /** Unique properties for FX non-loop nodes */
+  fx?: FxNodeData;
 }
 
 export interface StudioCanvas {
@@ -147,7 +216,7 @@ export interface StudioCanvas {
   masterVolume: number;
   updatedAt: number;
   loops: LoopNode[];
-  /** Signal patch cables connecting central Output handles to central Input handles. */
+  /** Legacy wire connections (superseded by spatial proximity beams) */
   dataConnections: DataConnection[];
 }
 
@@ -209,18 +278,20 @@ export interface LoopRuntimeState {
   pointPulses: number[];
   /** Active MIDI note pitches currently sounding (for canvas & piano-roll highlight) */
   activeMidiNotes: number[];
-  /** Whether this data loop is currently receiving live incoming signal on its central Input handle */
+  /** Whether this data node is currently receiving live incoming proximity beam signal */
   isReceivingInput: boolean;
-  /** Whether this data loop is currently emitting signal on its central Output handle */
+  /** Whether this data node is currently emitting signal on outgoing proximity beams */
   isOutputActive: boolean;
-  /** Whether incoming signal is currently passing straight through Input -> Output (clearing old buffer) */
+  /** Whether incoming signal is currently passing straight through (clearing old buffer for loops) */
   isPassingThrough: boolean;
   /** Current normalized [0, 1] curve output value (playback or passthrough) */
   currentCurveValue: number | null;
-  /** Visual pulse intensity [0, 1] for central Input handle */
+  /** Visual pulse intensity [0, 1] for incoming signal */
   incomingPulse: number;
-  /** Visual pulse intensity [0, 1] for central Output handle */
+  /** Visual pulse intensity [0, 1] for outgoing signal */
   outgoingPulse: number;
+  /** Live audio level [0, 1] for metering on FX / Master Out / Audio Input nodes */
+  meterLevel?: number;
 }
 
 export interface PointHandleHit {

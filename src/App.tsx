@@ -1,10 +1,11 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
-import type { LoopKind, LoopMode, LoopNode, StudioCanvas, TransportStatus } from './types/loop';
+import type { FxType, LoopKind, LoopMode, LoopNode, NonLoopKind, StudioCanvas, TransportStatus } from './types/loop';
 import {
   clampDivisions,
   collectSubtreeIds,
   createBlankCanvas,
   createChildLoop,
+  createNonLoopNode,
   createRootLoop,
   createStarterCanvases,
   getLoopDepth,
@@ -14,6 +15,11 @@ import {
   resizeLoopPoints,
   resolveNodeCollisions,
 } from './utils/loopMath';
+import {
+  applyNodeResize,
+  computeProximityBeams,
+  isNonLoopKind,
+} from './utils/proximityMath';
 import {
   createWorkspaceCanvas,
   deleteWorkspaceCanvas,
@@ -27,7 +33,6 @@ import { hardwareIoEngine } from './audio/hardwareIoEngine';
 import type { LibraryClipKind } from './types/hardware';
 import type { AudioLoopData, CurvePoint, MidiLoopData } from './types/loop';
 import { encodeWavPcm16, extractWaveformPeaks } from './utils/wavCodec';
-import { isDataLoopKind } from './utils/loopMath';
 import { HoverLabelProvider } from './components/HoverLabelContext';
 import { CanvasLobby } from './components/CanvasLobby';
 import { TopBar } from './components/TopBar';
@@ -114,6 +119,22 @@ function QwnsrApp() {
 
     const unsubIn = hardwareIoEngine.onMidiNoteIn((ev) => {
       if (ev.type !== 'noteon' || !activeCanvas) return;
+      // Forward live hardware MIDI notes into armed midiInput non-loop nodes (which beam downstream via proximity)
+      const midiInNodes = activeCanvas.loops.filter(
+        (l) =>
+          l.kind === 'midiInput' &&
+          Boolean(l.hardwareInput?.liveEnabled) &&
+          (!l.hardwareInput?.deviceId || l.hardwareInput.deviceId === ev.deviceId),
+      );
+      for (const hwNode of midiInNodes) {
+        transportEngine.pushExternalMidiNote(hwNode.id, {
+          pitch: ev.pitch,
+          startBeat: 0,
+          durationBeats: 0.5,
+          velocity: ev.velocity,
+        });
+      }
+
       const targets = activeCanvas.loops.filter(
         (l) =>
           l.kind === 'midi' &&
@@ -495,35 +516,47 @@ function QwnsrApp() {
     [activeCanvas, handleSpawnChildLoop],
   );
 
-  const handleAddDataConnection = useCallback(
-    (fromLoopId: string, toLoopId: string) => {
-      if (!activeCanvas || fromLoopId === toLoopId) return;
-      const src = activeCanvas.loops.find((l) => l.id === fromLoopId);
-      const dst = activeCanvas.loops.find((l) => l.id === toLoopId);
-      if (!src || !dst || !isDataLoopKind(src.kind) || src.kind !== dst.kind) return;
-      const existing = activeCanvas.dataConnections ?? [];
-      if (existing.some((c) => c.fromLoopId === fromLoopId && c.toLoopId === toLoopId)) return;
-      const nextConn = {
-        id: `dc-${Date.now().toString(36)}-${Math.floor(Math.random() * 1000)}`,
-        fromLoopId,
-        toLoopId,
-        dataType: src.kind,
-      };
-      const nextConns = [...existing, nextConn];
-      updateActiveCanvas((c) => ({ ...c, dataConnections: nextConns }));
-      transportEngine.setDataConnections(nextConns);
+  const handleSpawnNonLoopAtCoords = useCallback(
+    (kind: NonLoopKind, worldX: number, worldY: number, options?: { fxType?: FxType }) => {
+      if (!activeCanvas) return;
+      const newNode = createNonLoopNode(kind, worldX, worldY, activeCanvas.loops.length, options);
+      const nextLoops = resolveNodeCollisions([...activeCanvas.loops, newNode], new Set([newNode.id]));
+      updateActiveCanvas((c) => ({ ...c, loops: nextLoops }));
+      setSelectedLoopIds([newNode.id]);
+      setInspectorOpen(true);
+      transportEngine.setLoops(nextLoops);
     },
     [activeCanvas, updateActiveCanvas],
   );
 
-  const handleRemoveDataConnection = useCallback(
-    (connectionId: string) => {
-      if (!activeCanvas) return;
-      const nextConns = (activeCanvas.dataConnections ?? []).filter((c) => c.id !== connectionId);
-      updateActiveCanvas((c) => ({ ...c, dataConnections: nextConns }));
-      transportEngine.setDataConnections(nextConns);
+  const handleResizeNode = useCallback(
+    (loopId: string, nextRadius: number) => {
+      updateActiveCanvas((c) => {
+        const nextLoops = c.loops.map((loop) => {
+          if (loop.id !== loopId) return loop;
+          const resized = applyNodeResize(loop, nextRadius);
+          return { ...loop, ...resized };
+        });
+        transportEngine.setLoops(nextLoops);
+        return { ...c, loops: nextLoops };
+      });
     },
-    [activeCanvas, updateActiveCanvas],
+    [updateActiveCanvas],
+  );
+
+  const handleToggleHardwareLive = useCallback(
+    (loopId: string) => {
+      updateActiveCanvas((c) => {
+        const nextLoops = c.loops.map((loop) => {
+          if (loop.id !== loopId || (loop.kind !== 'audioInput' && loop.kind !== 'midiInput')) return loop;
+          const hw = loop.hardwareInput ?? { busId: null, deviceId: null, label: loop.name, liveEnabled: false };
+          return { ...loop, hardwareInput: { ...hw, liveEnabled: !hw.liveEnabled } };
+        });
+        transportEngine.setLoops(nextLoops);
+        return { ...c, loops: nextLoops };
+      });
+    },
+    [updateActiveCanvas],
   );
 
   const handleTogglePoint = useCallback(
@@ -553,7 +586,9 @@ function QwnsrApp() {
         const translated = c.loops.map((loop) =>
           idSet.has(loop.id) ? { ...loop, x: loop.x + dx, y: loop.y + dy } : loop,
         );
-        return { ...c, loops: resolveNodeCollisions(translated, idSet, 24) };
+        const resolved = resolveNodeCollisions(translated, idSet, 24);
+        transportEngine.setLoops(resolved);
+        return { ...c, loops: resolved };
       });
     },
     [updateActiveCanvas],
@@ -566,25 +601,59 @@ function QwnsrApp() {
           if (loop.id !== loopId) return loop;
           const nextMode = patch.mode ?? loop.mode;
           const nextKind = patch.kind ?? loop.kind;
+
+          let nextMidi = patch.midi !== undefined ? patch.midi : loop.midi;
+          let nextAudio = patch.audio !== undefined ? patch.audio : loop.audio;
+          let nextCurve = patch.curve !== undefined ? patch.curve : loop.curve;
+
+          const durationBeatsChanged = patch.durationBeats !== undefined && patch.durationBeats !== loop.durationBeats;
+          const durationSecondsChanged = patch.durationSeconds !== undefined && patch.durationSeconds !== loop.durationSeconds;
+
+          if (durationBeatsChanged && nextMidi) {
+            const prevBeats = loop.durationBeats;
+            const nextBeats = patch.durationBeats!;
+            const scaleBeats = prevBeats > 0 && nextBeats > 0 ? nextBeats / prevBeats : 1;
+            if (scaleBeats !== 1) {
+              nextMidi = {
+                ...nextMidi,
+                lengthBeats: nextBeats,
+                notes: nextMidi.notes.map((n) => ({
+                  ...n,
+                  startBeat: Number((n.startBeat * scaleBeats).toFixed(4)),
+                  durationBeats: Number((n.durationBeats * scaleBeats).toFixed(4)),
+                })),
+              };
+            }
+          }
+
+          if (durationSecondsChanged && nextAudio) {
+            const prevSec = loop.durationSeconds;
+            const nextSec = patch.durationSeconds!;
+            const scaleSec = prevSec > 0 && nextSec > 0 ? nextSec / prevSec : 1;
+            if (scaleSec !== 1) {
+              nextAudio = {
+                ...nextAudio,
+                stretchRatio: Number(Math.max(0.25, Math.min(4, nextAudio.stretchRatio * scaleSec)).toFixed(3)),
+              };
+            }
+          }
+
+          const nextFx = patch.fx !== undefined ? patch.fx : loop.fx;
           return {
             ...loop,
             ...patch,
+            midi: nextMidi,
+            audio: nextAudio,
+            curve: nextCurve,
+            fx: nextFx,
             mode: nextMode,
             kind: nextKind,
-            color: getNodeVisualColor(nextMode, nextKind),
+            color: getNodeVisualColor(nextMode, nextKind, nextFx?.signalType),
           };
         });
         const loops = patch.mode ? resolveNodeCollisions(updated, new Set([loopId]), 20) : updated;
-        // Drop any data connections whose endpoints no longer match the updated loop kind
-        const nextConns = patch.kind
-          ? (c.dataConnections ?? []).filter((conn) => {
-              if (conn.fromLoopId === loopId || conn.toLoopId === loopId) {
-                return conn.dataType === patch.kind;
-              }
-              return true;
-            })
-          : c.dataConnections ?? [];
-        return { ...c, loops, dataConnections: nextConns };
+        transportEngine.setLoops(loops);
+        return { ...c, loops };
       });
     },
     [updateActiveCanvas],
@@ -774,6 +843,8 @@ function QwnsrApp() {
           className="h-screen w-screen flex flex-col overflow-hidden bg-[#101310] text-[#eaf0e5]"
           data-transport={transportStatus}
           data-loop-count={activeCanvas.loops.length}
+          data-non-loop-count={activeCanvas.loops.filter((l) => isNonLoopKind(l.kind)).length}
+          data-beam-count={computeProximityBeams(activeCanvas.loops).length}
           data-waiting-count={waitingLoopIds.length}
         >
           <TopBar
@@ -794,7 +865,7 @@ function QwnsrApp() {
             librariesOpen={librariesOpen}
             hardwareIoOpen={hardwareIoOpen}
             loopCount={activeCanvas.loops.length}
-            rootCount={getRootLoops(activeCanvas.loops).length}
+            rootCount={getRootLoops(activeCanvas.loops.filter((l) => !isNonLoopKind(l.kind))).length}
             maxDepth={activeCanvas.loops.reduce(
               (max, loop) => Math.max(max, getLoopDepth(activeCanvas.loops, loop.id)),
               0,
@@ -808,7 +879,6 @@ function QwnsrApp() {
               canvasId={activeCanvas.id}
               bpm={activeCanvas.bpm}
               loops={activeCanvas.loops}
-              dataConnections={activeCanvas.dataConnections ?? []}
               selectedLoopIds={selectedLoopIds}
               playingRootIds={playingRootIds}
               auditioningIds={auditioningIds}
@@ -825,11 +895,12 @@ function QwnsrApp() {
               onTogglePoint={handleTogglePoint}
               onSpawnChildLoop={handleSpawnChildLoop}
               onSpawnRootLoopAtCoords={handleSpawnRootLoopAtCoords}
+              onSpawnNonLoopAtCoords={handleSpawnNonLoopAtCoords}
+              onResizeNode={handleResizeNode}
+              onToggleHardwareLive={handleToggleHardwareLive}
               onToggleLoopMode={handleToggleLoopMode}
               onMoveSelectedLoops={handleMoveSelectedLoops}
               onDeleteLoop={handleDeleteBranch}
-              onAddDataConnection={handleAddDataConnection}
-              onRemoveDataConnection={handleRemoveDataConnection}
               onTransportReadout={(beats, secs) => {
                 setBeatPosition(beats);
                 setElapsedSeconds(secs);
@@ -846,7 +917,6 @@ function QwnsrApp() {
                     folderName={activeCanvas.folderName}
                     bpm={activeCanvas.bpm}
                     loops={activeCanvas.loops}
-                    dataConnections={activeCanvas.dataConnections ?? []}
                     selectedLoop={primary}
                     isRootPlaying={playingRootIds.includes(primary.id)}
                     isAuditioning={auditioningIds.includes(primary.id)}
@@ -863,8 +933,6 @@ function QwnsrApp() {
                     onDeleteBranch={handleDeleteBranch}
                     onToggleRootPlay={handleToggleRootPlay}
                     onToggleAudition={handleToggleAudition}
-                    onAddDataConnection={handleAddDataConnection}
-                    onRemoveDataConnection={handleRemoveDataConnection}
                     onOpenLibrary={handleOpenLibrary}
                     onOpenHardwareIo={handleOpenHardwareIo}
                   />

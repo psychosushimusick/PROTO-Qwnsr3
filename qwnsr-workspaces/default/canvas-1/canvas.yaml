@@ -3,7 +3,7 @@ id: canvas-1
 name: Canvas 1
 bpm: 112
 masterVolume: 0.72
-updatedAt: 1798704985854
+updatedAt: 1798725824658
 loops:
   - id: loop-1
     name: Loop 1
@@ -11,9 +11,10 @@ loops:
     mode: continuous
     retriggerOnTrigger: false
     position:
-      x: -113.54
-      y: 60.89
+      x: -589.73
+      y: -9.81
     radius: 120
+    refRadius: 120
     duration:
       mode: musical
       beats: 4
@@ -34,13 +35,14 @@ loops:
         retriggerOnTrigger: true
         parentPointIndex: 0
         position:
-          x: -153.34
-          y: -305.12
+          x: -390.5
+          y: -298.18
         radius: 56
+        refRadius: 56
         duration:
           mode: time
-          beats: 4
-          seconds: 2
+          beats: 2.2981
+          seconds: 1.2311
         divisions: 4
         activePoints:
           - true
@@ -56,7 +58,7 @@ loops:
           trimStart: 0
           trimEnd: 1
           reverse: false
-          stretchRatio: 1
+          stretchRatio: 0.595
           pitchSemitones: 0
           fadeInSec: 0.01
           fadeOutSec: 0.04
@@ -164,9 +166,10 @@ loops:
         retriggerOnTrigger: true
         parentPointIndex: 1
         position:
-          x: 38.73
-          y: -142.96
+          x: -106.46
+          y: -257.74
         radius: 52.8
+        refRadius: 52.8
         duration:
           mode: musical
           beats: 2
@@ -190,9 +193,10 @@ loops:
         retriggerOnTrigger: true
         parentPointIndex: 2
         position:
-          x: 0
-          y: 261.6
+          x: -55.96
+          y: -45.35
         radius: 56
+        refRadius: 56
         duration:
           mode: musical
           beats: 4
@@ -237,3 +241,74 @@ loops:
               startBeat: 3
               durationBeats: 0.75
               velocity: 0.76
+  - id: hw-audio-in-1
+    name: Audio In 1
+    kind: audioInput
+    mode: continuous
+    retriggerOnTrigger: false
+    position:
+      x: -780
+      y: -330
+    radius: 64
+    refRadius: 68
+    duration:
+      mode: musical
+      beats: 4
+      seconds: 2.1429
+    divisions: 1
+    activePoints:
+      - false
+    muteSound: false
+    volume: 0.42
+    hardwareInput:
+      busId: bus-in-stereo-1
+      label: Stereo In
+      channels: stereo
+      liveEnabled: false
+  - id: fx-reverb-1
+    name: Reverb
+    kind: fx
+    mode: continuous
+    retriggerOnTrigger: false
+    position:
+      x: -205
+      y: -460
+    radius: 66
+    refRadius: 70
+    duration:
+      mode: musical
+      beats: 4
+      seconds: 2.1429
+    divisions: 1
+    activePoints:
+      - false
+    muteSound: false
+    volume: 0.48
+    fx:
+      signalType: audio
+      fxType: reverb
+      mix: 0.55
+      param1: 0.65
+      param2: 0.45
+  - id: master-out-1
+    name: Master Out
+    kind: masterOut
+    mode: continuous
+    retriggerOnTrigger: false
+    position:
+      x: 55
+      y: -455
+    radius: 80
+    refRadius: 84
+    duration:
+      mode: musical
+      beats: 4
+      seconds: 2.1429
+    divisions: 1
+    activePoints:
+      - false
+    muteSound: false
+    volume: 0.52
+    masterOut:
+      channelCount: 2
+      config: stereo

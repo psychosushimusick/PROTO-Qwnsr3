@@ -18,16 +18,19 @@ import {
   Music,
   Circle,
   Spline,
+  Speaker,
+  Mic,
+  Keyboard,
+  SlidersHorizontal,
 } from 'lucide-react';
 import type {
   CameraState,
-  DataCableDragState,
-  DataConnection,
-  DataHandleHit,
   DragSpawnState,
+  FxType,
   LoopKind,
   LoopMode,
   LoopNode,
+  NonLoopKind,
   PointHandleHit,
 } from '../types/loop';
 import {
@@ -41,7 +44,6 @@ import {
   formatDurationCompact,
   formatZoomPercent,
   getAncestorChain,
-  getDataHandleWorldPosition,
   getEffectiveDurationBeats,
   getEffectiveDurationSeconds,
   getNearestPointIndex,
@@ -49,11 +51,22 @@ import {
   getNodeVisualColor,
   getPointAngle,
   getPointWorldPosition,
-  isDataLoopKind,
   screenToWorld,
   worldToScreen,
   zoomAtScreenPoint,
 } from '../utils/loopMath';
+import {
+  PROXIMITY_MAX_EDGE_DIST,
+  computeProximityBeams,
+  getBeamColor,
+  getFxLabel,
+  getNodeInputSignal,
+  getNodeOutputSignal,
+  getNodeRadiusBounds,
+  getSpeakerPositions,
+  isNonLoopKind,
+  radiusToGain,
+} from '../utils/proximityMath';
 import { transportEngine } from '../engine/transportEngine';
 import { useHoverLabel } from './HoverLabelContext';
 
@@ -61,7 +74,6 @@ interface LoopCanvasProps {
   canvasId: string;
   bpm: number;
   loops: LoopNode[];
-  dataConnections: DataConnection[];
   selectedLoopIds: string[];
   playingRootIds: string[];
   auditioningIds: string[];
@@ -76,11 +88,12 @@ interface LoopCanvasProps {
   onTogglePoint: (loopId: string, pointIndex: number) => void;
   onSpawnChildLoop: (parentId: string, pointIndex: number, worldX: number, worldY: number, mode?: LoopMode, kind?: LoopKind) => void;
   onSpawnRootLoopAtCoords: (worldX: number, worldY: number, mode: LoopMode, kind?: LoopKind) => void;
+  onSpawnNonLoopAtCoords: (kind: NonLoopKind, worldX: number, worldY: number, options?: { fxType?: FxType }) => void;
+  onResizeNode: (loopId: string, nextRadius: number) => void;
+  onToggleHardwareLive?: (loopId: string) => void;
   onToggleLoopMode: (loopId: string) => void;
   onMoveSelectedLoops: (loopIds: string[], dx: number, dy: number) => void;
   onDeleteLoop: (loopId: string) => void;
-  onAddDataConnection: (fromLoopId: string, toLoopId: string) => void;
-  onRemoveDataConnection: (connectionId: string) => void;
   onNodeClick?: (loopId: string) => void;
   onEmptyCanvasClick?: () => void;
   onTransportReadout?: (beats: number, seconds: number) => void;
@@ -144,11 +157,103 @@ function sampleCubicBezier(
   };
 }
 
+function hexToRgba(hex: string, alpha: number): string {
+  const clean = hex.replace('#', '');
+  if (clean.length !== 6) return `rgba(183, 239, 112, ${Math.max(0, Math.min(1, alpha)).toFixed(3)})`;
+  const r = parseInt(clean.slice(0, 2), 16);
+  const g = parseInt(clean.slice(2, 4), 16);
+  const b = parseInt(clean.slice(4, 6), 16);
+  return `rgba(${r}, ${g}, ${b}, ${Math.max(0, Math.min(1, alpha)).toFixed(3)})`;
+}
+
+function tracePolygon(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  radius: number,
+  sides: number,
+  rotationOffset = 0,
+): void {
+  ctx.beginPath();
+  for (let i = 0; i < sides; i++) {
+    const a = rotationOffset + (i / sides) * TWO_PI;
+    const x = cx + Math.cos(a) * radius;
+    const y = cy + Math.sin(a) * radius;
+    if (i === 0) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
+  }
+  ctx.closePath();
+}
+
+function traceRoundedRect(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  halfW: number,
+  halfH: number,
+  corner: number,
+): void {
+  const r = Math.min(corner, halfW, halfH);
+  const x = cx - halfW;
+  const y = cy - halfH;
+  const w = halfW * 2;
+  const h = halfH * 2;
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.lineTo(x + w - r, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+  ctx.lineTo(x + w, y + h - r);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+  ctx.lineTo(x + r, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+  ctx.lineTo(x, y + r);
+  ctx.quadraticCurveTo(x, y, x + r, y);
+  ctx.closePath();
+}
+
+function traceChamferedSquare(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  half: number,
+  cut: number,
+): void {
+  ctx.beginPath();
+  ctx.moveTo(cx - half + cut, cy - half);
+  ctx.lineTo(cx + half - cut, cy - half);
+  ctx.lineTo(cx + half, cy - half + cut);
+  ctx.lineTo(cx + half, cy + half - cut);
+  ctx.lineTo(cx + half - cut, cy + half);
+  ctx.lineTo(cx - half + cut, cy + half);
+  ctx.lineTo(cx - half, cy + half - cut);
+  ctx.lineTo(cx - half, cy - half + cut);
+  ctx.closePath();
+}
+
+function getResizeGripScreenPos(
+  loop: LoopNode,
+  cam: CameraState,
+  width: number,
+  height: number,
+): { x: number; y: number; sR: number } {
+  const center = worldToScreen(loop.x, loop.y, cam, width, height);
+  const sR = loop.radius * cam.zoom;
+  const outer =
+    !isNonLoopKind(loop.kind) && loop.mode === 'waiting'
+      ? sR * WAITING_OUTER_RAIL_FACTOR + 6
+      : sR + 6;
+  const angle = Math.PI / 4;
+  return {
+    x: center.x + Math.cos(angle) * outer,
+    y: center.y + Math.sin(angle) * outer,
+    sR,
+  };
+}
+
 export const LoopCanvas: React.FC<LoopCanvasProps> = ({
   canvasId,
   bpm,
   loops,
-  dataConnections,
   selectedLoopIds,
   playingRootIds,
   auditioningIds,
@@ -163,11 +268,12 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
   onTogglePoint,
   onSpawnChildLoop,
   onSpawnRootLoopAtCoords,
+  onSpawnNonLoopAtCoords,
+  onResizeNode,
+  onToggleHardwareLive,
   onToggleLoopMode,
   onMoveSelectedLoops,
   onDeleteLoop,
-  onAddDataConnection,
-  onRemoveDataConnection,
   onNodeClick,
   onEmptyCanvasClick,
   onTransportReadout,
@@ -184,47 +290,47 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
   const lastFittedCanvasIdRef = useRef<string | null>(null);
 
   const loopsRef = useRef<LoopNode[]>(loops);
-  const dataConnectionsRef = useRef<DataConnection[]>(dataConnections);
   const selectedIdsRef = useRef<string[]>(selectedLoopIds);
   const onSelectRef = useRef(onSelectLoops);
   const onTogglePointRef = useRef(onTogglePoint);
   const onSpawnRef = useRef(onSpawnChildLoop);
   const onSpawnRootRef = useRef(onSpawnRootLoopAtCoords);
+  const onSpawnNonLoopRef = useRef(onSpawnNonLoopAtCoords);
+  const onResizeNodeRef = useRef(onResizeNode);
+  const onToggleHardwareLiveRef = useRef(onToggleHardwareLive);
   const onMoveSelectedLoopsRef = useRef(onMoveSelectedLoops);
   const onDeleteRef = useRef(onDeleteLoop);
-  const onAddDataConnRef = useRef(onAddDataConnection);
-  const onRemoveDataConnRef = useRef(onRemoveDataConnection);
   const onNodeClickRef = useRef(onNodeClick);
   const onEmptyCanvasClickRef = useRef(onEmptyCanvasClick);
   const onTransportRef = useRef(onTransportReadout);
 
   loopsRef.current = loops;
-  dataConnectionsRef.current = dataConnections;
   selectedIdsRef.current = selectedLoopIds;
   onSelectRef.current = onSelectLoops;
   onTogglePointRef.current = onTogglePoint;
   onSpawnRef.current = onSpawnChildLoop;
   onSpawnRootRef.current = onSpawnRootLoopAtCoords;
+  onSpawnNonLoopRef.current = onSpawnNonLoopAtCoords;
+  onResizeNodeRef.current = onResizeNode;
+  onToggleHardwareLiveRef.current = onToggleHardwareLive;
   onMoveSelectedLoopsRef.current = onMoveSelectedLoops;
   onDeleteRef.current = onDeleteLoop;
-  onAddDataConnRef.current = onAddDataConnection;
-  onRemoveDataConnRef.current = onRemoveDataConnection;
   onNodeClickRef.current = onNodeClick;
   onEmptyCanvasClickRef.current = onEmptyCanvasClick;
   onTransportRef.current = onTransportReadout;
 
   const [zoomLabel, setZoomLabel] = useState('100%');
-  const [cursorStyle, setCursorStyle] = useState<'grab' | 'grabbing' | 'crosshair' | 'pointer' | 'move'>('grab');
+  const [cursorStyle, setCursorStyle] = useState<'grab' | 'grabbing' | 'crosshair' | 'pointer' | 'move' | 'nwse-resize'>('grab');
   const [visibleZoomedLoopId, setVisibleZoomedLoopId] = useState<string>(selectedLoopIds[0] ?? loops[0]?.id ?? '');
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [selectionBoxState, setSelectionBoxState] = useState<{ startX: number; startY: number; currentX: number; currentY: number } | null>(null);
 
   const dragSpawnRef = useRef<DragSpawnState | null>(null);
-  const dragDataCableRef = useRef<DataCableDragState | null>(null);
+  const resizeDragRef = useRef<{ loopId: string; startRadius: number; startDist: number } | null>(null);
   const panDragRef = useRef<{ startX: number; startY: number; camX: number; camY: number; moved: boolean } | null>(null);
   const moveLoopRef = useRef<{ startX: number; startY: number; initialWorldX: number; initialWorldY: number; moved: boolean; loopId?: string } | null>(null);
   const hoverHandleRef = useRef<{ loopId: string; pointIndex: number } | null>(null);
-  const hoverDataHandleRef = useRef<{ loopId: string; port: 'in' | 'out' } | null>(null);
+  const hoverResizeNodeIdRef = useRef<string | null>(null);
   const hoverLoopIdRef = useRef<string | null>(null);
   const lastCanvasHoverTextRef = useRef<string | null>(null);
   const pinchRef = useRef<{ dist: number; midX: number; midY: number } | null>(null);
@@ -233,14 +339,17 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
   const lastBeatEmitRef = useRef(0);
   const lastFocusedIdRef = useRef<string>(selectedLoopIds[0] ?? '');
 
-  const overlaySlots: ButtonOverlaySlot[] = loops.map((loop) => ({
-    loopId: loop.id,
-    name: loop.name,
-    isRoot: loop.parentId === null,
-    color: getNodeVisualColor(loop.mode, loop.kind),
-    isRootPlaying: playingRootIds.includes(loop.id),
-    isAuditioning: auditioningIds.includes(loop.id),
-  }));
+  // Center play/audition buttons are only rendered on loop nodes (never non-loop nodes)
+  const overlaySlots: ButtonOverlaySlot[] = loops
+    .filter((loop) => !isNonLoopKind(loop.kind))
+    .map((loop) => ({
+      loopId: loop.id,
+      name: loop.name,
+      isRoot: loop.parentId === null,
+      color: getNodeVisualColor(loop.mode, loop.kind),
+      isRootPlaying: playingRootIds.includes(loop.id),
+      isAuditioning: auditioningIds.includes(loop.id),
+    }));
 
   const syncZoomReadout = useCallback((zoom: number) => {
     const ratio = zoom / lastZoomDisplayRef.current;
@@ -314,6 +423,7 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
 
     for (let idx = list.length - 1; idx >= 0; idx--) {
       const loop = list[idx];
+      if (isNonLoopKind(loop.kind)) continue;
       const screenRadius = loop.radius * cam.zoom;
       if (screenRadius < 18 || screenRadius > Math.max(width, height) * 8) continue;
 
@@ -356,50 +466,26 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
   }, []);
 
   /**
-   * Hit-testing for central data Input (left) & Output (right) handles on data loops (audio, midi, curve).
+   * Hit-testing for the SE resize grip on ANY node (loop or non-loop).
+   * Dragging this grip resizes the node and directly adjusts its outgoing signal gain.
    */
-  const hitTestDataHandle = useCallback((sx: number, sy: number): DataHandleHit | null => {
+  const hitTestResizeHandle = useCallback((sx: number, sy: number): LoopNode | null => {
     const cam = cameraRef.current;
     const { width, height } = sizeRef.current;
     const list = loopsRef.current;
-    let best: (DataHandleHit & { dist: number }) | null = null;
+    const hitRadius = 15;
+    let best: { loop: LoopNode; dist: number } | null = null;
 
     for (let idx = list.length - 1; idx >= 0; idx--) {
       const loop = list[idx];
-      if (!isDataLoopKind(loop.kind)) continue;
-      const sR = loop.radius * cam.zoom;
-      if (sR < 32 || sR > Math.max(width, height) * 4) continue;
-      const hitRadius = Math.max(10, Math.min(16, sR * 0.14));
-
-      for (const port of ['in', 'out'] as const) {
-        const wp = getDataHandleWorldPosition(loop, port);
-        const sp = worldToScreen(wp.x, wp.y, cam, width, height);
-        const dist = Math.hypot(sx - sp.x, sy - sp.y);
-        if (dist <= hitRadius && (!best || dist < best.dist)) {
-          best = {
-            loopId: loop.id,
-            port,
-            dataType: loop.kind,
-            worldX: wp.x,
-            worldY: wp.y,
-            screenX: sp.x,
-            screenY: sp.y,
-            dist,
-          };
-        }
+      const grip = getResizeGripScreenPos(loop, cam, width, height);
+      if (grip.sR < 16 || grip.sR > Math.max(width, height) * 4) continue;
+      const dist = Math.hypot(sx - grip.x, sy - grip.y);
+      if (dist <= hitRadius && (!best || dist < best.dist)) {
+        best = { loop, dist };
       }
     }
-
-    if (!best) return null;
-    return {
-      loopId: best.loopId,
-      port: best.port,
-      dataType: best.dataType,
-      worldX: best.worldX,
-      worldY: best.worldY,
-      screenX: best.screenX,
-      screenY: best.screenY,
-    };
+    return best?.loop ?? null;
   }, []);
 
   const hitTestLoopBody = useCallback((sx: number, sy: number): LoopNode | null => {
@@ -483,28 +569,26 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
       return;
     }
 
-    // 1. Central Data Output handle -> drag to patch a data cable into another loop's Input handle
-    const dataHandle = hitTestDataHandle(x, y);
-    if (dataHandle) {
+    // 1. Node SE resize grip -> drag outward/inward to resize & adjust output gain
+    const resizeTarget = hitTestResizeHandle(x, y);
+    if (resizeTarget) {
       e.preventDefault();
-      if (!selectedIdsRef.current.includes(dataHandle.loopId)) {
-        onSelectRef.current([dataHandle.loopId]);
+      if (!selectedIdsRef.current.includes(resizeTarget.id)) {
+        onSelectRef.current([resizeTarget.id]);
       }
-      if (dataHandle.port === 'out') {
-        dragDataCableRef.current = {
-          fromLoopId: dataHandle.loopId,
-          dataType: dataHandle.dataType,
-          startScreenX: dataHandle.screenX,
-          startScreenY: dataHandle.screenY,
-          currentScreenX: x,
-          currentScreenY: y,
-        };
-        setCursorStyle('crosshair');
-        return;
-      }
+      const { width, height } = sizeRef.current;
+      const wp = screenToWorld(x, y, cameraRef.current, width, height);
+      const startDist = Math.max(8, Math.hypot(wp.x - resizeTarget.x, wp.y - resizeTarget.y));
+      resizeDragRef.current = {
+        loopId: resizeTarget.id,
+        startRadius: resizeTarget.radius,
+        startDist,
+      };
+      setCursorStyle('nwse-resize');
+      return;
     }
 
-    // 2. Snapped rim subdivision point -> drag to branch, click to toggle
+    // 2. Snapped rim subdivision point (loop nodes only) -> drag to branch, click to toggle
     const handle = hitTestPointHandle(x, y);
     if (handle) {
       e.preventDefault();
@@ -613,15 +697,25 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
         return;
       }
 
-      if (dragDataCableRef.current) {
-        dragDataCableRef.current.currentScreenX = x;
-        dragDataCableRef.current.currentScreenY = y;
-        const hovered = hitTestDataHandle(x, y);
-        hoverDataHandleRef.current =
-          hovered && hovered.port === 'in' && hovered.loopId !== dragDataCableRef.current.fromLoopId
-            ? { loopId: hovered.loopId, port: 'in' }
-            : null;
-        setCursorStyle('crosshair');
+      if (resizeDragRef.current) {
+        const rd = resizeDragRef.current;
+        const target = loopsRef.current.find((l) => l.id === rd.loopId);
+        if (target) {
+          const { width, height } = sizeRef.current;
+          const wp = screenToWorld(x, y, cameraRef.current, width, height);
+          const dist = Math.hypot(wp.x - target.x, wp.y - target.y);
+          const nextRadius = rd.startRadius + (dist - rd.startDist);
+          const bounds = getNodeRadiusBounds(target);
+          const clamped = Math.max(bounds.min, Math.min(bounds.max, nextRadius));
+          const gainPct = Math.round(radiusToGain(clamped, bounds) * 100);
+          onResizeNodeRef.current(rd.loopId, clamped);
+          const info = `${target.name} · Gain ${gainPct}%`;
+          if (lastCanvasHoverTextRef.current !== info) {
+            lastCanvasHoverTextRef.current = info;
+            setLabel(info);
+          }
+        }
+        setCursorStyle('nwse-resize');
         return;
       }
 
@@ -672,7 +766,7 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
       const rect = wrapper.getBoundingClientRect();
       if (e.clientX < rect.left || e.clientX > rect.right || e.clientY < rect.top || e.clientY > rect.bottom) {
         hoverHandleRef.current = null;
-        hoverDataHandleRef.current = null;
+        hoverResizeNodeIdRef.current = null;
         hoverLoopIdRef.current = null;
         if (lastCanvasHoverTextRef.current !== null) {
           lastCanvasHoverTextRef.current = null;
@@ -681,26 +775,21 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
         return;
       }
 
-      const dh = hitTestDataHandle(x, y);
-      if (dh) {
-        hoverDataHandleRef.current = { loopId: dh.loopId, port: dh.port };
+      const resizeHit = hitTestResizeHandle(x, y);
+      if (resizeHit) {
+        hoverResizeNodeIdRef.current = resizeHit.id;
         hoverHandleRef.current = null;
-        hoverLoopIdRef.current = dh.loopId;
-        setCursorStyle('crosshair');
-        const loop = loopsRef.current.find((l) => l.id === dh.loopId);
-        if (loop) {
-          const info =
-            dh.port === 'in'
-              ? `${loop.name} · ${dh.dataType} input`
-              : `${loop.name} · ${dh.dataType} output (drag to patch)`;
-          if (lastCanvasHoverTextRef.current !== info) {
-            lastCanvasHoverTextRef.current = info;
-            setLabel(info);
-          }
+        hoverLoopIdRef.current = resizeHit.id;
+        setCursorStyle('nwse-resize');
+        const gainPct = Math.round(resizeHit.volume * 100);
+        const info = `${resizeHit.name} · Drag to resize (gain ${gainPct}%)`;
+        if (lastCanvasHoverTextRef.current !== info) {
+          lastCanvasHoverTextRef.current = info;
+          setLabel(info);
         }
         return;
       }
-      hoverDataHandleRef.current = null;
+      hoverResizeNodeIdRef.current = null;
 
       const handle = hitTestPointHandle(x, y);
       if (handle) {
@@ -723,7 +812,7 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
       if (loop) {
         hoverLoopIdRef.current = loop.id;
         setCursorStyle('move');
-        const info = `${loop.name} · ${getNodeKindLabel(loop.kind, loop.mode)}`;
+        const info = `${loop.name} · ${getNodeKindLabel(loop.kind, loop.mode, loop)} · ${Math.round(loop.volume * 100)}%`;
         if (lastCanvasHoverTextRef.current !== info) {
           lastCanvasHoverTextRef.current = info;
           setLabel(info);
@@ -742,20 +831,8 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
       activePointersRef.current.delete(e.pointerId);
       if (activePointersRef.current.size < 2) pinchRef.current = null;
 
-      if (dragDataCableRef.current) {
-        const dc = dragDataCableRef.current;
-        const { x, y } = getLocalCoords(e.clientX, e.clientY);
-        dragDataCableRef.current = null;
-        hoverDataHandleRef.current = null;
-        const dropHandle = hitTestDataHandle(x, y);
-        if (
-          dropHandle &&
-          dropHandle.port === 'in' &&
-          dropHandle.loopId !== dc.fromLoopId &&
-          dropHandle.dataType === dc.dataType
-        ) {
-          onAddDataConnRef.current(dc.fromLoopId, dropHandle.loopId);
-        }
+      if (resizeDragRef.current) {
+        resizeDragRef.current = null;
         setCursorStyle('grab');
         return;
       }
@@ -832,7 +909,7 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
       window.removeEventListener('pointerup', onWindowPointerUp);
       window.removeEventListener('pointercancel', onWindowPointerUp);
     };
-  }, [hitTestDataHandle, hitTestLoopBody, hitTestPointHandle, selectionBoxState, syncZoomReadout]);
+  }, [hitTestLoopBody, hitTestPointHandle, hitTestResizeHandle, selectionBoxState, syncZoomReadout]);
 
   const handleDoubleClick = (e: React.MouseEvent<HTMLDivElement>) => {
     if ((e.target as HTMLElement).closest('button, [data-canvas-ui="true"]')) return;
@@ -937,21 +1014,60 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
         const loopMap = new Map<string, LoopNode>();
         for (const l of list) loopMap.set(l.id, l);
 
+        // Always compute live proximity beams from current node positions & radii (60fps responsive)
+        const activeBeams = computeProximityBeams(list);
+
+        // Subtle dashed proximity range halo around a selected, dragged, or resized node that participates in beams
+        const nowSec = now / 1000;
+        const focusHaloIds = new Set<string>();
+        if (moveLoopRef.current?.moved) {
+          for (const id of selIds) focusHaloIds.add(id);
+        }
+        if (resizeDragRef.current) {
+          focusHaloIds.add(resizeDragRef.current.loopId);
+        }
+        if (hoverResizeNodeIdRef.current) {
+          focusHaloIds.add(hoverResizeNodeIdRef.current);
+        }
+        for (const id of selIds) focusHaloIds.add(id);
+
+        for (const id of focusHaloIds) {
+          const focusNode = loopMap.get(id);
+          if (!focusNode) continue;
+          const outSig = getNodeOutputSignal(focusNode);
+          const inSig = getNodeInputSignal(focusNode);
+          if (!outSig && !inSig) continue;
+          const center = worldToScreen(focusNode.x, focusNode.y, cam, width, height);
+          const haloR = (focusNode.radius + PROXIMITY_MAX_EDGE_DIST) * cam.zoom;
+          if (haloR > Math.max(width, height) * 3.5) continue;
+          const haloColor = getBeamColor(outSig ?? inSig!);
+          ctx.save();
+          ctx.beginPath();
+          ctx.arc(center.x, center.y, haloR, 0, TWO_PI);
+          ctx.strokeStyle = haloColor;
+          ctx.globalAlpha = moveLoopRef.current?.moved ? 0.22 : 0.1;
+          ctx.lineWidth = 1.1;
+          ctx.setLineDash([6, 8]);
+          ctx.stroke();
+          ctx.restore();
+        }
+
         const pointChildrenCount = new Map<string, string[]>();
         for (const l of list) {
           if (l.parentId !== null && l.parentPointIndex !== null) {
             const key = `${l.parentId}:${l.parentPointIndex}`;
             const arr = pointChildrenCount.get(key) ?? [];
-            arr.push(getNodeVisualColor(l.mode, l.kind));
+            arr.push(getNodeVisualColor(l.mode, l.kind, l.fx?.signalType));
             pointChildrenCount.set(key, arr);
           }
         }
 
-        // Tethers
+        // Parent-child trigger tethers (loop hierarchy only)
         for (const loop of list) {
+          if (isNonLoopKind(loop.kind)) continue;
           if (!loop.parentId || loop.parentPointIndex === null) continue;
           const parent = loopMap.get(loop.parentId);
-          if (!parent) continue;
+          if (!parent || isNonLoopKind(parent.kind)) continue;
 
           const pRadius = parent.radius * cam.zoom;
           const cRadius = loop.radius * cam.zoom;
@@ -990,56 +1106,139 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
           ctx.restore();
         }
 
-        // Data Connection Cables (connecting central Output handle -> central Input handle)
-        const nowSec = now / 1000;
-        for (const conn of dataConnectionsRef.current) {
-          const src = loopMap.get(conn.fromLoopId);
-          const dst = loopMap.get(conn.toLoopId);
+        // Volumetric Spatial Proximity Beams (NO wires — signal beams scaled by distance & source size)
+        for (const beam of activeBeams) {
+          const src = loopMap.get(beam.fromId);
+          const dst = loopMap.get(beam.toId);
           if (!src || !dst) continue;
-          const outWp = getDataHandleWorldPosition(src, 'out');
-          const inWp = getDataHandleWorldPosition(dst, 'in');
-          const pOut = worldToScreen(outWp.x, outWp.y, cam, width, height);
-          const pIn = worldToScreen(inWp.x, inWp.y, cam, width, height);
-          const dx = Math.max(48, Math.abs(pIn.x - pOut.x) * 0.52);
-          const c1x = pOut.x + dx;
-          const c1y = pOut.y;
-          const c2x = pIn.x - dx;
-          const c2y = pIn.y;
+
+          const dxW = dst.x - src.x;
+          const dyW = dst.y - src.y;
+          const distCenters = Math.hypot(dxW, dyW);
+          if (distCenters < 1) continue;
+          const ux = dxW / distCenters;
+          const uy = dyW / distCenters;
+          const nx = -uy;
+          const ny = ux;
+
+          const pSrcCenter = worldToScreen(src.x, src.y, cam, width, height);
+          const pDstCenter = worldToScreen(dst.x, dst.y, cam, width, height);
+          const srcR = src.radius * cam.zoom;
+          const dstR = dst.radius * cam.zoom;
+
+          const pStart = { x: pSrcCenter.x + ux * (srcR * 0.92), y: pSrcCenter.y + uy * (srcR * 0.92) };
+          const pEnd = { x: pDstCenter.x - ux * (dstR * 0.92), y: pDstCenter.y - uy * (dstR * 0.92) };
+          const spanPx = Math.hypot(pEnd.x - pStart.x, pEnd.y - pStart.y);
+          if (spanPx < 2) continue;
 
           const srcRt = transportEngine.getRuntime(src.id);
-          const isLive = srcRt.isOutputActive;
-          const cableColor = getNodeVisualColor('continuous', conn.dataType);
+          const dstRt = transportEngine.getRuntime(dst.id);
+          const isArmedHw =
+            (src.kind === 'audioInput' || src.kind === 'midiInput') && Boolean(src.hardwareInput?.liveEnabled);
+          const isLive = srcRt.isOutputActive || srcRt.outgoingPulse > 0.08 || isArmedHw || (srcRt.meterLevel ?? 0) > 0.05;
+          const beamColor = getBeamColor(beam.dataType);
+          const isEndpointFocused =
+            selIds.includes(src.id) ||
+            selIds.includes(dst.id) ||
+            hoverLoopIdRef.current === src.id ||
+            hoverLoopIdRef.current === dst.id ||
+            resizeDragRef.current?.loopId === src.id ||
+            resizeDragRef.current?.loopId === dst.id;
+
+          const gainWeight = Math.max(0.18, src.volume);
+          const intensity = Math.max(0.08, beam.proximity);
+          const srcHalfW = Math.max(3.5, Math.min(34, (7 + intensity * 24) * (0.4 + gainWeight * 0.72) * cam.zoom));
+          const dstHalfW = Math.max(2.2, srcHalfW * (0.58 + (dst.kind === 'fx' || dst.kind === 'masterOut' ? 0.24 : 0)));
 
           ctx.save();
-          // Outer soft glow when live signal flows
-          if (isLive) {
+          // Outer volumetric beam trapezoid
+          const grad = ctx.createLinearGradient(pStart.x, pStart.y, pEnd.x, pEnd.y);
+          const baseAlpha = (0.09 + intensity * 0.28) * (0.45 + gainWeight * 0.65) + (isLive ? 0.14 : 0) + (isEndpointFocused ? 0.06 : 0);
+          grad.addColorStop(0, hexToRgba(beamColor, Math.min(0.68, baseAlpha * 1.18)));
+          grad.addColorStop(0.55, hexToRgba(beamColor, Math.min(0.52, baseAlpha * 0.78)));
+          grad.addColorStop(1, hexToRgba(beamColor, Math.min(0.62, baseAlpha * 0.96)));
+
+          ctx.beginPath();
+          ctx.moveTo(pStart.x + nx * srcHalfW, pStart.y + ny * srcHalfW);
+          ctx.lineTo(pEnd.x + nx * dstHalfW, pEnd.y + ny * dstHalfW);
+          ctx.lineTo(pEnd.x - nx * dstHalfW, pEnd.y - ny * dstHalfW);
+          ctx.lineTo(pStart.x - nx * srcHalfW, pStart.y - ny * srcHalfW);
+          ctx.closePath();
+          ctx.fillStyle = grad;
+          ctx.fill();
+
+          // Soft side edge rays (so it clearly reads as a directional beam cone, not a wire)
+          const edgeAlpha = Math.min(0.62, 0.14 + intensity * 0.34 + (isLive ? 0.15 : 0));
+          ctx.strokeStyle = hexToRgba(beamColor, edgeAlpha);
+          ctx.lineWidth = Math.max(0.8, 1.1 * cam.zoom);
+          ctx.beginPath();
+          ctx.moveTo(pStart.x + nx * srcHalfW, pStart.y + ny * srcHalfW);
+          ctx.lineTo(pEnd.x + nx * dstHalfW, pEnd.y + ny * dstHalfW);
+          ctx.moveTo(pStart.x - nx * srcHalfW, pStart.y - ny * srcHalfW);
+          ctx.lineTo(pEnd.x - nx * dstHalfW, pEnd.y - ny * dstHalfW);
+          ctx.stroke();
+
+          // Luminous inner energy shaft
+          const coreHalfW = srcHalfW * 0.28;
+          const coreGrad = ctx.createLinearGradient(pStart.x, pStart.y, pEnd.x, pEnd.y);
+          const coreAlpha = Math.min(0.92, (0.18 + beam.effectiveGain * 0.56) + (isLive ? 0.24 : 0));
+          coreGrad.addColorStop(0, hexToRgba('#ffffff', coreAlpha * 0.65));
+          coreGrad.addColorStop(0.5, hexToRgba(beamColor, coreAlpha));
+          coreGrad.addColorStop(1, hexToRgba(beamColor, coreAlpha * 0.72));
+          ctx.beginPath();
+          ctx.moveTo(pStart.x + nx * coreHalfW, pStart.y + ny * coreHalfW);
+          ctx.lineTo(pEnd.x + nx * (coreHalfW * 0.7), pEnd.y + ny * (coreHalfW * 0.7));
+          ctx.lineTo(pEnd.x - nx * (coreHalfW * 0.7), pEnd.y - ny * (coreHalfW * 0.7));
+          ctx.lineTo(pStart.x - nx * coreHalfW, pStart.y - ny * coreHalfW);
+          ctx.closePath();
+          ctx.fillStyle = coreGrad;
+          ctx.fill();
+
+          // Animated wave crests traveling from source -> target along the beam cone
+          const crestCount = isLive ? 4 : 2;
+          const crestSpeed = isLive ? 0.95 : 0.28;
+          for (let ci = 0; ci < crestCount; ci++) {
+            const t = (nowSec * crestSpeed + ci / crestCount) % 1;
+            const cx = pStart.x + (pEnd.x - pStart.x) * t;
+            const cy = pStart.y + (pEnd.y - pStart.y) * t;
+            const halfWAtT = (srcHalfW + (dstHalfW - srcHalfW) * t) * 0.88;
+            const envelope = Math.sin(t * Math.PI);
+            const crestAlpha = envelope * (isLive ? 0.85 : 0.26) * (0.45 + intensity * 0.55);
             ctx.beginPath();
-            ctx.moveTo(pOut.x, pOut.y);
-            ctx.bezierCurveTo(c1x, c1y, c2x, c2y, pIn.x, pIn.y);
-            ctx.strokeStyle = cableColor;
-            ctx.globalAlpha = 0.25;
-            ctx.lineWidth = 7;
+            ctx.moveTo(cx + nx * halfWAtT, cy + ny * halfWAtT);
+            ctx.lineTo(cx - nx * halfWAtT, cy - ny * halfWAtT);
+            ctx.strokeStyle = isLive ? hexToRgba('#f4fff6', crestAlpha) : hexToRgba(beamColor, crestAlpha);
+            ctx.lineWidth = Math.max(1.5, (isLive ? 2.8 : 1.6) * cam.zoom);
+            ctx.lineCap = 'round';
             ctx.stroke();
           }
 
-          ctx.beginPath();
-          ctx.moveTo(pOut.x, pOut.y);
-          ctx.bezierCurveTo(c1x, c1y, c2x, c2y, pIn.x, pIn.y);
-          ctx.strokeStyle = cableColor;
-          ctx.globalAlpha = isLive ? 0.96 : 0.62;
-          ctx.lineWidth = isLive ? 2.8 : 2.1;
-          ctx.stroke();
-
-          // Animated flow bead along active data cable
-          if (isLive) {
-            const t = (nowSec * 1.1) % 1;
-            const bead = sampleCubicBezier(t, pOut.x, pOut.y, c1x, c1y, c2x, c2y, pIn.x, pIn.y);
-            ctx.beginPath();
-            ctx.arc(bead.x, bead.y, 4.2, 0, TWO_PI);
-            ctx.fillStyle = '#ffffff';
-            ctx.globalAlpha = 0.95;
+          // Floating intensity readout at beam midpoint when focused/hovered/dragging
+          if (isEndpointFocused && spanPx >= 36) {
+            const isDiagonal = Math.abs(uy) > 0.25;
+            const normSign = ny <= 0 ? 1 : -1;
+            const labelOffset = isDiagonal ? 20 : 0;
+            const mx = (pStart.x + pEnd.x) / 2 + (isDiagonal ? nx * normSign * labelOffset : 0);
+            const my = (pStart.y + pEnd.y) / 2 + (isDiagonal ? ny * normSign * labelOffset : 0);
+            const pct = Math.round(beam.effectiveGain * 100);
+            const proxPct = Math.round(beam.proximity * 100);
+            const text = `${pct}% · ${proxPct}% prox`;
+            ctx.font = '500 9.5px "DM Mono", monospace';
+            const tw = ctx.measureText(text).width;
+            const pw = tw + 10;
+            const ph = 16;
+            ctx.fillStyle = 'rgba(13, 17, 13, 0.92)';
+            ctx.strokeStyle = hexToRgba(beamColor, 0.62);
+            ctx.lineWidth = 1;
+            traceRoundedRect(ctx, mx, my, pw / 2, ph / 2, 4);
             ctx.fill();
+            ctx.stroke();
+            ctx.fillStyle = dstRt.meterLevel && dstRt.meterLevel > 0.08 ? '#f4f7ef' : beamColor;
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(text, mx, my + 0.5);
           }
+
           ctx.restore();
         }
 
@@ -1069,18 +1268,20 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
           ctx.restore();
         }
 
-        // Loops
+        // Nodes (both loop nodes and non-loop nodes)
         for (const loop of list) {
           const center = worldToScreen(loop.x, loop.y, cam, width, height);
           const sR = loop.radius * cam.zoom;
+          const nonLoop = isNonLoopKind(loop.kind);
           const isRoot = loop.parentId === null;
-          const isWaitingMode = loop.mode === 'waiting';
-          const nodeColor = getNodeVisualColor(loop.mode, loop.kind);
+          const isWaitingMode = !nonLoop && loop.mode === 'waiting';
+          const nodeColor = getNodeVisualColor(loop.mode, loop.kind, loop.fx?.signalType);
           const isSelected = selIds.includes(loop.id);
           const isHovered = hoverLoopIdRef.current === loop.id;
+          const isResizingThis = resizeDragRef.current?.loopId === loop.id;
           const rt = transportEngine.getRuntime(loop.id);
 
-          if (sR >= 36 && sR <= Math.max(width, height) * 0.45) {
+          if (!nonLoop && sR >= 36 && sR <= Math.max(width, height) * 0.45) {
             const distFromCenter = Math.hypot(center.x - width / 2, center.y - height / 2);
             const score = distFromCenter + Math.abs(sR - 140) * 1.2;
             if (score < bestFocusScore) {
@@ -1116,7 +1317,331 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
             continue;
           }
 
+          // --- NON-LOOP NODE RENDERING (Master Out, Audio In, MIDI In, FX) ---
+          if (nonLoop) {
+            ctx.save();
+            const meter = Math.max(0, Math.min(1, rt.meterLevel ?? 0));
+
+            // Resize bounds hint while actively resizing
+            if (isResizingThis) {
+              const bounds = getNodeRadiusBounds(loop);
+              ctx.save();
+              ctx.setLineDash([4, 4]);
+              ctx.strokeStyle = hexToRgba(nodeColor, 0.28);
+              ctx.lineWidth = 1;
+              ctx.beginPath();
+              ctx.arc(center.x, center.y, bounds.min * cam.zoom, 0, TWO_PI);
+              ctx.stroke();
+              ctx.beginPath();
+              ctx.arc(center.x, center.y, bounds.max * cam.zoom, 0, TWO_PI);
+              ctx.stroke();
+              ctx.restore();
+            }
+
+            // Outer ambient glow on selection, live signal, or meter activity
+            const isArmed =
+              (loop.kind === 'audioInput' || loop.kind === 'midiInput') && Boolean(loop.hardwareInput?.liveEnabled);
+            if (isSelected || isArmed || meter > 0.05 || rt.isOutputActive) {
+              ctx.save();
+              if (loop.kind === 'masterOut') {
+                tracePolygon(ctx, center.x, center.y, sR + 5 + meter * 7, 8, Math.PI / 8);
+              } else if (loop.kind === 'fx') {
+                tracePolygon(ctx, center.x, center.y, sR + 5 + meter * 7, 6, -Math.PI / 6);
+              } else {
+                traceChamferedSquare(ctx, center.x, center.y, sR + 4 + (isArmed ? 4 : 0) + meter * 5, sR * 0.28);
+              }
+              ctx.strokeStyle = nodeColor;
+              ctx.globalAlpha = Math.min(0.85, (isSelected ? 0.36 : 0) + (isArmed ? 0.38 : 0) + meter * 0.45);
+              ctx.lineWidth = isSelected ? 2 : 1.6;
+              ctx.stroke();
+              ctx.restore();
+            }
+
+            // Distinct body silhouette + fill
+            if (loop.kind === 'masterOut') {
+              tracePolygon(ctx, center.x, center.y, sR, 8, Math.PI / 8);
+              ctx.fillStyle = 'rgba(38, 25, 16, 0.78)';
+              ctx.fill();
+              ctx.strokeStyle = nodeColor;
+              ctx.globalAlpha = isSelected || isHovered ? 1 : 0.85;
+              ctx.lineWidth = isSelected ? 2.6 : 2.1;
+              ctx.stroke();
+
+              // Inner recessed speaker stage
+              tracePolygon(ctx, center.x, center.y, sR * 0.82, 8, Math.PI / 8);
+              ctx.strokeStyle = hexToRgba(nodeColor, 0.24);
+              ctx.lineWidth = 1;
+              ctx.stroke();
+
+              // Live outer meter arc
+              if (meter > 0.01) {
+                ctx.beginPath();
+                ctx.arc(center.x, center.y, sR * 0.9, -Math.PI / 2, -Math.PI / 2 + meter * TWO_PI);
+                ctx.strokeStyle = '#ffd59c';
+                ctx.globalAlpha = 0.82;
+                ctx.lineWidth = Math.max(2, sR * 0.045);
+                ctx.lineCap = 'round';
+                ctx.stroke();
+              }
+
+              // Speaker channel layout dots
+              const config = loop.masterOut?.config ?? 'stereo';
+              const channelCount = loop.masterOut?.channelCount ?? 2;
+              const speakers = getSpeakerPositions(config, channelCount);
+              const stageR = sR * 0.62;
+              const stageOffsetY = -sR * 0.08;
+              const dotR = Math.max(3, Math.min(7, sR * (speakers.length > 6 ? 0.068 : 0.088)));
+              ctx.globalAlpha = 1;
+              for (const sp of speakers) {
+                const sx = center.x + sp.x * stageR;
+                const sy = center.y + stageOffsetY + sp.y * stageR;
+                if (meter > 0.04) {
+                  ctx.beginPath();
+                  ctx.arc(sx, sy, dotR + 2 + meter * 4, 0, TWO_PI);
+                  ctx.fillStyle = hexToRgba(nodeColor, 0.22 + meter * 0.35);
+                  ctx.fill();
+                }
+                ctx.beginPath();
+                ctx.arc(sx, sy, dotR, 0, TWO_PI);
+                ctx.fillStyle = meter > 0.15 ? '#ffe3b3' : nodeColor;
+                ctx.fill();
+                ctx.strokeStyle = '#18110c';
+                ctx.lineWidth = 1.2;
+                ctx.stroke();
+                if (sR >= 44) {
+                  ctx.font = `600 ${Math.max(7, Math.min(9.5, sR * 0.105)).toFixed(1)}px "DM Mono", monospace`;
+                  ctx.fillStyle = hexToRgba('#f7e8d0', 0.88);
+                  ctx.textAlign = 'center';
+                  ctx.textBaseline = 'top';
+                  ctx.fillText(sp.label, sx, sy + dotR + 2);
+                }
+              }
+
+              // Center channel config tag positioned cleanly below speaker dots
+              if (sR >= 36) {
+                ctx.font = `700 ${Math.max(8.5, Math.min(11.5, sR * 0.14)).toFixed(1)}px "DM Mono", monospace`;
+                ctx.fillStyle = '#ffe5c2';
+                ctx.textAlign = 'center';
+                ctx.textBaseline = 'middle';
+                const tag = config === 'custom' ? `${channelCount}CH` : config.toUpperCase();
+                ctx.fillText(tag, center.x, center.y + sR * 0.54);
+              }
+            } else if (loop.kind === 'fx') {
+              const fxType = loop.fx?.fxType ?? 'reverb';
+              tracePolygon(ctx, center.x, center.y, sR, 6, -Math.PI / 6);
+              ctx.fillStyle = loop.fx?.signalType === 'midi' ? 'rgba(34, 21, 46, 0.78)' : 'rgba(38, 30, 15, 0.78)';
+              ctx.fill();
+              ctx.strokeStyle = nodeColor;
+              ctx.globalAlpha = isSelected || isHovered ? 1 : 0.86;
+              ctx.lineWidth = isSelected ? 2.6 : 2;
+              ctx.stroke();
+
+              // Inner DSP frame
+              tracePolygon(ctx, center.x, center.y, sR * 0.82, 6, -Math.PI / 6);
+              ctx.strokeStyle = hexToRgba(nodeColor, 0.22);
+              ctx.lineWidth = 1;
+              ctx.stroke();
+
+              if (meter > 0.02) {
+                ctx.beginPath();
+                ctx.arc(center.x, center.y, sR * 0.88, -Math.PI / 2, -Math.PI / 2 + meter * TWO_PI);
+                ctx.strokeStyle = hexToRgba(nodeColor, 0.85);
+                ctx.lineWidth = Math.max(2, sR * 0.04);
+                ctx.lineCap = 'round';
+                ctx.stroke();
+              }
+
+              // Distinct interior motif per FX type
+              ctx.globalAlpha = 0.92;
+              ctx.strokeStyle = nodeColor;
+              ctx.fillStyle = nodeColor;
+              const mr = sR * 0.42;
+              if (fxType === 'reverb') {
+                for (let ri = 1; ri <= 3; ri++) {
+                  ctx.beginPath();
+                  ctx.arc(center.x, center.y - sR * 0.04, mr * (ri / 3), 0, TWO_PI);
+                  ctx.globalAlpha = (1.1 - ri * 0.28) * (0.65 + meter * 0.35);
+                  ctx.lineWidth = Math.max(1.2, (3.2 - ri * 0.6) * cam.zoom);
+                  ctx.stroke();
+                }
+              } else if (fxType === 'delay') {
+                for (let di = 0; di < 4; di++) {
+                  const bx = center.x - mr * 0.72 + di * mr * 0.48;
+                  const bh = mr * (1.15 - di * 0.26) * (0.78 + meter * 0.32);
+                  ctx.globalAlpha = 1 - di * 0.2;
+                  ctx.fillRect(bx - mr * 0.1, center.y + mr * 0.4 - bh, mr * 0.2, bh);
+                }
+              } else if (fxType === 'filter') {
+                const cut = 0.25 + (loop.fx?.param1 ?? 0.5) * 0.55;
+                ctx.beginPath();
+                ctx.moveTo(center.x - mr, center.y - mr * 0.25);
+                ctx.lineTo(center.x - mr + mr * 2 * cut * 0.65, center.y - mr * 0.25);
+                ctx.quadraticCurveTo(
+                  center.x - mr + mr * 2 * cut,
+                  center.y - mr * (0.35 + (loop.fx?.param2 ?? 0.3) * 0.7),
+                  center.x + mr,
+                  center.y + mr * 0.55,
+                );
+                ctx.lineWidth = Math.max(2, sR * 0.04);
+                ctx.lineCap = 'round';
+                ctx.stroke();
+              } else if (fxType === 'distortion') {
+                ctx.beginPath();
+                for (let si = 0; si <= 24; si++) {
+                  const t = (si / 24) * 2 - 1;
+                  const yv = Math.tanh(t * (1.6 + (loop.fx?.param1 ?? 0.45) * 4));
+                  const px = center.x + t * mr;
+                  const py = center.y - yv * mr * 0.68;
+                  if (si === 0) ctx.moveTo(px, py);
+                  else ctx.lineTo(px, py);
+                }
+                ctx.lineWidth = Math.max(2, sR * 0.04);
+                ctx.lineCap = 'round';
+                ctx.stroke();
+              } else if (fxType === 'midiEcho') {
+                for (let ei = 0; ei < 3; ei++) {
+                  ctx.globalAlpha = 1 - ei * 0.28;
+                  const rx = center.x - mr * 0.72 + ei * mr * 0.42;
+                  const ry = center.y - mr * 0.32 + ei * mr * 0.24;
+                  ctx.fillRect(rx, ry, mr * 0.56, mr * 0.24);
+                }
+              } else {
+                // midiTranspose: crisp pitch shift arrow
+                const semi = Math.round(((loop.fx?.param1 ?? 0.5) - 0.5) * 24);
+                ctx.font = `700 ${Math.max(10, Math.min(18, sR * 0.28)).toFixed(1)}px "DM Mono", monospace`;
+                ctx.textAlign = 'center';
+                ctx.textBaseline = 'middle';
+                ctx.fillText(semi >= 0 ? `+${semi}` : `${semi}`, center.x, center.y - sR * 0.06);
+              }
+
+              if (sR >= 36) {
+                ctx.globalAlpha = 0.9;
+                ctx.font = `600 ${Math.max(8, Math.min(11, sR * 0.14)).toFixed(1)}px "DM Mono", monospace`;
+                ctx.textAlign = 'center';
+                ctx.textBaseline = 'middle';
+                ctx.fillText(getFxLabel(fxType).toUpperCase(), center.x, center.y + sR * 0.48);
+              }
+            } else {
+              // audioInput / midiInput chamfered hardware module
+              traceChamferedSquare(ctx, center.x, center.y, sR * 0.9, sR * 0.26);
+              ctx.fillStyle = loop.kind === 'audioInput' ? 'rgba(15, 36, 33, 0.78)' : 'rgba(28, 22, 43, 0.78)';
+              ctx.fill();
+              ctx.strokeStyle = nodeColor;
+              ctx.globalAlpha = isSelected || isHovered || isArmed ? 1 : 0.84;
+              ctx.lineWidth = isSelected ? 2.6 : 2;
+              ctx.stroke();
+
+              // Armed live pulse dot
+              if (isArmed) {
+                const pulseA = 0.55 + Math.sin(nowSec * 5) * 0.35;
+                ctx.beginPath();
+                ctx.arc(center.x + sR * 0.52, center.y - sR * 0.52, Math.max(3, sR * 0.075), 0, TWO_PI);
+                ctx.fillStyle = hexToRgba(nodeColor, pulseA);
+                ctx.fill();
+              }
+
+              if (loop.kind === 'audioInput') {
+                // Clean vertical signal bars motif
+                const bars = [-0.42, -0.14, 0.14, 0.42];
+                const baseH = [0.32, 0.62, 0.48, 0.26];
+                ctx.fillStyle = nodeColor;
+                bars.forEach((bxNorm, bi) => {
+                  const amp = baseH[bi] * (0.72 + (isArmed ? Math.abs(Math.sin(nowSec * 6 + bi)) * 0.42 : 0));
+                  const bh = sR * amp;
+                  const bw = Math.max(2.4, sR * 0.11);
+                  ctx.globalAlpha = isArmed ? 0.95 : 0.68;
+                  ctx.fillRect(center.x + bxNorm * sR - bw / 2, center.y - bh / 2 - sR * 0.06, bw, bh);
+                });
+              } else {
+                // 5-pin DIN MIDI connector arc motif
+                ctx.strokeStyle = nodeColor;
+                ctx.lineWidth = Math.max(1.5, sR * 0.032);
+                ctx.beginPath();
+                ctx.arc(center.x, center.y - sR * 0.06, sR * 0.38, 0, TWO_PI);
+                ctx.stroke();
+                ctx.fillStyle = nodeColor;
+                for (let pi = 0; pi < 5; pi++) {
+                  const ang = Math.PI * 0.12 + (pi / 4) * Math.PI * 0.76;
+                  ctx.beginPath();
+                  ctx.arc(
+                    center.x + Math.cos(ang) * sR * 0.21,
+                    center.y - sR * 0.06 + Math.sin(ang) * sR * 0.21,
+                    Math.max(2, sR * 0.045),
+                    0,
+                    TWO_PI,
+                  );
+                  ctx.fill();
+                }
+              }
+
+              if (sR >= 36) {
+                ctx.globalAlpha = 0.88;
+                ctx.font = `600 ${Math.max(8, Math.min(11, sR * 0.14)).toFixed(1)}px "DM Mono", monospace`;
+                ctx.textAlign = 'center';
+                ctx.textBaseline = 'middle';
+                ctx.fillText(loop.kind === 'audioInput' ? 'AUDIO IN' : 'MIDI IN', center.x, center.y + sR * 0.5);
+              }
+            }
+
+            // SE resize-for-gain grip (shown on hover, selection, or resize drag)
+            if ((isSelected || isHovered || isResizingThis) && sR >= 18) {
+              const grip = getResizeGripScreenPos(loop, cam, width, height);
+              ctx.globalAlpha = 1;
+              ctx.beginPath();
+              ctx.arc(grip.x, grip.y, isResizingThis ? 7.5 : 6.2, 0, TWO_PI);
+              ctx.fillStyle = isResizingThis ? nodeColor : '#151b14';
+              ctx.strokeStyle = isResizingThis ? '#ffffff' : nodeColor;
+              ctx.lineWidth = 1.6;
+              ctx.fill();
+              ctx.stroke();
+
+              // Crisp diagonal resize double-tick
+              ctx.beginPath();
+              ctx.moveTo(grip.x - 2.4, grip.y - 2.4);
+              ctx.lineTo(grip.x + 2.4, grip.y + 2.4);
+              ctx.moveTo(grip.x + 0.2, grip.y + 2.4);
+              ctx.lineTo(grip.x + 2.4, grip.y + 2.4);
+              ctx.lineTo(grip.x + 2.4, grip.y + 0.2);
+              ctx.strokeStyle = isResizingThis ? '#101410' : nodeColor;
+              ctx.lineWidth = 1.2;
+              ctx.lineCap = 'round';
+              ctx.lineJoin = 'round';
+              ctx.stroke();
+            }
+
+            ctx.restore();
+
+            const btn = buttonRefs.current.get(loop.id);
+            if (btn) btn.style.display = 'none';
+
+            const lbl = labelRefs.current.get(loop.id);
+            if (lbl) {
+              if (sR >= 24 && sR <= Math.max(width, height) * 0.9 && center.x > -80 && center.x < width + 80 && center.y > -80 && center.y < height + 80) {
+                const yOffset = sR + 13;
+                lbl.style.display = 'flex';
+                lbl.style.transform = `translate(${center.x.toFixed(1)}px, ${(center.y + yOffset).toFixed(1)}px) translate(-50%, 0)`;
+              } else {
+                lbl.style.display = 'none';
+              }
+            }
+            continue;
+          }
+
           ctx.save();
+          if (isResizingThis && sR < Math.max(width, height) * 2.5) {
+            const bounds = getNodeRadiusBounds(loop);
+            ctx.save();
+            ctx.setLineDash([4, 4]);
+            ctx.strokeStyle = hexToRgba(nodeColor, 0.28);
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.arc(center.x, center.y, bounds.min * cam.zoom, 0, TWO_PI);
+            ctx.stroke();
+            ctx.beginPath();
+            ctx.arc(center.x, center.y, bounds.max * cam.zoom, 0, TWO_PI);
+            ctx.stroke();
+            ctx.restore();
+          }
           if (sR < Math.max(width, height) * 2.5) {
             ctx.beginPath();
             ctx.arc(center.x, center.y, sR, 0, TWO_PI);
@@ -1396,54 +1921,30 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
             }
           }
 
-          // Central Data Input (left) & Output (right) handles for data loops (audio, midi, curve)
-          if (isDataLoopKind(loop.kind) && sR >= 32 && sR < Math.max(width, height) * 2.5) {
-            const handleR = Math.max(4.5, Math.min(7.5, sR * 0.095));
-            for (const port of ['in', 'out'] as const) {
-              const wp = getDataHandleWorldPosition(loop, port);
-              const sp = worldToScreen(wp.x, wp.y, cam, width, height);
-              const isPortHovered =
-                hoverDataHandleRef.current?.loopId === loop.id &&
-                hoverDataHandleRef.current?.port === port;
-              const isCompatibleDrop =
-                dragDataCableRef.current &&
-                port === 'in' &&
-                dragDataCableRef.current.fromLoopId !== loop.id &&
-                dragDataCableRef.current.dataType === loop.kind;
-              const isLivePort =
-                port === 'in' ? rt.isReceivingInput || rt.incomingPulse > 0.1 : rt.isOutputActive || rt.outgoingPulse > 0.1;
+          // SE resize-for-gain grip on loop nodes (replaces redundant central I/O handles!)
+          if ((isSelected || isHovered || isResizingThis) && sR >= 20 && sR < Math.max(width, height) * 2.5) {
+            const grip = getResizeGripScreenPos(loop, cam, width, height);
+            ctx.save();
+            ctx.beginPath();
+            ctx.arc(grip.x, grip.y, isResizingThis ? 7.5 : 6.2, 0, TWO_PI);
+            ctx.fillStyle = isResizingThis ? nodeColor : '#151b14';
+            ctx.strokeStyle = isResizingThis ? '#ffffff' : nodeColor;
+            ctx.lineWidth = 1.6;
+            ctx.fill();
+            ctx.stroke();
 
-              ctx.save();
-              if (isLivePort || isCompatibleDrop || isPortHovered) {
-                ctx.beginPath();
-                ctx.arc(sp.x, sp.y, handleR + 4.5, 0, TWO_PI);
-                ctx.fillStyle = isCompatibleDrop ? '#ffffff' : nodeColor;
-                ctx.globalAlpha = isCompatibleDrop ? 0.35 : 0.25;
-                ctx.fill();
-              }
-
-              ctx.beginPath();
-              ctx.arc(sp.x, sp.y, isPortHovered || isCompatibleDrop ? handleR + 1.2 : handleR, 0, TWO_PI);
-              ctx.fillStyle = isLivePort ? nodeColor : '#151b14';
-              ctx.strokeStyle = isCompatibleDrop || isPortHovered ? '#ffffff' : nodeColor;
-              ctx.lineWidth = isPortHovered || isCompatibleDrop ? 2 : 1.6;
-              ctx.globalAlpha = 1;
-              ctx.fill();
-              ctx.stroke();
-
-              // Crisp tiny chevron glyph indicating direction (▶ inward on left, ▶ outward on right)
-              const chev = handleR * 0.42;
-              ctx.beginPath();
-              ctx.moveTo(sp.x - chev * 0.6, sp.y - chev);
-              ctx.lineTo(sp.x + chev * 0.8, sp.y);
-              ctx.lineTo(sp.x - chev * 0.6, sp.y + chev);
-              ctx.strokeStyle = isLivePort ? '#121811' : nodeColor;
-              ctx.lineWidth = 1.4;
-              ctx.lineCap = 'round';
-              ctx.lineJoin = 'round';
-              ctx.stroke();
-              ctx.restore();
-            }
+            ctx.beginPath();
+            ctx.moveTo(grip.x - 2.4, grip.y - 2.4);
+            ctx.lineTo(grip.x + 2.4, grip.y + 2.4);
+            ctx.moveTo(grip.x + 0.2, grip.y + 2.4);
+            ctx.lineTo(grip.x + 2.4, grip.y + 2.4);
+            ctx.lineTo(grip.x + 2.4, grip.y + 0.2);
+            ctx.strokeStyle = isResizingThis ? '#101410' : nodeColor;
+            ctx.lineWidth = 1.2;
+            ctx.lineCap = 'round';
+            ctx.lineJoin = 'round';
+            ctx.stroke();
+            ctx.restore();
           }
           ctx.restore();
 
@@ -1463,7 +1964,7 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
           const lbl = labelRefs.current.get(loop.id);
           if (lbl) {
             if (sR >= 30 && sR <= Math.max(width, height) * 0.9 && center.x > -80 && center.x < width + 80 && center.y > -80 && center.y < height + 80) {
-              const yOffset = isWaitingMode ? sR * WAITING_OUTER_RAIL_FACTOR + 13 : sR + 13;
+              const yOffset = isWaitingMode ? sR * WAITING_OUTER_RAIL_FACTOR + 18 : sR + 18;
               lbl.style.display = 'flex';
               lbl.style.transform = `translate(${center.x.toFixed(1)}px, ${(center.y + yOffset).toFixed(1)}px) translate(-50%, 0)`;
             } else {
@@ -1513,27 +2014,30 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
           }
         }
 
-        // Drag data cable preview
-        if (dragDataCableRef.current) {
-          const dc = dragDataCableRef.current;
-          const dx = Math.max(40, Math.abs(dc.currentScreenX - dc.startScreenX) * 0.5);
-          const cableColor = getNodeVisualColor('continuous', dc.dataType);
-          ctx.save();
-          ctx.beginPath();
-          ctx.moveTo(dc.startScreenX, dc.startScreenY);
-          ctx.bezierCurveTo(
-            dc.startScreenX + dx,
-            dc.startScreenY,
-            dc.currentScreenX - dx,
-            dc.currentScreenY,
-            dc.currentScreenX,
-            dc.currentScreenY,
-          );
-          ctx.strokeStyle = cableColor;
-          ctx.lineWidth = 2.4;
-          ctx.setLineDash([7, 5]);
-          ctx.stroke();
-          ctx.restore();
+        // Resize gain floating readout near active node
+        if (resizeDragRef.current) {
+          const target = loopMap.get(resizeDragRef.current.loopId);
+          if (target) {
+            const grip = getResizeGripScreenPos(target, cam, width, height);
+            const pct = Math.round(target.volume * 100);
+            const badge = `Gain ${pct}%`;
+            ctx.save();
+            ctx.font = '600 10.5px "DM Mono", monospace';
+            const tw = ctx.measureText(badge).width;
+            const bx = grip.x + 14 + tw / 2;
+            const by = grip.y + 12;
+            traceRoundedRect(ctx, bx, by, tw / 2 + 7, 10, 4);
+            ctx.fillStyle = 'rgba(13, 17, 13, 0.94)';
+            ctx.strokeStyle = getNodeVisualColor(target.mode, target.kind, target.fx?.signalType);
+            ctx.lineWidth = 1.2;
+            ctx.fill();
+            ctx.stroke();
+            ctx.fillStyle = '#f2f7ec';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(badge, bx, by + 0.5);
+            ctx.restore();
+          }
         }
 
         // Selection Box (Marquee)
@@ -1683,17 +2187,29 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
         );
       })}
 
-      {/* Subtle loop labels positioned cleanly under each visible circle */}
+      {/* Subtle node labels positioned cleanly under each visible node */}
       {loops.map((loop) => {
         const isSelected = selectedLoopIds.includes(loop.id);
         const isWaitingNow = waitingLoopIds.includes(loop.id);
         const isReceivingNow = receivingInputIds.includes(loop.id);
-        const durText = formatDurationCompact(
-          getEffectiveDurationBeats(loop, bpm),
-          loop.durationMode,
-          getEffectiveDurationSeconds(loop, bpm),
-        );
-        const nodeColor = getNodeVisualColor(loop.mode, loop.kind);
+        const nonLoop = isNonLoopKind(loop.kind);
+        const nodeColor = getNodeVisualColor(loop.mode, loop.kind, loop.fx?.signalType);
+        const gainPct = Math.round(loop.volume * 100);
+        const subtitle = nonLoop
+          ? loop.kind === 'masterOut'
+            ? `${loop.masterOut?.config === 'custom' ? `${loop.masterOut.channelCount} ch` : (loop.masterOut?.config ?? 'stereo')} · ${gainPct}%`
+            : loop.kind === 'fx'
+              ? `${loop.fx?.signalType ?? 'audio'} fx · ${gainPct}%`
+              : `${loop.hardwareInput?.liveEnabled ? 'live' : 'standby'} · ${gainPct}%`
+          : isReceivingNow
+            ? 'input beam'
+            : isWaitingNow
+              ? 'waiting'
+              : `${getNodeKindLabel(loop.kind, loop.mode, loop)} · ${formatDurationCompact(
+                  getEffectiveDurationBeats(loop, bpm),
+                  loop.durationMode,
+                  getEffectiveDurationSeconds(loop, bpm),
+                )}`;
         return (
           <div
             key={`lbl-${loop.id}`}
@@ -1712,13 +2228,7 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
               }}
             >
               {loop.name}
-              <span className="ml-1.5 opacity-60">
-                {isReceivingNow
-                  ? 'passthrough'
-                  : isWaitingNow
-                    ? 'waiting'
-                    : `${getNodeKindLabel(loop.kind, loop.mode)} · ${durText}`}
-              </span>
+              <span className="ml-1.5 opacity-60">{subtitle}</span>
             </span>
           </div>
         );
@@ -1757,22 +2267,25 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
         <div
           data-canvas-ui="true"
           data-testid="canvas-context-menu"
-          className="absolute z-50 w-52 bg-[#171d17] border border-[#374433] rounded-xl shadow-2xl py-1.5 text-xs text-[#e5ebe0]"
+          className="absolute z-50 w-56 bg-[#171d17] border border-[#374433] rounded-xl shadow-2xl py-1.5 text-xs text-[#e5ebe0] max-h-[82vh] overflow-y-auto"
           style={{
-            top: `${Math.max(8, Math.min(contextMenu.y, sizeRef.current.height - 260))}px`,
-            left: `${Math.max(8, Math.min(contextMenu.x, sizeRef.current.width - 220))}px`,
+            top: `${Math.max(8, Math.min(contextMenu.y, sizeRef.current.height - 420))}px`,
+            left: `${Math.max(8, Math.min(contextMenu.x, sizeRef.current.width - 230))}px`,
           }}
           onClick={(e) => e.stopPropagation()}
         >
           {contextMenu.type === 'canvas' ? (
             <>
+              <div className="px-3 pt-1 pb-1 font-mono text-[9.5px] tracking-[0.08em] text-[#7c8a76]">
+                Loop nodes
+              </div>
               <button
                 type="button"
                 onClick={() => {
                   onSpawnRootRef.current(contextMenu.worldX, contextMenu.worldY, 'continuous', 'empty');
                   setContextMenu(null);
                 }}
-                className="w-full flex items-center gap-2 px-3 py-2 hover:bg-[#212b1e] text-[#dce6d3] transition-colors cursor-pointer"
+                className="w-full flex items-center gap-2 px-3 py-1.5 hover:bg-[#212b1e] text-[#dce6d3] transition-colors cursor-pointer"
               >
                 <Circle className="w-3.5 h-3.5 text-[#8f9e88]" />
                 Empty loop
@@ -1783,7 +2296,7 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
                   onSpawnRootRef.current(contextMenu.worldX, contextMenu.worldY, 'continuous', 'trigger');
                   setContextMenu(null);
                 }}
-                className="w-full flex items-center gap-2 px-3 py-2 hover:bg-[#212b1e] text-[#d6e2cc] transition-colors cursor-pointer"
+                className="w-full flex items-center gap-2 px-3 py-1.5 hover:bg-[#212b1e] text-[#d6e2cc] transition-colors cursor-pointer"
               >
                 <Plus className="w-3.5 h-3.5 text-[#b7ef70]" />
                 Trigger loop
@@ -1794,7 +2307,7 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
                   onSpawnRootRef.current(contextMenu.worldX, contextMenu.worldY, 'waiting', 'empty');
                   setContextMenu(null);
                 }}
-                className="w-full flex items-center gap-2 px-3 py-2 hover:bg-[#2b2416] text-[#f0d998] transition-colors cursor-pointer"
+                className="w-full flex items-center gap-2 px-3 py-1.5 hover:bg-[#2b2416] text-[#f0d998] transition-colors cursor-pointer"
               >
                 <Hourglass className="w-3.5 h-3.5 text-[#f0c96d]" />
                 Waiting loop
@@ -1805,7 +2318,7 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
                   onSpawnRootRef.current(contextMenu.worldX, contextMenu.worldY, 'continuous', 'audio');
                   setContextMenu(null);
                 }}
-                className="w-full flex items-center gap-2 px-3 py-2 hover:bg-[#192c31] text-[#b9e6f0] transition-colors cursor-pointer"
+                className="w-full flex items-center gap-2 px-3 py-1.5 hover:bg-[#192c31] text-[#b9e6f0] transition-colors cursor-pointer"
               >
                 <AudioWaveform className="w-3.5 h-3.5 text-[#7bd3e8]" />
                 Audio loop
@@ -1816,7 +2329,7 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
                   onSpawnRootRef.current(contextMenu.worldX, contextMenu.worldY, 'continuous', 'midi');
                   setContextMenu(null);
                 }}
-                className="w-full flex items-center gap-2 px-3 py-2 hover:bg-[#281f34] text-[#dfd0f5] transition-colors cursor-pointer"
+                className="w-full flex items-center gap-2 px-3 py-1.5 hover:bg-[#281f34] text-[#dfd0f5] transition-colors cursor-pointer"
               >
                 <Music className="w-3.5 h-3.5 text-[#c9a6f7]" />
                 MIDI loop
@@ -1827,19 +2340,128 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
                   onSpawnRootRef.current(contextMenu.worldX, contextMenu.worldY, 'continuous', 'curve');
                   setContextMenu(null);
                 }}
-                className="w-full flex items-center gap-2 px-3 py-2 hover:bg-[#332318] text-[#f6cba7] transition-colors cursor-pointer"
+                className="w-full flex items-center gap-2 px-3 py-1.5 hover:bg-[#332318] text-[#f6cba7] transition-colors cursor-pointer"
               >
                 <Spline className="w-3.5 h-3.5 text-[#f2a66d]" />
                 Curve loop
               </button>
-              <div className="my-1 border-t border-[#252f23]" />
+
+              <div className="my-1.5 border-t border-[#252f23]" />
+              <div className="px-3 pb-1 font-mono text-[9.5px] tracking-[0.08em] text-[#7c8a76]">
+                Non-loop nodes
+              </div>
+              <button
+                type="button"
+                data-testid="ctx-add-master-out"
+                onClick={() => {
+                  onSpawnNonLoopRef.current('masterOut', contextMenu.worldX, contextMenu.worldY);
+                  setContextMenu(null);
+                }}
+                className="w-full flex items-center gap-2 px-3 py-1.5 hover:bg-[#2c2116] text-[#f7d3a8] transition-colors cursor-pointer"
+              >
+                <Speaker className="w-3.5 h-3.5 text-[#ef9a47]" />
+                Master Out
+              </button>
+              <button
+                type="button"
+                data-testid="ctx-add-audio-in"
+                onClick={() => {
+                  onSpawnNonLoopRef.current('audioInput', contextMenu.worldX, contextMenu.worldY);
+                  setContextMenu(null);
+                }}
+                className="w-full flex items-center gap-2 px-3 py-1.5 hover:bg-[#172a27] text-[#b4ece0] transition-colors cursor-pointer"
+              >
+                <Mic className="w-3.5 h-3.5 text-[#58d1b5]" />
+                Hardware Audio In
+              </button>
+              <button
+                type="button"
+                data-testid="ctx-add-midi-in"
+                onClick={() => {
+                  onSpawnNonLoopRef.current('midiInput', contextMenu.worldX, contextMenu.worldY);
+                  setContextMenu(null);
+                }}
+                className="w-full flex items-center gap-2 px-3 py-1.5 hover:bg-[#241e33] text-[#d9c8fc] transition-colors cursor-pointer"
+              >
+                <Keyboard className="w-3.5 h-3.5 text-[#b08ef7]" />
+                Hardware MIDI In
+              </button>
+              <button
+                type="button"
+                data-testid="ctx-add-fx-reverb"
+                onClick={() => {
+                  onSpawnNonLoopRef.current('fx', contextMenu.worldX, contextMenu.worldY, { fxType: 'reverb' });
+                  setContextMenu(null);
+                }}
+                className="w-full flex items-center gap-2 px-3 py-1.5 hover:bg-[#2c2516] text-[#fae2aa] transition-colors cursor-pointer"
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5 text-[#f2c15c]" />
+                FX · Reverb
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onSpawnNonLoopRef.current('fx', contextMenu.worldX, contextMenu.worldY, { fxType: 'delay' });
+                  setContextMenu(null);
+                }}
+                className="w-full flex items-center gap-2 px-3 py-1.5 hover:bg-[#2c2516] text-[#fae2aa] transition-colors cursor-pointer"
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5 text-[#f2c15c]" />
+                FX · Delay
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onSpawnNonLoopRef.current('fx', contextMenu.worldX, contextMenu.worldY, { fxType: 'filter' });
+                  setContextMenu(null);
+                }}
+                className="w-full flex items-center gap-2 px-3 py-1.5 hover:bg-[#2c2516] text-[#fae2aa] transition-colors cursor-pointer"
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5 text-[#f2c15c]" />
+                FX · Filter
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onSpawnNonLoopRef.current('fx', contextMenu.worldX, contextMenu.worldY, { fxType: 'distortion' });
+                  setContextMenu(null);
+                }}
+                className="w-full flex items-center gap-2 px-3 py-1.5 hover:bg-[#2c2516] text-[#fae2aa] transition-colors cursor-pointer"
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5 text-[#f2c15c]" />
+                FX · Drive
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onSpawnNonLoopRef.current('fx', contextMenu.worldX, contextMenu.worldY, { fxType: 'midiEcho' });
+                  setContextMenu(null);
+                }}
+                className="w-full flex items-center gap-2 px-3 py-1.5 hover:bg-[#281f34] text-[#e5cbfc] transition-colors cursor-pointer"
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5 text-[#c084fc]" />
+                FX · MIDI Echo
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onSpawnNonLoopRef.current('fx', contextMenu.worldX, contextMenu.worldY, { fxType: 'midiTranspose' });
+                  setContextMenu(null);
+                }}
+                className="w-full flex items-center gap-2 px-3 py-1.5 hover:bg-[#281f34] text-[#e5cbfc] transition-colors cursor-pointer"
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5 text-[#c084fc]" />
+                FX · Transpose
+              </button>
+
+              <div className="my-1.5 border-t border-[#252f23]" />
               <button
                 type="button"
                 onClick={() => {
                   handleFitAll();
                   setContextMenu(null);
                 }}
-                className="w-full flex items-center gap-2 px-3 py-2 hover:bg-[#212b1e] text-[#d6e2cc] transition-colors cursor-pointer"
+                className="w-full flex items-center gap-2 px-3 py-1.5 hover:bg-[#212b1e] text-[#d6e2cc] transition-colors cursor-pointer"
               >
                 <RotateCcw className="w-3.5 h-3.5 text-[#9fb196]" />
                 Fit all
@@ -1859,103 +2481,120 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
                     cameraTargetRef.current = cameraToFocusLoop(contextNode, width, height);
                     setContextMenu(null);
                   }}
-                  className="w-full flex items-center gap-2 px-3 py-2 hover:bg-[#212b1e] text-[#d6e2cc] transition-colors cursor-pointer"
+                  className="w-full flex items-center gap-2 px-3 py-1.5 hover:bg-[#212b1e] text-[#d6e2cc] transition-colors cursor-pointer"
                 >
                   <Crosshair className="w-3.5 h-3.5 text-[#b7ef70]" />
                   Zoom in
                 </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    onToggleLoopMode(contextNode.id);
-                    setContextMenu(null);
-                  }}
-                  className="w-full flex items-center gap-2 px-3 py-2 hover:bg-[#212b1e] text-[#d6e2cc] transition-colors cursor-pointer"
-                >
-                  {contextNode.mode === 'waiting' ? (
-                    <>
-                      <Repeat className="w-3.5 h-3.5 text-[#b7ef70]" />
-                      Non-waiting
-                    </>
-                  ) : (
-                    <>
+                {(contextNode.kind === 'audioInput' || contextNode.kind === 'midiInput') && onToggleHardwareLiveRef.current && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onToggleHardwareLiveRef.current?.(contextNode.id);
+                      setContextMenu(null);
+                    }}
+                    className="w-full flex items-center gap-2 px-3 py-1.5 hover:bg-[#1b2b27] text-[#c7f2e7] transition-colors cursor-pointer"
+                  >
+                    <Mic className="w-3.5 h-3.5 text-[#58d1b5]" />
+                    {contextNode.hardwareInput?.liveEnabled ? 'Stop live beam' : 'Arm live beam'}
+                  </button>
+                )}
+                {!isNonLoopKind(contextNode.kind) && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onToggleLoopMode(contextNode.id);
+                        setContextMenu(null);
+                      }}
+                      className="w-full flex items-center gap-2 px-3 py-1.5 hover:bg-[#212b1e] text-[#d6e2cc] transition-colors cursor-pointer"
+                    >
+                      {contextNode.mode === 'waiting' ? (
+                        <>
+                          <Repeat className="w-3.5 h-3.5 text-[#b7ef70]" />
+                          Non-waiting
+                        </>
+                      ) : (
+                        <>
+                          <Hourglass className="w-3.5 h-3.5 text-[#f0c96d]" />
+                          Waiting
+                        </>
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const wp = getPointWorldPosition(contextNode, 0);
+                        onSpawnRef.current(contextNode.id, 0, wp.x + contextNode.radius * 0.9, wp.y - contextNode.radius * 0.85, 'continuous', 'empty');
+                        setContextMenu(null);
+                      }}
+                      className="w-full flex items-center gap-2 px-3 py-1.5 hover:bg-[#212b1e] text-[#dce6d3] transition-colors cursor-pointer"
+                    >
+                      <Circle className="w-3.5 h-3.5 text-[#8f9e88]" />
+                      Add empty
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const wp = getPointWorldPosition(contextNode, 0);
+                        onSpawnRef.current(contextNode.id, 0, wp.x + contextNode.radius * 0.9, wp.y - contextNode.radius * 0.85, 'continuous', 'trigger');
+                        setContextMenu(null);
+                      }}
+                      className="w-full flex items-center gap-2 px-3 py-1.5 hover:bg-[#212b1e] text-[#d6e2cc] transition-colors cursor-pointer"
+                    >
+                      <GitBranch className="w-3.5 h-3.5 text-[#b7ef70]" />
+                      Add trigger
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const wp = getPointWorldPosition(contextNode, 0);
+                        onSpawnRef.current(contextNode.id, 0, wp.x + contextNode.radius * 1.1, wp.y + contextNode.radius * 0.8, 'waiting', 'empty');
+                        setContextMenu(null);
+                      }}
+                      className="w-full flex items-center gap-2 px-3 py-1.5 hover:bg-[#2b2416] text-[#f0d998] transition-colors cursor-pointer"
+                    >
                       <Hourglass className="w-3.5 h-3.5 text-[#f0c96d]" />
-                      Waiting
-                    </>
-                  )}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    const wp = getPointWorldPosition(contextNode, 0);
-                    onSpawnRef.current(contextNode.id, 0, wp.x + contextNode.radius * 0.9, wp.y - contextNode.radius * 0.85, 'continuous', 'empty');
-                    setContextMenu(null);
-                  }}
-                  className="w-full flex items-center gap-2 px-3 py-2 hover:bg-[#212b1e] text-[#dce6d3] transition-colors cursor-pointer"
-                >
-                  <Circle className="w-3.5 h-3.5 text-[#8f9e88]" />
-                  Add empty
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    const wp = getPointWorldPosition(contextNode, 0);
-                    onSpawnRef.current(contextNode.id, 0, wp.x + contextNode.radius * 0.9, wp.y - contextNode.radius * 0.85, 'continuous', 'trigger');
-                    setContextMenu(null);
-                  }}
-                  className="w-full flex items-center gap-2 px-3 py-2 hover:bg-[#212b1e] text-[#d6e2cc] transition-colors cursor-pointer"
-                >
-                  <GitBranch className="w-3.5 h-3.5 text-[#b7ef70]" />
-                  Add trigger
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    const wp = getPointWorldPosition(contextNode, 0);
-                    onSpawnRef.current(contextNode.id, 0, wp.x + contextNode.radius * 1.1, wp.y + contextNode.radius * 0.8, 'waiting', 'empty');
-                    setContextMenu(null);
-                  }}
-                  className="w-full flex items-center gap-2 px-3 py-2 hover:bg-[#2b2416] text-[#f0d998] transition-colors cursor-pointer"
-                >
-                  <Hourglass className="w-3.5 h-3.5 text-[#f0c96d]" />
-                  Add waiting
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    const wp = getPointWorldPosition(contextNode, 0);
-                    onSpawnRef.current(contextNode.id, 0, wp.x + contextNode.radius * 1.1, wp.y - contextNode.radius * 0.3, 'continuous', 'audio');
-                    setContextMenu(null);
-                  }}
-                  className="w-full flex items-center gap-2 px-3 py-2 hover:bg-[#192c31] text-[#b9e6f0] transition-colors cursor-pointer"
-                >
-                  <AudioWaveform className="w-3.5 h-3.5 text-[#7bd3e8]" />
-                  Add audio
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    const wp = getPointWorldPosition(contextNode, 0);
-                    onSpawnRef.current(contextNode.id, 0, wp.x + contextNode.radius * 1.1, wp.y + contextNode.radius * 0.3, 'continuous', 'midi');
-                    setContextMenu(null);
-                  }}
-                  className="w-full flex items-center gap-2 px-3 py-2 hover:bg-[#281f34] text-[#dfd0f5] transition-colors cursor-pointer"
-                >
-                  <Music className="w-3.5 h-3.5 text-[#c9a6f7]" />
-                  Add MIDI
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    const wp = getPointWorldPosition(contextNode, 0);
-                    onSpawnRef.current(contextNode.id, 0, wp.x + contextNode.radius * 1.1, wp.y + contextNode.radius * 0.65, 'continuous', 'curve');
-                    setContextMenu(null);
-                  }}
-                  className="w-full flex items-center gap-2 px-3 py-2 hover:bg-[#332318] text-[#f6cba7] transition-colors cursor-pointer"
-                >
-                  <Spline className="w-3.5 h-3.5 text-[#f2a66d]" />
-                  Add curve
-                </button>
+                      Add waiting
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const wp = getPointWorldPosition(contextNode, 0);
+                        onSpawnRef.current(contextNode.id, 0, wp.x + contextNode.radius * 1.1, wp.y - contextNode.radius * 0.3, 'continuous', 'audio');
+                        setContextMenu(null);
+                      }}
+                      className="w-full flex items-center gap-2 px-3 py-1.5 hover:bg-[#192c31] text-[#b9e6f0] transition-colors cursor-pointer"
+                    >
+                      <AudioWaveform className="w-3.5 h-3.5 text-[#7bd3e8]" />
+                      Add audio
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const wp = getPointWorldPosition(contextNode, 0);
+                        onSpawnRef.current(contextNode.id, 0, wp.x + contextNode.radius * 1.1, wp.y + contextNode.radius * 0.3, 'continuous', 'midi');
+                        setContextMenu(null);
+                      }}
+                      className="w-full flex items-center gap-2 px-3 py-1.5 hover:bg-[#281f34] text-[#dfd0f5] transition-colors cursor-pointer"
+                    >
+                      <Music className="w-3.5 h-3.5 text-[#c9a6f7]" />
+                      Add MIDI
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const wp = getPointWorldPosition(contextNode, 0);
+                        onSpawnRef.current(contextNode.id, 0, wp.x + contextNode.radius * 1.1, wp.y + contextNode.radius * 0.65, 'continuous', 'curve');
+                        setContextMenu(null);
+                      }}
+                      className="w-full flex items-center gap-2 px-3 py-1.5 hover:bg-[#332318] text-[#f6cba7] transition-colors cursor-pointer"
+                    >
+                      <Spline className="w-3.5 h-3.5 text-[#f2a66d]" />
+                      Add curve
+                    </button>
+                  </>
+                )}
                 {canDeleteContextNode && (
                   <>
                     <div className="my-1 border-t border-[#252f23]" />
@@ -1965,7 +2604,7 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
                         onDeleteRef.current(contextNode.id);
                         setContextMenu(null);
                       }}
-                      className="w-full flex items-center gap-2 px-3 py-2 hover:bg-[#2c1e1a] text-[#f2a291] transition-colors cursor-pointer"
+                      className="w-full flex items-center gap-2 px-3 py-1.5 hover:bg-[#2c1e1a] text-[#f2a291] transition-colors cursor-pointer"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
                       Delete
