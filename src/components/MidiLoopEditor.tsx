@@ -40,7 +40,7 @@ export const MidiLoopEditor: React.FC<MidiLoopEditorProps> = React.memo(({
   bpm,
   onUpdateLoop,
 }) => {
-  const { bindHover } = useHoverLabelActions();
+  const { bindHover, setLabel } = useHoverLabelActions();
   const fileInputRef = useRef<HTMLInputElement>(null);
   const playheadRef = useRef<HTMLDivElement>(null);
 
@@ -67,20 +67,54 @@ export const MidiLoopEditor: React.FC<MidiLoopEditorProps> = React.memo(({
     });
   };
 
-  // Live 60fps GPU-composited playhead bar across piano roll (zero layout reflow)
+  // Zero-reflow 60fps GPU-composited playhead bar across piano roll.
+  // Caches container width via ResizeObserver (eliminates 60fps clientWidth layout thrash)
+  // and backs off to low-CPU idle polling when stopped or tab-hidden.
   useEffect(() => {
     let raf = 0;
+    let idleTimer: ReturnType<typeof setTimeout> | null = null;
+    let stopped = false;
     let wasVisible = false;
     let lastPx = -1;
+    let cachedW = playheadRef.current?.parentElement?.clientWidth || 270;
+
+    const container = playheadRef.current?.parentElement ?? null;
+    let ro: ResizeObserver | null = null;
+    if (container && typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver((entries) => {
+        const w = entries[0]?.contentRect?.width;
+        if (typeof w === 'number' && w > 0) cachedW = w;
+      });
+      ro.observe(container);
+    }
+
+    const scheduleNext = (active: boolean) => {
+      if (stopped) return;
+      if (typeof document !== 'undefined' && document.hidden) {
+        idleTimer = setTimeout(() => {
+          idleTimer = null;
+          raf = requestAnimationFrame(tick);
+        }, 250);
+      } else if (active) {
+        raf = requestAnimationFrame(tick);
+      } else {
+        idleTimer = setTimeout(() => {
+          idleTimer = null;
+          raf = requestAnimationFrame(tick);
+        }, 120);
+      }
+    };
+
     const tick = () => {
+      if (stopped) return;
+      let active = false;
       const el = playheadRef.current;
       if (el) {
         const rt = transportEngine.getRuntime(loop.id);
-        const active = rt.isRootPlaying || rt.isTriggeredRunning || rt.isAuditioning;
+        active = rt.isRootPlaying || rt.isTriggeredRunning || rt.isAuditioning;
         if (active) {
           const phase = rt.isAuditioning ? rt.auditionPhase : rt.phase;
-          const containerW = el.parentElement?.clientWidth || 270;
-          const px = Math.round(phase * containerW * 2) / 2;
+          const px = Math.round(phase * cachedW * 2) / 2;
           if (!wasVisible) {
             el.style.opacity = '1';
             wasVisible = true;
@@ -95,10 +129,15 @@ export const MidiLoopEditor: React.FC<MidiLoopEditorProps> = React.memo(({
           lastPx = -1;
         }
       }
-      raf = requestAnimationFrame(tick);
+      scheduleNext(active);
     };
     raf = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(raf);
+    return () => {
+      stopped = true;
+      cancelAnimationFrame(raf);
+      if (idleTimer !== null) clearTimeout(idleTimer);
+      ro?.disconnect();
+    };
   }, [loop.id]);
 
   const stepBeats = Math.max(0.0625, midi.lengthBeats / GRID_STEPS);
@@ -301,7 +340,37 @@ export const MidiLoopEditor: React.FC<MidiLoopEditorProps> = React.memo(({
         </div>
 
         <div className="relative rounded-lg overflow-hidden border border-[#2f2938] bg-[#121016]">
-          <div className="grid" style={{ gridTemplateColumns: `repeat(${GRID_STEPS}, minmax(0, 1fr))` }}>
+          <div
+            className="grid"
+            style={{ gridTemplateColumns: `repeat(${GRID_STEPS}, minmax(0, 1fr))` }}
+            onClick={(e) => {
+              const btn = (e.target as HTMLElement).closest('button[data-pitch]');
+              if (!btn) return;
+              const p = Number(btn.getAttribute('data-pitch'));
+              const s = Number(btn.getAttribute('data-step'));
+              if (Number.isFinite(p) && Number.isFinite(s)) toggleNoteCell(p, s);
+            }}
+            onMouseOver={(e) => {
+              const btn = (e.target as HTMLElement).closest('button[data-pitch]');
+              if (!btn) return;
+              const p = Number(btn.getAttribute('data-pitch'));
+              const s = Number(btn.getAttribute('data-step'));
+              if (Number.isFinite(p) && Number.isFinite(s)) {
+                setLabel(`${midiPitchToName(p)} · step ${s + 1}`);
+              }
+            }}
+            onMouseLeave={() => setLabel(null)}
+            onFocus={(e) => {
+              const btn = (e.target as HTMLElement).closest('button[data-pitch]');
+              if (!btn) return;
+              const p = Number(btn.getAttribute('data-pitch'));
+              const s = Number(btn.getAttribute('data-step'));
+              if (Number.isFinite(p) && Number.isFinite(s)) {
+                setLabel(`${midiPitchToName(p)} · step ${s + 1}`);
+              }
+            }}
+            onBlur={() => setLabel(null)}
+          >
             {pitches.map((pitch) =>
               STEP_INDICES.map((stepIdx) => {
                 const hasNote = activeNoteCells.has(pitch * 32 + stepIdx);
@@ -311,11 +380,11 @@ export const MidiLoopEditor: React.FC<MidiLoopEditorProps> = React.memo(({
                   <button
                     key={`${pitch}-${stepIdx}`}
                     type="button"
+                    data-pitch={pitch}
+                    data-step={stepIdx}
                     data-testid={`midi-cell-${pitch}-${stepIdx}`}
                     aria-label={`${midiPitchToName(pitch)} step ${stepIdx + 1} ${hasNote ? 'on' : 'off'}`}
                     aria-pressed={hasNote}
-                    onClick={() => toggleNoteCell(pitch, stepIdx)}
-                    {...bindHover(`${midiPitchToName(pitch)} · step ${stepIdx + 1}`)}
                     className={`h-3 border-r border-b cursor-pointer transition-colors ${
                       isBeatStart ? 'border-l border-l-[#3d3449]' : ''
                     } border-[#1e1a24] ${
