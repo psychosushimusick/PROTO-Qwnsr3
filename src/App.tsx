@@ -1941,6 +1941,7 @@ function QwnsrApp() {
               canvasId={activeCanvas.id}
               bpm={activeCanvas.bpm}
               loops={activeCanvas.loops}
+              triggerConnections={activeCanvas.triggerConnections ?? []}
               selectedLoopIds={selectedLoopIds}
               playingRootIds={playingRootIds}
               auditioningIds={auditioningIds}
@@ -1957,6 +1958,7 @@ function QwnsrApp() {
               onToggleAudition={handleToggleAudition}
               onTogglePoint={handleTogglePoint}
               onSpawnChildLoop={handleSpawnChildLoop}
+              onAddTriggerConnection={handleAddTriggerConnection}
               onSpawnRootLoopAtCoords={handleSpawnRootLoopAtCoords}
               onSpawnNonLoopAtCoords={handleSpawnNonLoopAtCoords}
               onResizeNode={handleResizeNode}
@@ -1992,8 +1994,10 @@ function QwnsrApp() {
                     onTogglePoint={handleTogglePoint}
                     onAddChild={handleAddChildByButton}
                     onDuplicateNode={(id) => handleDuplicateNodes([id])}
-                    onPunchInRecord={handlePunchInRecord}
                     onFocusLoop={handleFocusLoop}
+                    triggerConnections={activeCanvas.triggerConnections ?? []}
+                    onRemoveTriggerConnection={handleRemoveTriggerConnection}
+                    onOpenAssetBrowser={(id) => setAssetBrowserLoopId(id)}
                     onDeleteBranch={handleRequestDeleteBranch}
                     onToggleRootPlay={handleToggleRootPlay}
                     onToggleAudition={handleToggleAudition}
@@ -2169,6 +2173,21 @@ function QwnsrApp() {
       />
 
       <HardwareIoPanel open={hardwareIoOpen} onClose={() => setHardwareIoOpen(false)} />
+
+      {activeCanvas && assetBrowserLoopId && (() => {
+        const target = activeCanvas.loops.find((l) => l.id === assetBrowserLoopId);
+        if (!target || (target.kind !== 'audio' && target.kind !== 'midi' && target.kind !== 'curve')) return null;
+        return (
+          <AssetLibraryModal
+            isOpen={true}
+            folderName={activeCanvas.folderName}
+            targetLoopName={target.name}
+            targetKind={target.kind}
+            onClose={() => setAssetBrowserLoopId(null)}
+            onSelectAsset={handleSelectAssetFromBrowser}
+          />
+        );
+      })()}
 
       {activeCanvas && (
         <LibrariesPanel
