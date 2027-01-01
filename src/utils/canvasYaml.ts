@@ -1,3 +1,4 @@
+import { canConnectSignalNodes } from './proximityMath';
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml';
 import type {
   AudioLoopData,
@@ -17,8 +18,11 @@ import type {
   MidiNoteEvent,
   MidiWaveType,
   SceneSnapshot,
+  NodeIoChannels,
+  SignalToTriggerData,
   StudioCanvas,
   TimeSignature,
+  TriggerConnection,
 } from '../types/loop';
 import {
   clampDivisions,
@@ -113,6 +117,8 @@ export interface YamlLoopNode {
     param1: number;
     param2: number;
   };
+  ioChannels?: 'mono' | 'stereo';
+  signalToTrigger?: import('../types/loop').SignalToTriggerData;
   children?: YamlLoopNode[];
 }
 
@@ -132,6 +138,7 @@ export interface YamlCanvasFile {
   midiMappings?: MidiMapping[];
   loops: YamlLoopNode[];
   dataConnections?: DataConnection[];
+  triggerConnections?: TriggerConnection[];
 }
 
 function buildTreeNode(loop: LoopNode, childrenMap: Map<string, LoopNode[]>): YamlLoopNode {
@@ -244,6 +251,14 @@ function buildTreeNode(loop: LoopNode, childrenMap: Map<string, LoopNode[]>): Ya
     };
   }
 
+  if (loop.ioChannels === 'mono' || loop.ioChannels === 'stereo') {
+    node.ioChannels = loop.ioChannels;
+  }
+
+  if (loop.kind === 'signalToTrigger' && loop.signalToTrigger) {
+    node.signalToTrigger = { ...loop.signalToTrigger };
+  }
+
   const children = childrenMap.get(loop.id) ?? [];
   if (children.length > 0) {
     node.children = children
@@ -275,9 +290,34 @@ export function canvasToYamlObject(canvas: StudioCanvas): YamlCanvasFile {
     }
   }
 
-  const validConnections = (canvas.dataConnections ?? []).filter(
-    (conn) => validIds.has(conn.fromLoopId) && validIds.has(conn.toLoopId) && conn.fromLoopId !== conn.toLoopId,
-  );
+  const nodeById = new Map<string, LoopNode>(canvas.loops.map((l) => [l.id, l]));
+  const validConnections = (canvas.dataConnections ?? []).filter((conn) => {
+    if (!validIds.has(conn.fromLoopId) || !validIds.has(conn.toLoopId) || conn.fromLoopId === conn.toLoopId) {
+      return false;
+    }
+    const src = nodeById.get(conn.fromLoopId);
+    const dst = nodeById.get(conn.toLoopId);
+    return Boolean(src && dst && canConnectSignalNodes(src, dst).allowed);
+  });
+
+  const validTriggerConnections = (canvas.triggerConnections ?? []).filter((conn) => {
+    if (!validIds.has(conn.fromLoopId) || !validIds.has(conn.toLoopId) || conn.fromLoopId === conn.toLoopId) {
+      return false;
+    }
+    const src = nodeById.get(conn.fromLoopId);
+    const dst = nodeById.get(conn.toLoopId);
+    if (!src || !dst) return false;
+    if (
+      dst.kind === 'masterOut' ||
+      dst.kind === 'audioInput' ||
+      dst.kind === 'midiInput' ||
+      dst.kind === 'fx' ||
+      dst.kind === 'signalToTrigger'
+    ) {
+      return false;
+    }
+    return true;
+  });
 
   return {
     schema: 'qwnsr/1',
@@ -290,7 +330,7 @@ export function canvasToYamlObject(canvas: StudioCanvas): YamlCanvasFile {
     ...(typeof canvas.swing === 'number' && canvas.swing > 0 ? { swing: clampSwing(canvas.swing) } : {}),
     ...(canvas.launchQuantization ? { launchQuantization: normalizeLaunchQuantization(canvas.launchQuantization) } : {}),
     ...(typeof canvas.crossfader === 'number' && Math.abs(canvas.crossfader - 0.5) > 0.001
-      ? { crossfader: clampCrossfader(canvas.crossfader) }
+      ? { crossfader: Math.round(clampCrossfader(canvas.crossfader) * 10000) / 10000 }
       : {}),
     ...(canvas.metronome
       ? {
@@ -306,6 +346,7 @@ export function canvasToYamlObject(canvas: StudioCanvas): YamlCanvasFile {
     ...(Array.isArray(canvas.midiMappings) && canvas.midiMappings.length > 0 ? { midiMappings: canvas.midiMappings } : {}),
     loops: roots.map((r) => buildTreeNode(r, childrenMap)),
     ...(validConnections.length > 0 ? { dataConnections: validConnections } : {}),
+    ...(validTriggerConnections.length > 0 ? { triggerConnections: validTriggerConnections } : {}),
   };
 }
 
