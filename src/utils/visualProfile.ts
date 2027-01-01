@@ -1,48 +1,63 @@
 /**
- * Low-memory / low-profile visual performance mode for legacy & 2 GB RAM tablets.
+ * Lossless Low-Memory Profile for Proto Quencer 3 (target: < 300 MB total RAM).
  *
- * Keeps the exact same UI layout, colors, visuals, and effects while trimming
- * expensive GPU compositor layers, offscreen blur surfaces, wide shadows,
- * unnecessary transitions, and high-DPR backing stores.
+ * Preserves 100% IDENTICAL visual fidelity: every blur, glow, shadow, flare,
+ * animation, transition, and crisp DPR stays completely untouched.
  *
- * Automatically enables 'eco' mode on low-memory devices (deviceMemory <= 3)
- * or prefers-reduced-motion environments unless the user explicitly overrides it.
+ * Memory savings come purely from strict byte-bounded LRU caches, immediate
+ * GPU backing-store release on eviction (width=0, height=0), and automatic
+ * background cache trimming when a tab is hidden or under memory pressure.
  */
 import { useSyncExternalStore } from 'react';
 
-export type VisualProfile = 'full' | 'eco';
+export type VisualProfile = 'full' | 'low-ram';
 
 export interface VisualCacheBudget {
+  /** Hard cap on cached offscreen glow stamps */
   maxGlowStamps: number;
+  /** Hard RGBA byte cap on cached offscreen glow stamps */
+  maxGlowBytes: number;
+  /** Always 1.0 to guarantee 100% identical visual quality */
   glowStampScale: number;
+  /** Hard cap on cached Path2D rings */
   maxRingPaths: number;
+  /** Hard cap on cached hover handler closures */
   maxHoverEntries: number;
-  maxDpr: number;
+  /** Hard RGBA byte cap on StaticLayerCache offscreen bitmaps */
+  maxStaticLayerBytes: number;
+  /** Target total app memory ceiling in MB */
+  targetTotalMemoryMb: number;
 }
 
-const STORAGE_KEY = 'protoquencer.visualProfile';
+const STORAGE_KEY = 'protoquencer.memoryProfile';
+const MB = 1024 * 1024;
 
 const FULL_BUDGET: VisualCacheBudget = Object.freeze({
-  maxGlowStamps: 160,
+  maxGlowStamps: 128,
+  maxGlowBytes: 12 * MB,
   glowStampScale: 1,
-  maxRingPaths: 256,
-  maxHoverEntries: 512,
-  maxDpr: 2,
+  maxRingPaths: 192,
+  maxHoverEntries: 256,
+  maxStaticLayerBytes: 24 * MB,
+  targetTotalMemoryMb: 300,
 });
 
-const ECO_BUDGET: VisualCacheBudget = Object.freeze({
-  maxGlowStamps: 32,
-  glowStampScale: 0.5,
+const LOW_RAM_BUDGET: VisualCacheBudget = Object.freeze({
+  maxGlowStamps: 48,
+  maxGlowBytes: 4 * MB,
+  glowStampScale: 1,
   maxRingPaths: 64,
   maxHoverEntries: 96,
-  maxDpr: 1,
+  maxStaticLayerBytes: 10 * MB,
+  targetTotalMemoryMb: 300,
 });
 
 let currentProfile: VisualProfile = 'full';
 let initialized = false;
 const listeners = new Set<() => void>();
+const trimCallbacks = new Set<() => void>();
 
-function detectDevicePrefersEco(): boolean {
+function detectDevicePrefersLowRam(): boolean {
   if (typeof navigator !== 'undefined') {
     const nav = navigator as Navigator & { deviceMemory?: number };
     if (typeof nav.deviceMemory === 'number' && nav.deviceMemory <= 3) {
@@ -55,17 +70,8 @@ function detectDevicePrefersEco(): boolean {
           return true;
         }
       } catch {
-        // Ignore matchMedia errors in restricted environments
+        // Ignore matchMedia errors
       }
-    }
-  }
-  if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
-    try {
-      if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
-        return true;
-      }
-    } catch {
-      // Ignore matchMedia errors
     }
   }
   return false;
@@ -77,7 +83,7 @@ function readStoredProfile(): VisualProfile | null {
   }
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
-    return raw === 'eco' || raw === 'full' ? raw : null;
+    return raw === 'low-ram' || raw === 'full' ? raw : null;
   } catch {
     return null;
   }
@@ -94,15 +100,6 @@ function writeStoredProfile(profile: VisualProfile): void {
   }
 }
 
-function applyDomAttribute(profile: VisualProfile): void {
-  if (typeof document === 'undefined' || !document.documentElement) return;
-  if (profile === 'eco') {
-    document.documentElement.setAttribute('data-visual-mode', 'eco');
-  } else {
-    document.documentElement.removeAttribute('data-visual-mode');
-  }
-}
-
 function notifyListeners(): void {
   listeners.forEach((listener) => {
     try {
@@ -113,11 +110,40 @@ function notifyListeners(): void {
   });
 }
 
+export function registerCacheTrimmer(trimmer: () => void): () => void {
+  trimCallbacks.add(trimmer);
+  return () => {
+    trimCallbacks.delete(trimmer);
+  };
+}
+
+export function runCacheTrimmers(): void {
+  trimCallbacks.forEach((trim) => {
+    try {
+      trim();
+    } catch {
+      // Isolate trimmer errors
+    }
+  });
+}
+
 export function initVisualProfile(): VisualProfile {
   if (initialized) return currentProfile;
   initialized = true;
-  currentProfile = readStoredProfile() ?? (detectDevicePrefersEco() ? 'eco' : 'full');
-  applyDomAttribute(currentProfile);
+  currentProfile = readStoredProfile() ?? (detectDevicePrefersLowRam() ? 'low-ram' : 'full');
+
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') {
+        runCacheTrimmers();
+      }
+    });
+  }
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('pagehide', () => {
+      runCacheTrimmers();
+    });
+  }
   return currentProfile;
 }
 
@@ -128,25 +154,25 @@ export function getVisualProfile(): VisualProfile {
   return currentProfile;
 }
 
-export function isEcoMode(): boolean {
-  return getVisualProfile() === 'eco';
+export function isLowRamMode(): boolean {
+  return getVisualProfile() === 'low-ram';
 }
 
 export function setVisualProfile(profile: VisualProfile, persist = true): void {
   initialized = true;
   const changed = currentProfile !== profile;
   currentProfile = profile;
-  applyDomAttribute(profile);
   if (persist) {
     writeStoredProfile(profile);
   }
+  runCacheTrimmers();
   if (changed) {
     notifyListeners();
   }
 }
 
 export function toggleVisualProfile(): VisualProfile {
-  const next: VisualProfile = getVisualProfile() === 'eco' ? 'full' : 'eco';
+  const next: VisualProfile = getVisualProfile() === 'low-ram' ? 'full' : 'low-ram';
   setVisualProfile(next, true);
   return next;
 }
@@ -159,24 +185,24 @@ export function subscribeVisualProfile(listener: () => void): () => void {
 }
 
 export function getVisualCacheBudget(): VisualCacheBudget {
-  return isEcoMode() ? ECO_BUDGET : FULL_BUDGET;
+  return isLowRamMode() ? LOW_RAM_BUDGET : FULL_BUDGET;
 }
 
 /**
- * Returns the clamped devicePixelRatio for canvas backing stores.
- * In Eco mode this caps at 1.0, reducing canvas VRAM usage by ~75% on 2x tablets.
+ * Returns a snapshot of current browser JS heap usage when exposed (Chromium).
  */
-export function getEffectiveDpr(maxFullDpr = 2): number {
-  const raw = typeof window !== 'undefined' && typeof window.devicePixelRatio === 'number'
-    ? window.devicePixelRatio
-    : 1;
-  const clamped = Math.max(1, Number.isFinite(raw) ? raw : 1);
-  const cap = isEcoMode() ? ECO_BUDGET.maxDpr : Math.min(maxFullDpr, FULL_BUDGET.maxDpr);
-  return Math.min(clamped, cap);
+export function getJsHeapUsageMb(): number | null {
+  if (typeof performance === 'undefined') return null;
+  const perf = performance as Performance & {
+    memory?: { usedJSHeapSize?: number };
+  };
+  const used = perf.memory?.usedJSHeapSize;
+  if (typeof used !== 'number' || !Number.isFinite(used)) return null;
+  return Math.round((used / MB) * 10) / 10;
 }
 
 /**
- * Zero-provider React hook subscribed to the active visual profile.
+ * Zero-provider React hook subscribed to the active lossless memory profile.
  */
 export function useVisualProfile(): VisualProfile {
   return useSyncExternalStore(
