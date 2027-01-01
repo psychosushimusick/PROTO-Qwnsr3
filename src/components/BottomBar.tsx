@@ -9,7 +9,39 @@ import {
   computeTapTempo,
   formatBarBeatSub,
 } from '../utils/dawMath';
-import { useHoverLabel } from './HoverLabelContext';
+import { useHoverLabelActions, useHoverLabelValue } from './HoverLabelContext';
+
+const HoverLabelReadout: React.FC = React.memo(() => {
+  const label = useHoverLabelValue();
+  const [displayedLabel, setDisplayedLabel] = useState<string>('');
+  const [visible, setVisible] = useState<boolean>(false);
+
+  useEffect(() => {
+    if (label && label.trim().length > 0) {
+      setDisplayedLabel(label);
+      setVisible(true);
+    } else {
+      setVisible(false);
+    }
+  }, [label]);
+
+  return (
+    <div
+      className="flex items-center justify-center min-w-[140px] max-w-[38vw] px-2 pointer-events-none select-none"
+      aria-live="polite"
+    >
+      <span
+        data-testid="bottom-hover-label"
+        className={`font-mono text-xs tracking-[0.04em] text-[#e6efe0] whitespace-nowrap truncate transition-opacity duration-200 ease-out ${
+          visible ? 'opacity-100' : 'opacity-0'
+        }`}
+      >
+        {displayedLabel}
+      </span>
+    </div>
+  );
+});
+HoverLabelReadout.displayName = 'HoverLabelReadout';
 
 interface BottomBarProps {
   mode: 'lobby' | 'canvas';
@@ -40,7 +72,7 @@ function formatSavedClock(ts: number): string {
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`;
 }
 
-export const BottomBar: React.FC<BottomBarProps> = ({
+export const BottomBar: React.FC<BottomBarProps> = React.memo(({
   mode,
   workspaceName,
   canvasCount = 0,
@@ -61,9 +93,7 @@ export const BottomBar: React.FC<BottomBarProps> = ({
   onToggleMetronome,
   onChangeVolume,
 }) => {
-  const { label, bindHover } = useHoverLabel();
-  const [displayedLabel, setDisplayedLabel] = useState<string>('');
-  const [visible, setVisible] = useState<boolean>(false);
+  const { bindHover } = useHoverLabelActions();
   const [bpmDraft, setBpmDraft] = useState<string>(String(bpm));
   const [bpmFocused, setBpmFocused] = useState(false);
   const tapTimesRef = useRef<number[]>([]);
@@ -73,16 +103,6 @@ export const BottomBar: React.FC<BottomBarProps> = ({
       setBpmDraft(String(bpm));
     }
   }, [bpm, bpmFocused]);
-
-  // Smooth fade-in and fade-out while retaining last text during fade-out
-  useEffect(() => {
-    if (label && label.trim().length > 0) {
-      setDisplayedLabel(label);
-      setVisible(true);
-    } else {
-      setVisible(false);
-    }
-  }, [label]);
 
   const commitBpmDraft = (raw: string) => {
     const parsed = Number(raw);
@@ -198,20 +218,8 @@ export const BottomBar: React.FC<BottomBarProps> = ({
         )}
       </div>
 
-      {/* Center zone: Fading hover label */}
-      <div
-        className="flex items-center justify-center min-w-[140px] max-w-[38vw] px-2 pointer-events-none select-none"
-        aria-live="polite"
-      >
-        <span
-          data-testid="bottom-hover-label"
-          className={`font-mono text-xs tracking-[0.04em] text-[#e6efe0] whitespace-nowrap truncate transition-opacity duration-200 ease-out ${
-            visible ? 'opacity-100' : 'opacity-0'
-          }`}
-        >
-          {displayedLabel}
-        </span>
-      </div>
+      {/* Center zone: Isolated fading hover label (never re-renders BottomBar) */}
+      <HoverLabelReadout />
 
       {/* Right zone */}
       <div className="flex items-center justify-end gap-2 min-w-0">
@@ -349,4 +357,5 @@ export const BottomBar: React.FC<BottomBarProps> = ({
       </div>
     </footer>
   );
-};
+});
+BottomBar.displayName = 'BottomBar';

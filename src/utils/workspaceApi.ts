@@ -1,4 +1,4 @@
-import type { StudioCanvas } from '../types/loop';
+import type { LoopNode, PerformanceScene, StudioCanvas, TimeSignature } from '../types/loop';
 import type { CurveClipFile, HardwareIoState, LibraryClipEntry } from '../types/hardware';
 import { bytesToBase64 } from './midiCodec';
 
@@ -176,4 +176,133 @@ export async function saveHardwareIoConfig(state: HardwareIoState): Promise<void
     body: JSON.stringify({ state }),
   });
   if (!res.ok) throw new Error('Failed to save hardware I/O settings');
+}
+
+// ── High-Performance GraphQL Client API ───────────────────────────────────────
+
+export interface GraphQLClientResponse<T = Record<string, unknown>> {
+  data?: T;
+  errors?: Array<{ message: string; path?: string[] }>;
+  extensions?: { elapsedMs: number; cachedAst: boolean };
+}
+
+export interface ServerCacheStats {
+  workspaceName: string | null;
+  cachedCanvases: number;
+  cachedAssets: number;
+  assetCacheBytes: number;
+  assetCacheMaxBytes: number;
+  hits: number;
+  misses: number;
+  writes: number;
+  hitRate: number;
+}
+
+export async function graphqlQuery<T = Record<string, unknown>>(
+  query: string,
+  variables?: Record<string, unknown>,
+  operationName?: string,
+): Promise<T> {
+  const res = await fetch('/graphql', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ query, variables, operationName }),
+  });
+  if (!res.ok) throw new Error(`GraphQL HTTP ${res.status}`);
+  const payload = (await res.json()) as GraphQLClientResponse<T>;
+  if (payload.errors?.length) {
+    throw new Error(payload.errors.map((e) => e.message).join('; '));
+  }
+  return payload.data as T;
+}
+
+export async function graphqlBatch<T extends unknown[] = Record<string, unknown>[]>(
+  operations: Array<{ query: string; variables?: Record<string, unknown>; operationName?: string }>,
+): Promise<GraphQLClientResponse<T[number]>[]> {
+  const res = await fetch('/graphql', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(operations),
+  });
+  if (!res.ok) throw new Error(`GraphQL batch HTTP ${res.status}`);
+  return res.json() as Promise<GraphQLClientResponse<T[number]>[]>;
+}
+
+export async function gqlUpdateCanvasSettings(
+  folderName: string,
+  settings: {
+    name?: string;
+    bpm?: number;
+    timeSignature?: TimeSignature;
+    swing?: number;
+    masterVolume?: number;
+    crossfader?: number;
+  },
+): Promise<StudioCanvas> {
+  const data = await graphqlQuery<{ updateCanvasSettings: StudioCanvas }>(
+    `mutation UpdateSettings($folderName: String!, $name: String, $bpm: Float, $timeSignature: String, $swing: Float, $masterVolume: Float, $crossfader: Float) {
+      updateCanvasSettings(folderName: $folderName, name: $name, bpm: $bpm, timeSignature: $timeSignature, swing: $swing, masterVolume: $masterVolume, crossfader: $crossfader) {
+        id folderName name bpm timeSignature swing masterVolume crossfader updatedAt
+      }
+    }`,
+    { folderName, ...settings },
+  );
+  return data.updateCanvasSettings;
+}
+
+export async function gqlUpdateNodesBatch(
+  folderName: string,
+  patches: Array<Partial<LoopNode> & { id: string }>,
+): Promise<LoopNode[]> {
+  const data = await graphqlQuery<{ updateNodesBatch: LoopNode[] }>(
+    `mutation UpdateNodesBatch($folderName: String!, $patches: [JSON!]!) {
+      updateNodesBatch(folderName: $folderName, patches: $patches)
+    }`,
+    { folderName, patches },
+  );
+  return data.updateNodesBatch;
+}
+
+export async function gqlToggleStep(
+  folderName: string,
+  nodeId: string,
+  stepIndex: number,
+  active?: boolean,
+): Promise<LoopNode> {
+  const data = await graphqlQuery<{ toggleStep: LoopNode }>(
+    `mutation ToggleStep($folderName: String!, $nodeId: String!, $stepIndex: Int!, $active: Boolean) {
+      toggleStep(folderName: $folderName, nodeId: $nodeId, stepIndex: $stepIndex, active: $active) {
+        id activePoints numPoints
+      }
+    }`,
+    { folderName, nodeId, stepIndex, active },
+  );
+  return data.toggleStep;
+}
+
+export async function gqlCaptureScene(folderName: string, name: string, color?: string): Promise<PerformanceScene> {
+  const data = await graphqlQuery<{ captureScene: PerformanceScene }>(
+    `mutation CaptureScene($folderName: String!, $name: String!, $color: String) {
+      captureScene(folderName: $folderName, name: $name, color: $color)
+    }`,
+    { folderName, name, color },
+  );
+  return data.captureScene;
+}
+
+export async function gqlApplyScene(folderName: string, sceneId: string): Promise<StudioCanvas> {
+  const data = await graphqlQuery<{ applyScene: StudioCanvas }>(
+    `mutation ApplyScene($folderName: String!, $sceneId: String!) {
+      applyScene(folderName: $folderName, sceneId: $sceneId)
+    }`,
+    { folderName, sceneId },
+  );
+  return data.applyScene;
+}
+
+export async function gqlGetCacheStats(): Promise<ServerCacheStats> {
+  const data = await graphqlQuery<{ cacheStats: ServerCacheStats }>(
+    `{ cacheStats { workspaceName cachedCanvases cachedAssets assetCacheBytes assetCacheMaxBytes hits misses writes hitRate } }`,
+  );
+  return data.cacheStats;
 }

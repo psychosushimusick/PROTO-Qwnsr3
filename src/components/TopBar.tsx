@@ -10,7 +10,7 @@ import {
   Gauge,
   HelpCircle,
 } from 'lucide-react';
-import { useHoverLabel } from './HoverLabelContext';
+import { useHoverLabelActions } from './HoverLabelContext';
 
 interface TopBarProps {
   canvasName: string;
@@ -45,7 +45,7 @@ function formatSavedTime(ts: number): string {
   return `${hh}:${mm}:${ss}`;
 }
 
-export const TopBar: React.FC<TopBarProps> = ({
+export const TopBar: React.FC<TopBarProps> = React.memo(({
   canvasName,
   folderName,
   onRenameCanvas,
@@ -69,7 +69,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   autoInspectorOnNodeClick,
   onToggleAutoInspector,
 }) => {
-  const { bindHover } = useHoverLabel();
+  const { bindHover } = useHoverLabelActions();
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(canvasName);
 
@@ -269,4 +269,5 @@ export const TopBar: React.FC<TopBarProps> = ({
       </div>
     </header>
   );
-};
+});
+TopBar.displayName = 'TopBar';

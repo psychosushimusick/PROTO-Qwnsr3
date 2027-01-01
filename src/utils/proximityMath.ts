@@ -28,6 +28,33 @@ export const MASTER_OUT_DEFAULT_RADIUS = 84;
 export const RADIUS_MIN_FACTOR = 0.45;
 export const RADIUS_MAX_FACTOR = 1.65;
 
+// Numeric signal encoding for hot inner loops (0 = none, 1 = audio, 2 = midi, 3 = curve)
+const SIG_NONE = 0;
+const SIG_AUDIO = 1;
+const SIG_MIDI = 2;
+const SIG_CURVE = 3;
+const SIG_NAMES: readonly (DataSignalType | null)[] = [null, 'audio', 'midi', 'curve'];
+
+// Memoization cache for identical node-array references + range parameters
+interface BeamCacheEntry {
+  maxEdgeDist: number;
+  fullEdgeDist: number;
+  beams: ProximityBeam[];
+}
+const beamArrayCache = new WeakMap<LoopNode[], BeamCacheEntry>();
+
+function round2(n: number): number {
+  return Math.round(n * 100) * 0.01;
+}
+
+function round3(n: number): number {
+  return Math.round(n * 1000) * 0.001;
+}
+
+function round4(n: number): number {
+  return Math.round(n * 10000) * 0.0001;
+}
+
 export function isNonLoopKind(kind: LoopKind): kind is NonLoopKind {
   return kind === 'masterOut' || kind === 'audioInput' || kind === 'midiInput' || kind === 'fx';
 }
@@ -36,44 +63,45 @@ export function getNodeCategory(kind: LoopKind): NodeCategory {
   return isNonLoopKind(kind) ? 'non-loop' : 'loop';
 }
 
-export function getNodeInputSignal(node: Pick<LoopNode, 'kind' | 'fx'>): DataSignalType | null {
+function getInputSignalCode(node: Pick<LoopNode, 'kind' | 'fx'>): number {
   switch (node.kind) {
     case 'audio':
     case 'masterOut':
-      return 'audio';
+      return SIG_AUDIO;
     case 'midi':
-      return 'midi';
+      return SIG_MIDI;
     case 'curve':
-      return 'curve';
+      return SIG_CURVE;
     case 'fx':
-      return node.fx?.signalType === 'midi' ? 'midi' : 'audio';
-    case 'audioInput':
-    case 'midiInput':
-    case 'empty':
-    case 'trigger':
+      return node.fx?.signalType === 'midi' ? SIG_MIDI : SIG_AUDIO;
     default:
-      return null;
+      return SIG_NONE;
   }
 }
 
-export function getNodeOutputSignal(node: Pick<LoopNode, 'kind' | 'fx'>): DataSignalType | null {
+function getOutputSignalCode(node: Pick<LoopNode, 'kind' | 'fx'>): number {
   switch (node.kind) {
     case 'audio':
     case 'audioInput':
-      return 'audio';
+      return SIG_AUDIO;
     case 'midi':
     case 'midiInput':
-      return 'midi';
+      return SIG_MIDI;
     case 'curve':
-      return 'curve';
+      return SIG_CURVE;
     case 'fx':
-      return node.fx?.signalType === 'midi' ? 'midi' : 'audio';
-    case 'masterOut':
-    case 'empty':
-    case 'trigger':
+      return node.fx?.signalType === 'midi' ? SIG_MIDI : SIG_AUDIO;
     default:
-      return null;
+      return SIG_NONE;
   }
+}
+
+export function getNodeInputSignal(node: Pick<LoopNode, 'kind' | 'fx'>): DataSignalType | null {
+  return SIG_NAMES[getInputSignalCode(node)];
+}
+
+export function getNodeOutputSignal(node: Pick<LoopNode, 'kind' | 'fx'>): DataSignalType | null {
+  return SIG_NAMES[getOutputSignalCode(node)];
 }
 
 /**
@@ -99,17 +127,13 @@ export function getNodeSignalRank(node: Pick<LoopNode, 'kind'>): number {
 
 /**
  * Determines if `src` can emit a proximity beam directly into `dst`.
- * Rules:
- * - No self-connections
- * - Signal types must match (audio->audio, midi->midi, curve->curve)
- * - Strictly respects signal rank (input -> loop -> fx -> masterOut, plus input -> fx/masterOut, loop -> masterOut)
- * - For same-rank pairs (loop -> loop, fx -> fx), flows strictly left-to-right (ties broken by id) to avoid cycles
  */
 export function canProximityBeam(src: LoopNode, dst: LoopNode): DataSignalType | null {
   if (src.id === dst.id) return null;
-  const outSig = getNodeOutputSignal(src);
-  const inSig = getNodeInputSignal(dst);
-  if (!outSig || !inSig || outSig !== inSig) return null;
+  const outCode = getOutputSignalCode(src);
+  if (outCode === SIG_NONE) return null;
+  const inCode = getInputSignalCode(dst);
+  if (outCode !== inCode) return null;
 
   const srcRank = getNodeSignalRank(src);
   const dstRank = getNodeSignalRank(dst);
@@ -120,70 +144,160 @@ export function canProximityBeam(src: LoopNode, dst: LoopNode): DataSignalType |
     if (src.x === dst.x && src.id >= dst.id) return null;
   }
 
-  return outSig;
+  return SIG_NAMES[outCode];
 }
 
 export function clamp01(value: number): number {
-  if (!Number.isFinite(value)) return 0;
-  return Math.max(0, Math.min(1, value));
+  if (!Number.isFinite(value) || value <= 0) return 0;
+  return value >= 1 ? 1 : value;
 }
 
 export function computeEdgeDistance(
   a: Pick<LoopNode, 'x' | 'y' | 'radius'>,
   b: Pick<LoopNode, 'x' | 'y' | 'radius'>,
 ): number {
-  return Math.max(0, Math.hypot(b.x - a.x, b.y - a.y) - a.radius - b.radius);
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const d = Math.sqrt(dx * dx + dy * dy) - a.radius - b.radius;
+  return d > 0 ? d : 0;
 }
 
 /**
  * Computes all active proximity beams between compatible nodes.
- * A node automatically beams to ALL nearby compatible nodes (fan-out),
- * and a single FX or Master Out node receives ALL nearby compatible beams (mixing/fan-in).
- * Distance sets both connection state (beyond maxEdgeDist => disconnected) and intensity (0..1),
- * reaching 100% cleanly within `fullEdgeDist` so nodes never need to touch or stick.
+ * Uses precomputed flat typed arrays, squared-distance early rejection,
+ * uniform spatial hashing for large graphs (N >= 16), zero-string rounding,
+ * and WeakMap memoization for identical node array references.
  */
 export function computeProximityBeams(
   nodes: LoopNode[],
   maxEdgeDist: number = PROXIMITY_MAX_EDGE_DIST,
   fullEdgeDist: number = PROXIMITY_FULL_EDGE_DIST,
 ): ProximityBeam[] {
-  if (nodes.length <= 1) return [];
-  const safeRange = Math.max(10, maxEdgeDist);
-  const safeFull = Math.min(safeRange * 0.6, Math.max(0, fullEdgeDist));
-  const falloffSpan = Math.max(1, safeRange - safeFull);
+  const n = nodes.length;
+  if (n <= 1) return [];
+
+  const cached = beamArrayCache.get(nodes);
+  if (cached && cached.maxEdgeDist === maxEdgeDist && cached.fullEdgeDist === fullEdgeDist) {
+    return cached.beams;
+  }
+
+  const safeRange = maxEdgeDist > 10 ? maxEdgeDist : 10;
+  const safeFull = Math.min(safeRange * 0.6, fullEdgeDist > 0 ? fullEdgeDist : 0);
+  const invFalloffSpan = 1 / Math.max(1, safeRange - safeFull);
+
+  // Precompute flat per-node arrays once in O(N)
+  const xs = new Float64Array(n);
+  const ys = new Float64Array(n);
+  const rs = new Float64Array(n);
+  const vols = new Float64Array(n);
+  const outSigs = new Uint8Array(n);
+  const inSigs = new Uint8Array(n);
+  const ranks = new Uint8Array(n);
+  let maxRadius = 0;
+
+  for (let i = 0; i < n; i++) {
+    const node = nodes[i];
+    xs[i] = node.x;
+    ys[i] = node.y;
+    const r = node.radius;
+    rs[i] = r;
+    if (r > maxRadius) maxRadius = r;
+    vols[i] = clamp01(node.volume);
+    outSigs[i] = getOutputSignalCode(node);
+    inSigs[i] = getInputSignalCode(node);
+    ranks[i] = getNodeSignalRank(node);
+  }
+
   const beams: ProximityBeam[] = [];
 
-  for (let i = 0; i < nodes.length; i++) {
-    const src = nodes[i];
-    if (!getNodeOutputSignal(src)) continue;
+  const evaluatePair = (i: number, j: number) => {
+    const outCode = outSigs[i];
+    if (outCode !== inSigs[j]) return;
+    const srcRank = ranks[i];
+    const dstRank = ranks[j];
+    if (srcRank > dstRank) return;
+    if (srcRank === dstRank) {
+      if (xs[i] > xs[j]) return;
+      if (xs[i] === xs[j] && nodes[i].id >= nodes[j].id) return;
+    }
 
-    for (let j = 0; j < nodes.length; j++) {
-      if (i === j) continue;
-      const dst = nodes[j];
-      const dataType = canProximityBeam(src, dst);
-      if (!dataType) continue;
+    const dx = xs[j] - xs[i];
+    const dy = ys[j] - ys[i];
+    const sumR = rs[i] + rs[j];
+    const maxCenterDist = safeRange + sumR;
+    const distSq = dx * dx + dy * dy;
+    if (distSq >= maxCenterDist * maxCenterDist) return;
 
-      const distance = computeEdgeDistance(src, dst);
-      if (distance >= safeRange) continue;
+    const rawDist = Math.sqrt(distSq) - sumR;
+    const distance = rawDist > 0 ? rawDist : 0;
+    if (distance >= safeRange) return;
 
-      const proximity =
-        distance <= safeFull ? 1 : clamp01(1 - (distance - safeFull) / falloffSpan);
-      const srcGain = clamp01(src.volume);
-      const effectiveGain = clamp01(srcGain * proximity);
+    const proximity =
+      distance <= safeFull ? 1 : clamp01(1 - (distance - safeFull) * invFalloffSpan);
+    const effectiveGain = clamp01(vols[i] * proximity);
+    const srcId = nodes[i].id;
+    const dstId = nodes[j].id;
 
-      beams.push({
-        id: `beam:${src.id}->${dst.id}`,
-        fromId: src.id,
-        toId: dst.id,
-        dataType,
-        distance: Number(distance.toFixed(2)),
-        maxRange: safeRange,
-        proximity: Number(proximity.toFixed(4)),
-        effectiveGain: Number(effectiveGain.toFixed(4)),
-      });
+    beams.push({
+      id: `beam:${srcId}->${dstId}`,
+      fromId: srcId,
+      toId: dstId,
+      dataType: SIG_NAMES[outCode] as DataSignalType,
+      distance: round2(distance),
+      maxRange: safeRange,
+      proximity: round4(proximity),
+      effectiveGain: round4(effectiveGain),
+    });
+  };
+
+  if (n < 16) {
+    // Fast direct loop with squared-distance early-out (no spatial grid overhead for small canvases)
+    for (let i = 0; i < n; i++) {
+      if (outSigs[i] === SIG_NONE) continue;
+      for (let j = 0; j < n; j++) {
+        if (i === j) continue;
+        evaluatePair(i, j);
+      }
+    }
+  } else {
+    // Uniform spatial grid for O(N) average-case beam resolution on large canvases
+    const cellSize = Math.max(64, safeRange + maxRadius * 2);
+    const invCell = 1 / cellSize;
+    const grid = new Map<number, number[]>();
+
+    const hashCell = (cx: number, cy: number): number => ((cx + 32768) << 16) ^ (cy + 32768);
+
+    for (let j = 0; j < n; j++) {
+      if (inSigs[j] === SIG_NONE) continue;
+      const cx = Math.floor(xs[j] * invCell);
+      const cy = Math.floor(ys[j] * invCell);
+      const key = hashCell(cx, cy);
+      let bucket = grid.get(key);
+      if (!bucket) {
+        bucket = [];
+        grid.set(key, bucket);
+      }
+      bucket.push(j);
+    }
+
+    for (let i = 0; i < n; i++) {
+      if (outSigs[i] === SIG_NONE) continue;
+      const cx = Math.floor(xs[i] * invCell);
+      const cy = Math.floor(ys[i] * invCell);
+      for (let ox = -1; ox <= 1; ox++) {
+        for (let oy = -1; oy <= 1; oy++) {
+          const bucket = grid.get(hashCell(cx + ox, cy + oy));
+          if (!bucket) continue;
+          for (let b = 0; b < bucket.length; b++) {
+            const j = bucket[b];
+            if (i !== j) evaluatePair(i, j);
+          }
+        }
+      }
     }
   }
 
+  beamArrayCache.set(nodes, { maxEdgeDist, fullEdgeDist, beams });
   return beams;
 }
 
@@ -195,7 +309,7 @@ export function getNodeReferenceRadius(node: Pick<LoopNode, 'kind' | 'radius' | 
   }
   if (node.kind === 'masterOut') return MASTER_OUT_DEFAULT_RADIUS;
   if (isNonLoopKind(node.kind)) return NON_LOOP_DEFAULT_RADIUS;
-  return Math.max(12, node.radius);
+  return node.radius > 12 ? node.radius : 12;
 }
 
 export function getNodeRadiusBounds(node: Pick<LoopNode, 'kind' | 'radius' | 'refRadius'>): {
@@ -204,21 +318,23 @@ export function getNodeRadiusBounds(node: Pick<LoopNode, 'kind' | 'radius' | 're
   ref: number;
 } {
   const ref = getNodeReferenceRadius(node);
+  const rawMin = round2(ref * RADIUS_MIN_FACTOR);
   return {
-    min: Math.max(4, Number((ref * RADIUS_MIN_FACTOR).toFixed(2))),
-    max: Number((ref * RADIUS_MAX_FACTOR).toFixed(2)),
+    min: rawMin > 4 ? rawMin : 4,
+    max: round2(ref * RADIUS_MAX_FACTOR),
     ref,
   };
 }
 
 export function radiusToGain(radius: number, bounds: { min: number; max: number }): number {
-  const span = Math.max(1e-6, bounds.max - bounds.min);
-  return Number(clamp01((radius - bounds.min) / span).toFixed(3));
+  const span = bounds.max - bounds.min;
+  const safeSpan = span > 1e-6 ? span : 1e-6;
+  return round3(clamp01((radius - bounds.min) / safeSpan));
 }
 
 export function gainToRadius(gain: number, bounds: { min: number; max: number }): number {
   const g = clamp01(gain);
-  return Number((bounds.min + g * (bounds.max - bounds.min)).toFixed(2));
+  return round2(bounds.min + g * (bounds.max - bounds.min));
 }
 
 /** Applies a resize gesture to a node, updating both its visual radius and its output gain (volume). */
@@ -227,7 +343,7 @@ export function applyNodeResize(
   rawRadius: number,
 ): { radius: number; volume: number; refRadius: number } {
   const bounds = getNodeRadiusBounds(node);
-  const clampedRadius = Number(Math.max(bounds.min, Math.min(bounds.max, rawRadius)).toFixed(2));
+  const clampedRadius = round2(Math.max(bounds.min, Math.min(bounds.max, rawRadius)));
   const volume = radiusToGain(clampedRadius, bounds);
   return {
     radius: clampedRadius,
@@ -272,55 +388,59 @@ export interface SpeakerPosition {
   y: number;
 }
 
+const STATIC_SPEAKER_POSITIONS: Record<Exclude<SpeakerConfig, 'custom'>, SpeakerPosition[]> = {
+  mono: [{ label: 'C', x: 0, y: -0.5 }],
+  stereo: [
+    { label: 'L', x: -0.62, y: -0.35 },
+    { label: 'R', x: 0.62, y: -0.35 },
+  ],
+  quad: [
+    { label: 'FL', x: -0.62, y: -0.58 },
+    { label: 'FR', x: 0.62, y: -0.58 },
+    { label: 'RL', x: -0.62, y: 0.58 },
+    { label: 'RR', x: 0.62, y: 0.58 },
+  ],
+  '5.1': [
+    { label: 'L', x: -0.66, y: -0.52 },
+    { label: 'C', x: 0, y: -0.74 },
+    { label: 'R', x: 0.66, y: -0.52 },
+    { label: 'LFE', x: 0, y: -0.1 },
+    { label: 'LS', x: -0.72, y: 0.54 },
+    { label: 'RS', x: 0.72, y: 0.54 },
+  ],
+  '7.1': [
+    { label: 'L', x: -0.62, y: -0.62 },
+    { label: 'C', x: 0, y: -0.78 },
+    { label: 'R', x: 0.62, y: -0.62 },
+    { label: 'LFE', x: 0, y: -0.12 },
+    { label: 'LS', x: -0.82, y: 0.04 },
+    { label: 'RS', x: 0.82, y: 0.04 },
+    { label: 'LB', x: -0.56, y: 0.68 },
+    { label: 'RB', x: 0.56, y: 0.68 },
+  ],
+};
+
+const customSpeakerCache = new Map<number, SpeakerPosition[]>();
+
 export function getSpeakerPositions(config: SpeakerConfig, channelCount: number): SpeakerPosition[] {
-  switch (config) {
-    case 'mono':
-      return [{ label: 'C', x: 0, y: -0.5 }];
-    case 'stereo':
-      return [
-        { label: 'L', x: -0.62, y: -0.35 },
-        { label: 'R', x: 0.62, y: -0.35 },
-      ];
-    case 'quad':
-      return [
-        { label: 'FL', x: -0.62, y: -0.58 },
-        { label: 'FR', x: 0.62, y: -0.58 },
-        { label: 'RL', x: -0.62, y: 0.58 },
-        { label: 'RR', x: 0.62, y: 0.58 },
-      ];
-    case '5.1':
-      return [
-        { label: 'L', x: -0.66, y: -0.52 },
-        { label: 'C', x: 0, y: -0.74 },
-        { label: 'R', x: 0.66, y: -0.52 },
-        { label: 'LFE', x: 0, y: -0.1 },
-        { label: 'LS', x: -0.72, y: 0.54 },
-        { label: 'RS', x: 0.72, y: 0.54 },
-      ];
-    case '7.1':
-      return [
-        { label: 'L', x: -0.62, y: -0.62 },
-        { label: 'C', x: 0, y: -0.78 },
-        { label: 'R', x: 0.62, y: -0.62 },
-        { label: 'LFE', x: 0, y: -0.12 },
-        { label: 'LS', x: -0.82, y: 0.04 },
-        { label: 'RS', x: 0.82, y: 0.04 },
-        { label: 'LB', x: -0.56, y: 0.68 },
-        { label: 'RB', x: 0.56, y: 0.68 },
-      ];
-    case 'custom':
-    default: {
-      const count = Math.max(1, Math.min(16, Math.round(channelCount || 2)));
-      return Array.from({ length: count }, (_, i) => {
-        const ang = (i / count) * Math.PI * 2 - Math.PI / 2;
-        return {
-          label: `${i + 1}`,
-          x: Math.cos(ang) * 0.7,
-          y: Math.sin(ang) * 0.7,
-        };
-      });
-    }
+  if (config !== 'custom') {
+    const preset = STATIC_SPEAKER_POSITIONS[config];
+    if (preset) return preset;
   }
+  const count = Math.max(1, Math.min(16, Math.round(channelCount || 2)));
+  let cached = customSpeakerCache.get(count);
+  if (!cached) {
+    cached = Array.from({ length: count }, (_, i) => {
+      const ang = (i / count) * Math.PI * 2 - Math.PI / 2;
+      return {
+        label: `${i + 1}`,
+        x: Math.cos(ang) * 0.7,
+        y: Math.sin(ang) * 0.7,
+      };
+    });
+    customSpeakerCache.set(count, cached);
+  }
+  return cached;
 }
 
 // --- Default factories for non-loop node data ---

@@ -7,7 +7,7 @@ import {
   getPointWorldPosition,
   getRootLoops,
 } from '../utils/loopMath';
-import { useHoverLabel } from './HoverLabelContext';
+import { useHoverLabelActions } from './HoverLabelContext';
 import { BottomBar } from './BottomBar';
 
 interface CanvasLobbyProps {
@@ -31,7 +31,7 @@ function formatEditedTime(ts: number): string {
   return `${hh}:${mm}:${ss}`;
 }
 
-function CanvasPreviewSvg({ canvas }: { canvas: StudioCanvas }) {
+const CanvasPreviewSvg: React.FC<{ canvas: StudioCanvas }> = React.memo(({ canvas }) => {
   const loops = canvas.loops;
   if (loops.length === 0) {
     return (
@@ -127,9 +127,10 @@ function CanvasPreviewSvg({ canvas }: { canvas: StudioCanvas }) {
       </svg>
     </div>
   );
-}
+});
+CanvasPreviewSvg.displayName = 'CanvasPreviewSvg';
 
-export const CanvasLobby: React.FC<CanvasLobbyProps> = ({
+export const CanvasLobby: React.FC<CanvasLobbyProps> = React.memo(({
   workspaceName,
   canvases,
   lastSavedAt = null,
@@ -140,7 +141,7 @@ export const CanvasLobby: React.FC<CanvasLobbyProps> = ({
   onDeleteCanvas,
   onOpenWorkspace,
 }) => {
-  const { bindHover } = useHoverLabel();
+  const { bindHover } = useHoverLabelActions();
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
   const [confirmDeleteFolder, setConfirmDeleteFolder] = useState<string | null>(null);
@@ -215,9 +216,15 @@ export const CanvasLobby: React.FC<CanvasLobbyProps> = ({
         >
           {canvases.map((canvas) => {
             const rootCount = getRootLoops(canvas.loops).length;
-            const audioCount = canvas.loops.filter((l) => l.kind === 'audio').length;
-            const midiCount = canvas.loops.filter((l) => l.kind === 'midi').length;
-            const curveCount = canvas.loops.filter((l) => l.kind === 'curve').length;
+            let audioCount = 0;
+            let midiCount = 0;
+            let curveCount = 0;
+            for (let i = 0; i < canvas.loops.length; i++) {
+              const kind = canvas.loops[i].kind;
+              if (kind === 'audio') audioCount++;
+              else if (kind === 'midi') midiCount++;
+              else if (kind === 'curve') curveCount++;
+            }
             const isRenaming = renamingId === canvas.id;
             const isConfirmingDelete = confirmDeleteFolder === canvas.folderName;
             return (
@@ -418,4 +425,5 @@ export const CanvasLobby: React.FC<CanvasLobbyProps> = ({
       />
     </div>
   );
-};
+});
+CanvasLobby.displayName = 'CanvasLobby';

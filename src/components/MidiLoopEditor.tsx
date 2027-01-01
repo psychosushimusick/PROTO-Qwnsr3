@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Upload,
   Save,
@@ -19,7 +19,7 @@ import { uploadCanvasAssetBytes } from '../utils/workspaceApi';
 import { transportEngine } from '../engine/transportEngine';
 import { synthEngine } from '../audio/synthEngine';
 import { beatsToSeconds } from '../utils/loopMath';
-import { useHoverLabel } from './HoverLabelContext';
+import { useHoverLabelActions } from './HoverLabelContext';
 
 interface MidiLoopEditorProps {
   folderName: string;
@@ -31,14 +31,16 @@ interface MidiLoopEditorProps {
 const WAVE_OPTIONS: MidiWaveType[] = ['sine', 'triangle', 'sawtooth', 'square'];
 const GRID_STEPS = 16;
 const VISIBLE_ROWS = 12;
+const STEP_INDICES = Array.from({ length: GRID_STEPS }, (_, i) => i);
+const SHARP_PITCH_CLASSES = new Set([1, 3, 6, 8, 10]);
 
-export const MidiLoopEditor: React.FC<MidiLoopEditorProps> = ({
+export const MidiLoopEditor: React.FC<MidiLoopEditorProps> = React.memo(({
   folderName,
   loop,
   bpm,
   onUpdateLoop,
 }) => {
-  const { bindHover } = useHoverLabel();
+  const { bindHover } = useHoverLabelActions();
   const fileInputRef = useRef<HTMLInputElement>(null);
   const playheadRef = useRef<HTMLDivElement>(null);
 
@@ -65,9 +67,11 @@ export const MidiLoopEditor: React.FC<MidiLoopEditorProps> = ({
     });
   };
 
-  // Live 60fps playhead bar across piano roll
+  // Live 60fps GPU-composited playhead bar across piano roll (zero layout reflow)
   useEffect(() => {
     let raf = 0;
+    let wasVisible = false;
+    let lastPx = -1;
     const tick = () => {
       const el = playheadRef.current;
       if (el) {
@@ -75,10 +79,20 @@ export const MidiLoopEditor: React.FC<MidiLoopEditorProps> = ({
         const active = rt.isRootPlaying || rt.isTriggeredRunning || rt.isAuditioning;
         if (active) {
           const phase = rt.isAuditioning ? rt.auditionPhase : rt.phase;
-          el.style.opacity = '1';
-          el.style.left = `${(phase * 100).toFixed(2)}%`;
-        } else {
+          const containerW = el.parentElement?.clientWidth || 270;
+          const px = Math.round(phase * containerW * 2) / 2;
+          if (!wasVisible) {
+            el.style.opacity = '1';
+            wasVisible = true;
+          }
+          if (px !== lastPx) {
+            el.style.transform = `translate3d(${px}px, 0, 0)`;
+            lastPx = px;
+          }
+        } else if (wasVisible) {
           el.style.opacity = '0';
+          wasVisible = false;
+          lastPx = -1;
         }
       }
       raf = requestAnimationFrame(tick);
@@ -174,7 +188,23 @@ export const MidiLoopEditor: React.FC<MidiLoopEditorProps> = ({
     });
   };
 
-  const pitches = Array.from({ length: VISIBLE_ROWS }, (_, i) => basePitch + (VISIBLE_ROWS - 1 - i));
+  const pitches = useMemo(
+    () => Array.from({ length: VISIBLE_ROWS }, (_, i) => basePitch + (VISIBLE_ROWS - 1 - i)),
+    [basePitch],
+  );
+
+  const activeNoteCells = useMemo(() => {
+    const set = new Set<number>();
+    const tol = stepBeats * 0.45;
+    for (let i = 0; i < midi.notes.length; i++) {
+      const n = midi.notes[i];
+      const stepIdx = Math.round(n.startBeat / stepBeats);
+      if (stepIdx >= 0 && stepIdx < GRID_STEPS && Math.abs(n.startBeat - stepIdx * stepBeats) < tol) {
+        set.add(n.pitch * 32 + stepIdx);
+      }
+    }
+    return set;
+  }, [midi.notes, stepBeats]);
 
   return (
     <div className="p-3.5 border-b border-[#262e24] space-y-3" data-testid="midi-loop-editor">
@@ -273,13 +303,10 @@ export const MidiLoopEditor: React.FC<MidiLoopEditorProps> = ({
         <div className="relative rounded-lg overflow-hidden border border-[#2f2938] bg-[#121016]">
           <div className="grid" style={{ gridTemplateColumns: `repeat(${GRID_STEPS}, minmax(0, 1fr))` }}>
             {pitches.map((pitch) =>
-              Array.from({ length: GRID_STEPS }, (_, stepIdx) => {
-                const startBeat = stepIdx * stepBeats;
-                const hasNote = midi.notes.some(
-                  (n) => n.pitch === pitch && Math.abs(n.startBeat - startBeat) < stepBeats * 0.45,
-                );
+              STEP_INDICES.map((stepIdx) => {
+                const hasNote = activeNoteCells.has(pitch * 32 + stepIdx);
                 const isBeatStart = stepIdx % 4 === 0;
-                const isSharp = [1, 3, 6, 8, 10].includes(pitch % 12);
+                const isSharp = SHARP_PITCH_CLASSES.has(pitch % 12);
                 return (
                   <button
                     key={`${pitch}-${stepIdx}`}
@@ -305,8 +332,8 @@ export const MidiLoopEditor: React.FC<MidiLoopEditorProps> = ({
           </div>
           <div
             ref={playheadRef}
-            className="pointer-events-none absolute top-0 bottom-0 w-[2px] bg-[#f4f8f0] shadow-[0_0_8px_rgba(255,255,255,0.65)]"
-            style={{ left: '0%', opacity: 0 }}
+            className="pointer-events-none absolute top-0 bottom-0 left-0 w-[2px] bg-[#f4f8f0] shadow-[0_0_8px_rgba(255,255,255,0.65)] will-change-transform"
+            style={{ transform: 'translate3d(0px, 0, 0)', opacity: 0 }}
           />
         </div>
       </div>
@@ -386,4 +413,5 @@ export const MidiLoopEditor: React.FC<MidiLoopEditorProps> = ({
       )}
     </div>
   );
-};
+});
+MidiLoopEditor.displayName = 'MidiLoopEditor';

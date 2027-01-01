@@ -32,6 +32,16 @@ interface FxBusNodes {
   shaper?: WaveShaperNode;
   lastParam1: number;
   lastParam2: number;
+  lastDry: number;
+  lastWet: number;
+  lastOut: number;
+  lastDelay: number;
+  lastFeedback: number;
+  lastFreq: number;
+  lastQ: number;
+  lastAnalyserMs: number;
+  lastMeterLevel: number;
+  waveformBins: number[];
 }
 
 interface MasterBusNodes {
@@ -41,36 +51,100 @@ interface MasterBusNodes {
   analyser: AnalyserNode;
   analyserData: Float32Array<ArrayBuffer>;
   channelCount: number;
+  lastOut: number;
+  lastAnalyserMs: number;
+  lastMeterLevel: number;
+  waveformBins: number[];
+}
+
+const REVERB_CACHE_MAX = 48;
+const REVERB_ENV_LUT_SIZE = 256;
+const reverbImpulseCache = new WeakMap<AudioContext, Map<string, AudioBuffer>>();
+const distortionCurveCache = new Map<number, Float32Array<ArrayBuffer>>();
+const PARAM_EPSILON = 1e-4;
+const ANALYSER_FRAME_MS = 8;
+
+function nowMs(): number {
+  return typeof performance !== 'undefined' ? performance.now() : Date.now();
 }
 
 function createReverbImpulse(ctx: AudioContext, decaySec: number, damping: number): AudioBuffer {
   const safeDecay = Math.max(0.25, Math.min(6.0, decaySec));
-  const length = Math.max(1024, Math.floor(ctx.sampleRate * safeDecay));
+  const safeDamp = Math.max(0, Math.min(1, damping));
+  const qDecay = Math.round(safeDecay * 20); // 0.05s quantization
+  const qDamp = Math.round(safeDamp * 50); // 0.02 quantization
+  const cacheKey = `${qDecay}:${qDamp}`;
+
+  let ctxCache = reverbImpulseCache.get(ctx);
+  if (!ctxCache) {
+    ctxCache = new Map<string, AudioBuffer>();
+    reverbImpulseCache.set(ctx, ctxCache);
+  }
+  const cached = ctxCache.get(cacheKey);
+  if (cached) {
+    ctxCache.delete(cacheKey);
+    ctxCache.set(cacheKey, cached);
+    return cached;
+  }
+
+  const length = Math.max(1024, Math.floor(ctx.sampleRate * (qDecay / 20)));
   const buffer = ctx.createBuffer(2, length, ctx.sampleRate);
-  const dampFactor = 1.4 + damping * 2.6;
+  const dampVal = qDamp / 50;
+  const dampFactor = 1.4 + dampVal * 2.6;
+  const lpA = 0.2 + dampVal * 0.55;
+  const lpB = 0.8 - dampVal * 0.55;
+
+  // 256-point envelope LUT eliminates up to 576k Math.pow() calls per stereo impulse
+  const envLut = new Float32Array(REVERB_ENV_LUT_SIZE + 1);
+  for (let i = 0; i <= REVERB_ENV_LUT_SIZE; i++) {
+    envLut[i] = Math.pow(1 - i / REVERB_ENV_LUT_SIZE, dampFactor) * 0.7;
+  }
+  const lutScale = REVERB_ENV_LUT_SIZE / length;
+
   for (let ch = 0; ch < 2; ch++) {
     const data = buffer.getChannelData(ch);
     let lp = 0;
+    // Fast XorShift32 PRNG (deterministic per channel, ~10x faster than Math.random)
+    let seed = (ch === 0 ? 0x6d2b79f5 : 0x9e3779b9) ^ (qDecay * 2654435761) ^ (qDamp * 2246822519);
+    if (seed === 0) seed = 0x12345678;
     for (let i = 0; i < length; i++) {
-      const t = i / length;
-      const env = Math.pow(1 - t, dampFactor);
-      const white = Math.random() * 2 - 1;
-      lp = lp * (0.2 + damping * 0.55) + white * (0.8 - damping * 0.55);
-      data[i] = lp * env * 0.7;
+      const fIdx = i * lutScale;
+      const idx = fIdx | 0;
+      const frac = fIdx - idx;
+      const env = envLut[idx] + (envLut[idx + 1] - envLut[idx]) * frac;
+      seed ^= seed << 13;
+      seed ^= seed >>> 17;
+      seed ^= seed << 5;
+      const white = (seed >>> 0) * 4.656612873077393e-10 - 1;
+      lp = lp * lpA + white * lpB;
+      data[i] = lp * env;
     }
   }
+
+  if (ctxCache.size >= REVERB_CACHE_MAX) {
+    const oldest = ctxCache.keys().next().value;
+    if (oldest !== undefined) ctxCache.delete(oldest);
+  }
+  ctxCache.set(cacheKey, buffer);
   return buffer;
 }
 
 function makeDistortionCurve(drive01: number): Float32Array<ArrayBuffer> {
-  const amount = 2 + drive01 * 90;
+  const clamped = Math.max(0, Math.min(1, drive01));
+  const key = Math.round(clamped * 100);
+  const cached = distortionCurveCache.get(key);
+  if (cached) return cached;
+
+  const amount = 2 + (key / 100) * 90;
   const samples = 512;
   const curve = new Float32Array(new ArrayBuffer(samples * 4));
   const deg = Math.PI / 180;
+  const coeff = (3 + amount) * 20 * deg;
   for (let i = 0; i < samples; i++) {
     const x = (i * 2) / samples - 1;
-    curve[i] = ((3 + amount) * x * 20 * deg) / (Math.PI + amount * Math.abs(x));
+    curve[i] = (coeff * x) / (Math.PI + amount * Math.abs(x));
   }
+  distortionCurveCache.set(key, curve);
   return curve;
 }
 
@@ -86,10 +160,17 @@ class SynthEngine {
 
   // Spatial proximity routing graph
   private sourceBuses = new Map<string, GainNode>();
+  private sourceBusGains = new Map<string, number>();
   private fxBuses = new Map<string, FxBusNodes>();
   private masterBuses = new Map<string, MasterBusNodes>();
-  private beamGains = new Map<string, { gain: GainNode; fromId: string; toId: string }>();
+  private beamGains = new Map<string, { gain: GainNode; fromId: string; toId: string; lastValue: number }>();
   private hasMasterOutNodes = false;
+
+  // Reusable scratch collections for zero-GC syncProximityGraph calls
+  private scratchNodeMap = new Map<string, LoopNode>();
+  private scratchValidMasterIds = new Set<string>();
+  private scratchValidFxIds = new Set<string>();
+  private scratchActiveBeamIds = new Set<string>();
 
   public ensureContext(): AudioContext | null {
     if (typeof window === 'undefined') return null;
@@ -178,6 +259,8 @@ class SynthEngine {
       compressor.connect(analyser);
       analyser.connect(this.ctx.destination);
 
+      const initialOut = node.muteSound ? 0 : Math.max(0, Math.min(1, node.volume)) * this.masterVolume;
+      outputGain.gain.value = initialOut;
       bus = {
         inputSum,
         outputGain,
@@ -185,14 +268,18 @@ class SynthEngine {
         analyser,
         analyserData: new Float32Array(new ArrayBuffer(analyser.fftSize * 4)),
         channelCount: requestedCh,
+        lastOut: initialOut,
+        lastAnalyserMs: -1,
+        lastMeterLevel: 0,
+        waveformBins: [],
       };
       this.masterBuses.set(node.id, bus);
     } else {
-      bus.outputGain.gain.setTargetAtTime(
-        node.muteSound ? 0 : Math.max(0, Math.min(1, node.volume)) * this.masterVolume,
-        this.ctx.currentTime,
-        0.02,
-      );
+      const nextOut = node.muteSound ? 0 : Math.max(0, Math.min(1, node.volume)) * this.masterVolume;
+      if (Math.abs(nextOut - bus.lastOut) > PARAM_EPSILON) {
+        bus.outputGain.gain.setTargetAtTime(nextOut, this.ctx.currentTime, 0.02);
+        bus.lastOut = nextOut;
+      }
       if (bus.channelCount !== requestedCh) {
         bus.channelCount = requestedCh;
         try {
@@ -302,6 +389,16 @@ class SynthEngine {
         ...built,
         lastParam1: fx.param1,
         lastParam2: fx.param2,
+        lastDry: -1,
+        lastWet: -1,
+        lastOut: -1,
+        lastDelay: -1,
+        lastFeedback: -1,
+        lastFreq: -1,
+        lastQ: -1,
+        lastAnalyserMs: -1,
+        lastMeterLevel: 0,
+        waveformBins: [],
       };
       this.fxBuses.set(node.id, bus);
     } else if (bus.fxType !== fx.fxType) {
@@ -323,23 +420,54 @@ class SynthEngine {
       bus.shaper = built.shaper;
       bus.lastParam1 = fx.param1;
       bus.lastParam2 = fx.param2;
+      bus.lastDelay = -1;
+      bus.lastFeedback = -1;
+      bus.lastFreq = -1;
+      bus.lastQ = -1;
     }
 
     const now = this.ctx.currentTime;
     const mix = Math.max(0, Math.min(1, fx.mix));
-    bus.dryGain.gain.setTargetAtTime(1 - mix * 0.72, now, 0.02);
-    bus.wetGain.gain.setTargetAtTime(mix, now, 0.02);
-    bus.outputGain.gain.setTargetAtTime(node.muteSound ? 0 : Math.max(0, Math.min(1, node.volume)), now, 0.02);
+    const nextDry = 1 - mix * 0.72;
+    const nextOut = node.muteSound ? 0 : Math.max(0, Math.min(1, node.volume));
+    if (Math.abs(nextDry - bus.lastDry) > PARAM_EPSILON) {
+      bus.dryGain.gain.setTargetAtTime(nextDry, now, 0.02);
+      bus.lastDry = nextDry;
+    }
+    if (Math.abs(mix - bus.lastWet) > PARAM_EPSILON) {
+      bus.wetGain.gain.setTargetAtTime(mix, now, 0.02);
+      bus.lastWet = mix;
+    }
+    if (Math.abs(nextOut - bus.lastOut) > PARAM_EPSILON) {
+      bus.outputGain.gain.setTargetAtTime(nextOut, now, 0.02);
+      bus.lastOut = nextOut;
+    }
 
     if (bus.delay) {
-      bus.delay.delayTime.setTargetAtTime(0.06 + fx.param1 * 0.94, now, 0.04);
+      const nextDelay = 0.06 + fx.param1 * 0.94;
+      if (Math.abs(nextDelay - bus.lastDelay) > PARAM_EPSILON) {
+        bus.delay.delayTime.setTargetAtTime(nextDelay, now, 0.04);
+        bus.lastDelay = nextDelay;
+      }
       if (bus.feedback) {
-        bus.feedback.gain.setTargetAtTime(Math.min(0.86, fx.param2 * 0.85), now, 0.03);
+        const nextFb = Math.min(0.86, fx.param2 * 0.85);
+        if (Math.abs(nextFb - bus.lastFeedback) > PARAM_EPSILON) {
+          bus.feedback.gain.setTargetAtTime(nextFb, now, 0.03);
+          bus.lastFeedback = nextFb;
+        }
       }
     }
     if (bus.filter) {
-      bus.filter.frequency.setTargetAtTime(140 * Math.pow(100, fx.param1), now, 0.03);
-      bus.filter.Q.setTargetAtTime(0.7 + fx.param2 * 14, now, 0.03);
+      const nextFreq = 140 * Math.pow(100, fx.param1);
+      const nextQ = 0.7 + fx.param2 * 14;
+      if (Math.abs(nextFreq - bus.lastFreq) > 0.5) {
+        bus.filter.frequency.setTargetAtTime(nextFreq, now, 0.03);
+        bus.lastFreq = nextFreq;
+      }
+      if (Math.abs(nextQ - bus.lastQ) > PARAM_EPSILON) {
+        bus.filter.Q.setTargetAtTime(nextQ, now, 0.03);
+        bus.lastQ = nextQ;
+      }
     }
     if (bus.shaper && Math.abs(bus.lastParam1 - fx.param1) > 0.02) {
       bus.shaper.curve = makeDistortionCurve(fx.param1);
@@ -361,20 +489,32 @@ class SynthEngine {
   public syncProximityGraph(loops: LoopNode[], beams: ProximityBeam[], crossfader = 0.5) {
     if (!this.ctx || !this.masterGain) return;
     const now = this.ctx.currentTime;
-    const nodeMap = new Map(loops.map((l) => [l.id, l]));
-    const nextHasMaster = loops.some((l) => l.kind === 'masterOut');
+    const nodeMap = this.scratchNodeMap;
+    nodeMap.clear();
+    let nextHasMaster = false;
+    for (let i = 0; i < loops.length; i++) {
+      const l = loops[i];
+      nodeMap.set(l.id, l);
+      if (l.kind === 'masterOut') nextHasMaster = true;
+    }
     const masterModeChanged = nextHasMaster !== this.hasMasterOutNodes;
     this.hasMasterOutNodes = nextHasMaster;
 
-    // Update source bus gains for mute/solo/crossfader responsiveness
-    for (const loop of loops) {
+    // Update source bus gains for mute/solo/crossfader responsiveness (delta-gated)
+    for (let i = 0; i < loops.length; i++) {
+      const loop = loops[i];
       if (loop.kind === 'masterOut' || loop.kind === 'fx') continue;
       const bus = this.sourceBuses.get(loop.id);
       if (bus) {
         const eff = isNodeEffectivelyMuted(loop, loops)
           ? 0
           : getEffectiveNodeGain(loop, loops, crossfader) / Math.max(0.05, loop.volume || 1);
-        bus.gain.setTargetAtTime(Math.min(1, Math.max(0, eff)), now, 0.02);
+        const clamped = eff > 1 ? 1 : eff < 0 ? 0 : eff;
+        const prev = this.sourceBusGains.get(loop.id);
+        if (prev === undefined || Math.abs(clamped - prev) > PARAM_EPSILON) {
+          bus.gain.setTargetAtTime(clamped, now, 0.02);
+          this.sourceBusGains.set(loop.id, clamped);
+        }
       }
     }
 
@@ -390,9 +530,12 @@ class SynthEngine {
     }
 
     // Ensure / update Master Out and FX buses
-    const validMasterIds = new Set<string>();
-    const validFxIds = new Set<string>();
-    for (const loop of loops) {
+    const validMasterIds = this.scratchValidMasterIds;
+    const validFxIds = this.scratchValidFxIds;
+    validMasterIds.clear();
+    validFxIds.clear();
+    for (let i = 0; i < loops.length; i++) {
+      const loop = loops[i];
       if (loop.kind === 'masterOut') {
         validMasterIds.add(loop.id);
         this.getOrCreateMasterBus(loop);
@@ -433,9 +576,11 @@ class SynthEngine {
     }
 
     // Reconcile audio beam GainNodes
-    const activeBeamIds = new Set<string>();
+    const activeBeamIds = this.scratchActiveBeamIds;
+    activeBeamIds.clear();
     if (this.hasMasterOutNodes) {
-      for (const beam of beams) {
+      for (let i = 0; i < beams.length; i++) {
+        const beam = beams[i];
         if (beam.dataType !== 'audio') continue;
         const src = nodeMap.get(beam.fromId);
         const dst = nodeMap.get(beam.toId);
@@ -461,10 +606,11 @@ class SynthEngine {
           g.gain.value = beam.proximity;
           srcNode.connect(g);
           g.connect(dstNode);
-          edge = { gain: g, fromId: beam.fromId, toId: beam.toId };
+          edge = { gain: g, fromId: beam.fromId, toId: beam.toId, lastValue: beam.proximity };
           this.beamGains.set(beam.id, edge);
-        } else {
+        } else if (Math.abs(beam.proximity - edge.lastValue) > PARAM_EPSILON) {
           edge.gain.gain.setTargetAtTime(beam.proximity, now, 0.025);
+          edge.lastValue = beam.proximity;
         }
       }
     }
@@ -516,24 +662,36 @@ class SynthEngine {
     this.externalSourceAttachments.delete(nodeId);
   }
 
+  private refreshAnalyserIfStale(
+    target: { analyser: AnalyserNode; analyserData: Float32Array<ArrayBuffer>; lastAnalyserMs: number; lastMeterLevel: number },
+    rmsScale: number,
+  ): void {
+    const t = nowMs();
+    if (target.lastAnalyserMs >= 0 && t - target.lastAnalyserMs < ANALYSER_FRAME_MS) {
+      return;
+    }
+    target.analyser.getFloatTimeDomainData(target.analyserData);
+    const data = target.analyserData;
+    let sum = 0;
+    for (let i = 0; i < data.length; i++) {
+      const s = data[i];
+      sum += s * s;
+    }
+    const rms = Math.sqrt(sum / data.length) * rmsScale;
+    target.lastMeterLevel = rms > 1 ? 1 : rms;
+    target.lastAnalyserMs = t;
+  }
+
   public getNodeMeterLevel(nodeId: string): number {
     const master = this.masterBuses.get(nodeId);
     if (master) {
-      master.analyser.getFloatTimeDomainData(master.analyserData);
-      let sum = 0;
-      for (let i = 0; i < master.analyserData.length; i++) {
-        sum += master.analyserData[i] * master.analyserData[i];
-      }
-      return Math.min(1, Math.sqrt(sum / master.analyserData.length) * 3.4);
+      this.refreshAnalyserIfStale(master, 3.4);
+      return master.lastMeterLevel;
     }
     const fx = this.fxBuses.get(nodeId);
     if (fx) {
-      fx.analyser.getFloatTimeDomainData(fx.analyserData);
-      let sum = 0;
-      for (let i = 0; i < fx.analyserData.length; i++) {
-        sum += fx.analyserData[i] * fx.analyserData[i];
-      }
-      return Math.min(1, Math.sqrt(sum / fx.analyserData.length) * 3.6);
+      this.refreshAnalyserIfStale(fx, 3.6);
+      return fx.lastMeterLevel;
     }
     return 0;
   }
@@ -541,23 +699,30 @@ class SynthEngine {
   /** Returns low-res bipolar waveform samples [-1, 1] from a Master Out or FX node's real AnalyserNode. */
   public getNodeWaveformBins(nodeId: string, binCount = 16): number[] {
     const master = this.masterBuses.get(nodeId);
-    const fx = this.fxBuses.get(nodeId);
+    const fx = master ? undefined : this.fxBuses.get(nodeId);
     const target = master ?? fx;
     if (!target) return [];
-    target.analyser.getFloatTimeDomainData(target.analyserData);
+    this.refreshAnalyserIfStale(target, master ? 3.4 : 3.6);
     const data = target.analyserData;
     const count = Math.max(4, Math.min(32, binCount));
-    const step = Math.max(1, Math.floor(data.length / count));
-    const bins: number[] = new Array(count);
+    const step = Math.max(1, (data.length / count) | 0);
+    const bins = target.waveformBins;
+    if (bins.length !== count) bins.length = count;
     for (let b = 0; b < count; b++) {
       let peak = 0;
+      let absPeak = 0;
       const start = b * step;
-      const end = Math.min(data.length, start + step);
+      const end = start + step < data.length ? start + step : data.length;
       for (let i = start; i < end; i++) {
         const s = data[i];
-        if (Math.abs(s) > Math.abs(peak)) peak = s;
+        const a = s < 0 ? -s : s;
+        if (a > absPeak) {
+          absPeak = a;
+          peak = s;
+        }
       }
-      bins[b] = Math.max(-1, Math.min(1, peak * 2.2));
+      const scaled = peak * 2.2;
+      bins[b] = scaled > 1 ? 1 : scaled < -1 ? -1 : scaled;
     }
     return bins;
   }
@@ -589,6 +754,14 @@ class SynthEngine {
 
     osc.connect(gain);
     gain.connect(dest);
+    osc.onended = () => {
+      try {
+        osc.disconnect();
+        gain.disconnect();
+      } catch {
+        // Ignore
+      }
+    };
     osc.start(now);
     osc.stop(now + 0.095);
   }
@@ -612,6 +785,14 @@ class SynthEngine {
 
     osc.connect(gain);
     gain.connect(this.masterGain);
+    osc.onended = () => {
+      try {
+        osc.disconnect();
+        gain.disconnect();
+      } catch {
+        // Ignore
+      }
+    };
     osc.start(now);
     osc.stop(now + 0.06);
   }
@@ -645,13 +826,21 @@ class SynthEngine {
     masterGain.connect(comp);
     comp.connect(offline.destination);
 
-    // Preload any referenced audio assets before scheduling
+    // Preload any referenced audio assets in parallel before scheduling
     const loadedBuffers = new Map<string, AudioBuffer>();
+    const preloadTasks: Array<Promise<void>> = [];
     for (const loop of loops) {
       if (loop.kind === 'audio' && loop.audio?.assetPath && !isNodeEffectivelyMuted(loop, loops)) {
-        const buf = await this.loadAudioAsset(folderName, loop.audio.assetPath);
-        if (buf) loadedBuffers.set(loop.id, buf);
+        const assetPath = loop.audio.assetPath;
+        preloadTasks.push(
+          this.loadAudioAsset(folderName, assetPath).then((buf) => {
+            if (buf) loadedBuffers.set(loop.id, buf);
+          }),
+        );
       }
+    }
+    if (preloadTasks.length > 0) {
+      await Promise.all(preloadTasks);
     }
 
     for (const loop of loops) {
@@ -793,6 +982,13 @@ class SynthEngine {
     this.activeMidiOscs.add(osc);
     osc.onended = () => {
       this.activeMidiOscs.delete(osc);
+      try {
+        osc.disconnect();
+        filter.disconnect();
+        gain.disconnect();
+      } catch {
+        // Ignore
+      }
     };
 
     osc.start(now);
@@ -1061,6 +1257,12 @@ class SynthEngine {
     source.onended = () => {
       if (this.activeSources.get(loopId)?.source === source) {
         this.activeSources.delete(loopId);
+      }
+      try {
+        source.disconnect();
+        gain.disconnect();
+      } catch {
+        // Ignore
       }
     };
 
