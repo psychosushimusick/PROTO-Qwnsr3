@@ -208,37 +208,86 @@ export function getNodeCategory(kind: LoopKind): NodeCategory {
   return isNonLoopKind(kind) ? 'non-loop' : 'loop';
 }
 
-function getInputSignalCode(node: Pick<LoopNode, 'kind' | 'fx'>): number {
+const MASK_NONE = 0;
+const MASK_AUDIO = 1;
+const MASK_MIDI = 2;
+const MASK_CURVE = 4;
+
+function getInputSignalMask(node: Pick<LoopNode, 'kind' | 'fx'>): number {
   switch (node.kind) {
     case 'audio':
     case 'masterOut':
-      return SIG_AUDIO;
+      return MASK_AUDIO;
     case 'midi':
-      return SIG_MIDI;
+      return MASK_MIDI;
     case 'curve':
-      return SIG_CURVE;
+      return MASK_CURVE;
     case 'fx':
-      return node.fx?.signalType === 'midi' ? SIG_MIDI : SIG_AUDIO;
+      return node.fx?.signalType === 'midi' ? MASK_MIDI : MASK_AUDIO;
+    case 'signalToTrigger':
+      return MASK_AUDIO | MASK_MIDI;
     default:
-      return SIG_NONE;
+      return MASK_NONE;
   }
 }
 
-function getOutputSignalCode(node: Pick<LoopNode, 'kind' | 'fx'>): number {
+function getOutputSignalMask(node: Pick<LoopNode, 'kind' | 'fx'>): number {
   switch (node.kind) {
     case 'audio':
     case 'audioInput':
-      return SIG_AUDIO;
+      return MASK_AUDIO;
     case 'midi':
     case 'midiInput':
-      return SIG_MIDI;
+      return MASK_MIDI;
     case 'curve':
-      return SIG_CURVE;
+      return MASK_CURVE;
     case 'fx':
-      return node.fx?.signalType === 'midi' ? SIG_MIDI : SIG_AUDIO;
+      return node.fx?.signalType === 'midi' ? MASK_MIDI : MASK_AUDIO;
+    case 'signalToTrigger':
+      return MASK_AUDIO | MASK_MIDI;
     default:
-      return SIG_NONE;
+      return MASK_NONE;
   }
+}
+
+function maskToSignalList(mask: number): DataSignalType[] {
+  const out: DataSignalType[] = [];
+  if (mask & MASK_AUDIO) out.push('audio');
+  if (mask & MASK_MIDI) out.push('midi');
+  if (mask & MASK_CURVE) out.push('curve');
+  return out;
+}
+
+function getInputSignalCode(node: Pick<LoopNode, 'kind' | 'fx'>): number {
+  const mask = getInputSignalMask(node);
+  if (mask & MASK_AUDIO) return SIG_AUDIO;
+  if (mask & MASK_MIDI) return SIG_MIDI;
+  if (mask & MASK_CURVE) return SIG_CURVE;
+  return SIG_NONE;
+}
+
+function getOutputSignalCode(node: Pick<LoopNode, 'kind' | 'fx'>): number {
+  const mask = getOutputSignalMask(node);
+  if (mask & MASK_AUDIO) return SIG_AUDIO;
+  if (mask & MASK_MIDI) return SIG_MIDI;
+  if (mask & MASK_CURVE) return SIG_CURVE;
+  return SIG_NONE;
+}
+
+/**
+ * Authoritative directionality & signal-compatibility check used by UI, YAML persistence,
+ * transport, and Web Audio engine.
+ */
+export function canConnectSignalNodes(
+  src: Pick<LoopNode, 'id' | 'kind' | 'fx'>,
+  dst: Pick<LoopNode, 'id' | 'kind' | 'fx'>,
+): { allowed: boolean; dataTypes: DataSignalType[] } {
+  if (src.id === dst.id) return { allowed: false, dataTypes: [] };
+  if (isInputOnlyNode(src)) return { allowed: false, dataTypes: [] };
+  if (isOutputOnlyNode(dst)) return { allowed: false, dataTypes: [] };
+  const shared = getOutputSignalMask(src) & getInputSignalMask(dst);
+  if (shared === 0) return { allowed: false, dataTypes: [] };
+  return { allowed: true, dataTypes: maskToSignalList(shared) };
 }
 
 export function getNodeInputSignal(node: Pick<LoopNode, 'kind' | 'fx'>): DataSignalType | null {
@@ -262,6 +311,7 @@ export function getNodeSignalRank(node: Pick<LoopNode, 'kind'>): number {
     case 'midiInput':
       return 0;
     case 'fx':
+    case 'signalToTrigger':
       return 2;
     case 'masterOut':
       return 3;
@@ -274,11 +324,8 @@ export function getNodeSignalRank(node: Pick<LoopNode, 'kind'>): number {
  * Determines if `src` can emit a proximity beam directly into `dst`.
  */
 export function canProximityBeam(src: LoopNode, dst: LoopNode): DataSignalType | null {
-  if (src.id === dst.id) return null;
-  const outCode = getOutputSignalCode(src);
-  if (outCode === SIG_NONE) return null;
-  const inCode = getInputSignalCode(dst);
-  if (outCode !== inCode) return null;
+  const compat = canConnectSignalNodes(src, dst);
+  if (!compat.allowed || compat.dataTypes.length === 0) return null;
 
   const srcRank = getNodeSignalRank(src);
   const dstRank = getNodeSignalRank(dst);
@@ -289,7 +336,7 @@ export function canProximityBeam(src: LoopNode, dst: LoopNode): DataSignalType |
     if (src.x === dst.x && src.id >= dst.id) return null;
   }
 
-  return SIG_NAMES[outCode];
+  return compat.dataTypes[0];
 }
 
 export function clamp01(value: number): number {
@@ -348,16 +395,17 @@ export function computeProximityBeams(
     rs[i] = r;
     if (r > maxRadius) maxRadius = r;
     vols[i] = clamp01(node.volume);
-    outSigs[i] = getOutputSignalCode(node);
-    inSigs[i] = getInputSignalCode(node);
+    outSigs[i] = getOutputSignalMask(node);
+    inSigs[i] = getInputSignalMask(node);
     ranks[i] = getNodeSignalRank(node);
   }
 
   const beams: ProximityBeam[] = [];
 
   const evaluatePair = (i: number, j: number) => {
-    const outCode = outSigs[i];
-    if (outCode !== inSigs[j]) return;
+    const sharedMask = outSigs[i] & inSigs[j];
+    if (sharedMask === 0) return;
+    if (isInputOnlyNode(nodes[i]) || isOutputOnlyNode(nodes[j])) return;
     const srcRank = ranks[i];
     const dstRank = ranks[j];
     if (srcRank > dstRank) return;
@@ -383,15 +431,21 @@ export function computeProximityBeams(
     const srcId = nodes[i].id;
     const dstId = nodes[j].id;
 
+    const dataType: DataSignalType =
+      (sharedMask & MASK_AUDIO) ? 'audio' : (sharedMask & MASK_MIDI) ? 'midi' : 'curve';
+
     beams.push({
       id: `beam:${srcId}->${dstId}`,
       fromId: srcId,
       toId: dstId,
-      dataType: SIG_NAMES[outCode] as DataSignalType,
+      dataType,
       distance: round2(distance),
       maxRange: safeRange,
       proximity: round4(proximity),
       effectiveGain: round4(effectiveGain),
+      ...(dataType === 'audio'
+        ? { stereoRouting: computeSpatialStereoRouting(nodes[i], nodes[j]) }
+        : {}),
     });
   };
 
