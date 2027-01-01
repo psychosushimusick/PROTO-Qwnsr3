@@ -9,8 +9,10 @@ import {
   Redo2,
   Gauge,
   HelpCircle,
+  Zap,
 } from 'lucide-react';
 import { useHoverLabelActions } from './HoverLabelContext';
+import { toggleVisualProfile, useVisualProfile } from '../utils/visualProfile';
 
 interface TopBarProps {
   canvasName: string;
@@ -70,6 +72,8 @@ export const TopBar: React.FC<TopBarProps> = React.memo(({
   onToggleAutoInspector,
 }) => {
   const { bindHover } = useHoverLabelActions();
+  const visualProfile = useVisualProfile();
+  const lowRamActive = visualProfile === 'low-ram';
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(canvasName);
 
@@ -246,6 +250,26 @@ export const TopBar: React.FC<TopBarProps> = React.memo(({
             <HelpCircle className="w-4 h-4" />
           </button>
         )}
+
+        <button
+          type="button"
+          data-testid="toggle-low-ram-btn"
+          onClick={toggleVisualProfile}
+          aria-pressed={lowRamActive}
+          aria-label="Low-memory cache mode"
+          {...bindHover(
+            lowRamActive
+              ? 'Low-RAM mode: ON (full visuals, tight <300MB cache)'
+              : 'Low-RAM mode: OFF (click to tighten caches for <300MB RAM)',
+          )}
+          className={`w-8 h-8 rounded-md border transition-colors cursor-pointer flex items-center justify-center shrink-0 ${
+            lowRamActive
+              ? 'border-[#506a3f] bg-[#212c1d] text-[#b7ef70]'
+              : 'border-[#2d362b] bg-[#191f18] text-[#b6c0af] hover:text-[#b7ef70] hover:border-[#4b5d42]'
+          }`}
+        >
+          <Zap className="w-4 h-4 shrink-0" />
+        </button>
 
         <button
           type="button"
