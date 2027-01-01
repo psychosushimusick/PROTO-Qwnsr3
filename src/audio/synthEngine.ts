@@ -286,7 +286,7 @@ class SynthEngine {
       compressor.connect(analyser);
       analyser.connect(this.ctx.destination);
 
-      const initialOut = node.muteSound ? 0 : Math.max(0, Math.min(1, node.volume)) * this.masterVolume;
+      const initialOut = node.enabled === false || node.muteSound ? 0 : Math.max(0, Math.min(1, node.volume)) * this.masterVolume;
       outputGain.gain.value = initialOut;
       bus = {
         inputSum,
@@ -302,7 +302,7 @@ class SynthEngine {
       };
       this.masterBuses.set(node.id, bus);
     } else {
-      const nextOut = node.muteSound ? 0 : Math.max(0, Math.min(1, node.volume)) * this.masterVolume;
+      const nextOut = node.enabled === false || node.muteSound ? 0 : Math.max(0, Math.min(1, node.volume)) * this.masterVolume;
       if (Math.abs(nextOut - bus.lastOut) > PARAM_EPSILON) {
         bus.outputGain.gain.setTargetAtTime(nextOut, this.ctx.currentTime, 0.02);
         bus.lastOut = nextOut;
@@ -456,7 +456,7 @@ class SynthEngine {
     const now = this.ctx.currentTime;
     const mix = Math.max(0, Math.min(1, fx.mix));
     const nextDry = 1 - mix * 0.72;
-    const nextOut = node.muteSound ? 0 : Math.max(0, Math.min(1, node.volume));
+    const nextOut = node.enabled === false || node.muteSound ? 0 : Math.max(0, Math.min(1, node.volume));
     if (Math.abs(nextDry - bus.lastDry) > PARAM_EPSILON) {
       bus.dryGain.gain.setTargetAtTime(nextDry, now, 0.02);
       bus.lastDry = nextDry;
@@ -522,7 +522,7 @@ class SynthEngine {
       const inputSum = this.ctx.createGain();
       inputSum.gain.value = 1;
       const passThroughGain = this.ctx.createGain();
-      passThroughGain.gain.value = 1;
+      passThroughGain.gain.value = node.enabled === false ? 0 : 1;
       const eqFilter = this.ctx.createBiquadFilter();
       eqFilter.type = spec.type;
       eqFilter.frequency.value = spec.frequency;
@@ -535,7 +535,12 @@ class SynthEngine {
       eqFilter.connect(analyser);
       bus = { inputSum, passThroughGain, eqFilter, analyser, lastBand: cfg.eqBand, lastFreq: spec.frequency, lastQ: spec.Q };
       this.s2tBuses.set(node.id, bus);
-    } else if (
+    } else {
+      const wantPass = node.enabled === false ? 0 : 1;
+      if (Math.abs(bus.passThroughGain.gain.value - wantPass) > PARAM_EPSILON) {
+        bus.passThroughGain.gain.setTargetAtTime(wantPass, this.ctx.currentTime, 0.015);
+      }
+      if (
       bus.lastBand !== cfg.eqBand ||
       Math.abs(bus.lastFreq - spec.frequency) > 0.5 ||
       Math.abs(bus.lastQ - spec.Q) > 0.01
@@ -547,6 +552,7 @@ class SynthEngine {
       bus.lastBand = cfg.eqBand;
       bus.lastFreq = spec.frequency;
       bus.lastQ = spec.Q;
+      }
     }
     return bus;
   }
@@ -583,7 +589,7 @@ class SynthEngine {
     // Update source bus gains for mute/solo/crossfader responsiveness (delta-gated)
     for (let i = 0; i < loops.length; i++) {
       const loop = loops[i];
-      if (loop.kind === 'masterOut' || loop.kind === 'fx' || loop.kind === 'signalToTrigger') continue;
+      if (loop.kind === 'masterOut' || loop.kind === 'fx' || loop.kind === 'signalToTrigger' || loop.kind === 'button') continue;
       const bus = this.sourceBuses.get(loop.id);
       if (bus) {
         const eff = isNodeEffectivelyMuted(loop, loops)
