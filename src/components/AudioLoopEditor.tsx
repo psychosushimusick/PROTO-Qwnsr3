@@ -36,6 +36,9 @@ export const AudioLoopEditor: React.FC<AudioLoopEditorProps> = React.memo(({
   const waveCanvasRef = useRef<HTMLCanvasElement>(null);
   const playheadRef = useRef<HTMLDivElement>(null);
   const dragHandleRef = useRef<'start' | 'end' | null>(null);
+  const dragRafRef = useRef<number>(0);
+  const pendingDragPatchRef = useRef<Partial<AudioLoopData> | null>(null);
+  const latestAudioRef = useRef<AudioLoopData | null>(null);
 
   const [busy, setBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -54,10 +57,13 @@ export const AudioLoopEditor: React.FC<AudioLoopEditorProps> = React.memo(({
     waveformPeaks: [],
   };
 
+  latestAudioRef.current = audio;
+
   const patchAudio = (patch: Partial<AudioLoopData>) => {
+    const base = latestAudioRef.current ?? audio;
     onUpdateLoop(loop.id, {
       audio: {
-        ...audio,
+        ...base,
         ...patch,
       },
     });
@@ -165,21 +171,67 @@ export const AudioLoopEditor: React.FC<AudioLoopEditorProps> = React.memo(({
     ctx.fillRect(Math.min(w - 2, trimEndX - 1), 0, 2, h);
   }, [audio.waveformPeaks, audio.trimStart, audio.trimEnd, audio.reverse]);
 
-  // Smooth 60fps GPU-composited playhead line synced with transportEngine (zero layout reflow)
+  // Release waveform canvas GPU backing store on unmount to keep memory under 300MB
+  useEffect(() => {
+    const canvas = waveCanvasRef.current;
+    return () => {
+      if (dragRafRef.current) cancelAnimationFrame(dragRafRef.current);
+      if (canvas) {
+        canvas.width = 0;
+        canvas.height = 0;
+      }
+    };
+  }, []);
+
+  // Zero-reflow 60fps GPU-composited playhead line synced with transportEngine.
+  // Caches container width via ResizeObserver (eliminates 60fps clientWidth layout thrash)
+  // and backs off to low-CPU idle polling when stopped or tab-hidden.
   useEffect(() => {
     let raf = 0;
+    let idleTimer: ReturnType<typeof setTimeout> | null = null;
+    let stopped = false;
     let wasVisible = false;
     let lastPx = -1;
+    let cachedW = playheadRef.current?.parentElement?.clientWidth || 270;
+
+    const container = playheadRef.current?.parentElement ?? null;
+    let ro: ResizeObserver | null = null;
+    if (container && typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver((entries) => {
+        const w = entries[0]?.contentRect?.width;
+        if (typeof w === 'number' && w > 0) cachedW = w;
+      });
+      ro.observe(container);
+    }
+
+    const scheduleNext = (active: boolean) => {
+      if (stopped) return;
+      if (typeof document !== 'undefined' && document.hidden) {
+        idleTimer = setTimeout(() => {
+          idleTimer = null;
+          raf = requestAnimationFrame(tick);
+        }, 250);
+      } else if (active) {
+        raf = requestAnimationFrame(tick);
+      } else {
+        idleTimer = setTimeout(() => {
+          idleTimer = null;
+          raf = requestAnimationFrame(tick);
+        }, 120);
+      }
+    };
+
     const tick = () => {
+      if (stopped) return;
+      let active = false;
       const el = playheadRef.current;
       if (el) {
         const rt = transportEngine.getRuntime(loop.id);
-        const active = rt.isRootPlaying || rt.isTriggeredRunning || rt.isAuditioning;
+        active = rt.isRootPlaying || rt.isTriggeredRunning || rt.isAuditioning;
         if (active) {
           const p = rt.isAuditioning ? rt.auditionPhase : rt.phase;
           const pos = audio.trimStart + p * (audio.trimEnd - audio.trimStart);
-          const containerW = el.parentElement?.clientWidth || 270;
-          const px = Math.round(pos * containerW * 2) / 2;
+          const px = Math.round(pos * cachedW * 2) / 2;
           if (!wasVisible) {
             el.style.opacity = '1';
             wasVisible = true;
@@ -194,10 +246,15 @@ export const AudioLoopEditor: React.FC<AudioLoopEditorProps> = React.memo(({
           lastPx = -1;
         }
       }
-      raf = requestAnimationFrame(tick);
+      scheduleNext(active);
     };
     raf = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(raf);
+    return () => {
+      stopped = true;
+      cancelAnimationFrame(raf);
+      if (idleTimer !== null) clearTimeout(idleTimer);
+      ro?.disconnect();
+    };
   }, [loop.id, audio.trimStart, audio.trimEnd]);
 
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -294,15 +351,30 @@ export const AudioLoopEditor: React.FC<AudioLoopEditorProps> = React.memo(({
     if (!dragHandleRef.current) return;
     const rect = e.currentTarget.getBoundingClientRect();
     const norm = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-    if (dragHandleRef.current === 'start') {
-      patchAudio({ trimStart: Number(Math.max(0, Math.min(audio.trimEnd - 0.02, norm)).toFixed(4)) });
-    } else {
-      patchAudio({ trimEnd: Number(Math.min(1, Math.max(audio.trimStart + 0.02, norm)).toFixed(4)) });
+    const cur = latestAudioRef.current ?? audio;
+    pendingDragPatchRef.current =
+      dragHandleRef.current === 'start'
+        ? { trimStart: Number(Math.max(0, Math.min(cur.trimEnd - 0.02, norm)).toFixed(4)) }
+        : { trimEnd: Number(Math.min(1, Math.max(cur.trimStart + 0.02, norm)).toFixed(4)) };
+    if (!dragRafRef.current) {
+      dragRafRef.current = requestAnimationFrame(() => {
+        dragRafRef.current = 0;
+        const nextPatch = pendingDragPatchRef.current;
+        pendingDragPatchRef.current = null;
+        if (nextPatch) patchAudio(nextPatch);
+      });
     }
   };
 
   const onWavePointerUp = () => {
     dragHandleRef.current = null;
+    if (dragRafRef.current) {
+      cancelAnimationFrame(dragRafRef.current);
+      dragRafRef.current = 0;
+    }
+    const nextPatch = pendingDragPatchRef.current;
+    pendingDragPatchRef.current = null;
+    if (nextPatch) patchAudio(nextPatch);
   };
 
   const playableSec = audio.originalDurationSec > 0 ? getAudioPlayableDurationSec(audio) : 0;
