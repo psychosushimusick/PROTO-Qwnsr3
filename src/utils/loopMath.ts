@@ -1,3 +1,4 @@
+import { createDefaultSignalToTriggerData, normalizeSignalToTriggerData } from '../engine/signalToTrigger';
 import type {
   AudioLoopData,
   CameraState,
@@ -13,11 +14,13 @@ import type {
   MidiNoteEvent,
   NonLoopKind,
   StudioCanvas,
+  TriggerConnection,
 } from '../types/loop';
 import {
   AUDIO_IN_COLOR,
   FX_AUDIO_COLOR,
   FX_MIDI_COLOR,
+  SIGNAL_TO_TRIGGER_COLOR,
   MASTER_OUT_COLOR,
   MASTER_OUT_DEFAULT_RADIUS,
   MIDI_IN_COLOR,
@@ -109,7 +112,8 @@ export function normalizeLoopKind(raw: unknown): LoopKind {
     raw === 'masterOut' ||
     raw === 'audioInput' ||
     raw === 'midiInput' ||
-    raw === 'fx'
+    raw === 'fx' ||
+    raw === 'signalToTrigger'
   ) {
     return raw;
   }
@@ -125,6 +129,7 @@ export function getNodeVisualColor(mode: LoopMode, kind: LoopKind = 'empty', fxS
   if (kind === 'audioInput') return AUDIO_IN_COLOR;
   if (kind === 'midiInput') return MIDI_IN_COLOR;
   if (kind === 'fx') return fxSignalType === 'midi' ? FX_MIDI_COLOR : FX_AUDIO_COLOR;
+  if (kind === 'signalToTrigger') return SIGNAL_TO_TRIGGER_COLOR;
   if (kind === 'audio') return AUDIO_COLOR;
   if (kind === 'midi') return MIDI_COLOR;
   if (kind === 'curve') return CURVE_COLOR;
@@ -141,11 +146,99 @@ export function getNodeKindLabel(kind: LoopKind, mode: LoopMode, node?: Pick<Loo
   if (kind === 'audioInput') return 'audio in';
   if (kind === 'midiInput') return 'midi in';
   if (kind === 'fx') return node?.fx ? getFxLabel(node.fx.fxType).toLowerCase() : 'fx';
+  if (kind === 'signalToTrigger') return 'signal to trigger';
   if (kind === 'audio') return mode === 'waiting' ? 'audio · waiting' : 'audio';
   if (kind === 'midi') return mode === 'waiting' ? 'midi · waiting' : 'midi';
   if (kind === 'curve') return mode === 'waiting' ? 'curve · waiting' : 'curve';
   if (kind === 'empty') return mode === 'waiting' ? 'empty · waiting' : 'empty';
   return mode === 'waiting' ? 'trigger · waiting' : 'trigger';
+}
+
+/** Bottom trigger handle world position for Signal-to-Trigger nodes. */
+export function getSignalToTriggerHandleWorldPosition(
+  node: Pick<LoopNode, 'x' | 'y' | 'radius'>,
+): { x: number; y: number } {
+  return {
+    x: node.x,
+    y: node.y + node.radius,
+  };
+}
+
+/**
+ * Returns the complete, deduplicated list of trigger wires combining:
+ * 1. Explicit universal triggerConnections (independent of parentId/parentPointIndex)
+ * 2. Legacy structural parentId + parentPointIndex relationships on existing loops
+ */
+export function mergeTriggerConnections(
+  loops: ReadonlyArray<LoopNode>,
+  explicitConnections?: ReadonlyArray<TriggerConnection>,
+): TriggerConnection[] {
+  const byId = new Map<string, LoopNode>();
+  for (const l of loops) byId.set(l.id, l);
+
+  const seen = new Set<string>();
+  const merged: TriggerConnection[] = [];
+
+  if (Array.isArray(explicitConnections)) {
+    for (let i = 0; i < explicitConnections.length; i++) {
+      const conn = explicitConnections[i];
+      if (!conn || conn.fromLoopId === conn.toLoopId) continue;
+      const src = byId.get(conn.fromLoopId);
+      const dst = byId.get(conn.toLoopId);
+      if (!src || !dst) continue;
+      // Trigger targets must be loop nodes (not non-loop hardware/FX/signalToTrigger)
+      if (
+        dst.kind === 'masterOut' ||
+        dst.kind === 'audioInput' ||
+        dst.kind === 'midiInput' ||
+        dst.kind === 'fx' ||
+        dst.kind === 'signalToTrigger'
+      ) {
+        continue;
+      }
+      const pt = src.kind === 'signalToTrigger' ? null : conn.fromPointIndex;
+      if (src.kind !== 'signalToTrigger') {
+        if (typeof pt !== 'number' || !Number.isInteger(pt) || pt < 0 || pt >= src.numPoints) continue;
+      }
+      const key = `${conn.fromLoopId}:${pt ?? 'sig'}->${conn.toLoopId}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      merged.push({
+        id: conn.id || `trig-${conn.fromLoopId}-${pt ?? 'sig'}-${conn.toLoopId}`,
+        fromLoopId: conn.fromLoopId,
+        fromPointIndex: pt,
+        toLoopId: conn.toLoopId,
+      });
+    }
+  }
+
+  for (const child of loops) {
+    if (!child.parentId || child.parentPointIndex === null) continue;
+    const parent = byId.get(child.parentId);
+    if (!parent) continue;
+    if (
+      child.kind === 'masterOut' ||
+      child.kind === 'audioInput' ||
+      child.kind === 'midiInput' ||
+      child.kind === 'fx' ||
+      child.kind === 'signalToTrigger'
+    ) {
+      continue;
+    }
+    const pt = child.parentPointIndex;
+    if (pt < 0 || pt >= parent.numPoints) continue;
+    const key = `${parent.id}:${pt}->${child.id}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    merged.push({
+      id: `legacy-trig-${parent.id}-${pt}-${child.id}`,
+      fromLoopId: parent.id,
+      fromPointIndex: pt,
+      toLoopId: child.id,
+    });
+  }
+
+  return merged;
 }
 
 export function getDataHandleWorldPosition(
@@ -736,7 +829,7 @@ export function normalizeLoopNode(loop: Partial<LoopNode>, index = 0): LoopNode 
   const defaultR =
     kind === 'masterOut'
       ? MASTER_OUT_DEFAULT_RADIUS
-      : kind === 'audioInput' || kind === 'midiInput' || kind === 'fx'
+      : kind === 'audioInput' || kind === 'midiInput' || kind === 'fx' || kind === 'signalToTrigger'
         ? NON_LOOP_DEFAULT_RADIUS
         : ROOT_RADIUS;
   const radius =
@@ -835,6 +928,8 @@ function getKindLabelPrefix(kind: LoopKind, fxType?: FxType): string {
       return 'MIDI In';
     case 'fx':
       return fxType ? getFxLabel(fxType) : 'FX';
+    case 'signalToTrigger':
+      return 'Signal to Trigger';
     case 'empty':
     default:
       return 'Loop';
@@ -877,6 +972,7 @@ export function createNonLoopNode(
   const id = `${kind}-${Date.now()}-${generatedSeq++}`;
   const radius = kind === 'masterOut' ? MASTER_OUT_DEFAULT_RADIUS : NON_LOOP_DEFAULT_RADIUS;
   const fx = kind === 'fx' ? createDefaultFxData(options?.fxType ?? 'reverb') : undefined;
+  const signalToTrigger = kind === 'signalToTrigger' ? createDefaultSignalToTriggerData() : undefined;
   const masterOut = kind === 'masterOut' ? createDefaultMasterOutData(options?.channelCount ?? 2) : undefined;
   const hardwareInput =
     kind === 'audioInput' || kind === 'midiInput'
@@ -918,6 +1014,7 @@ export function createNonLoopNode(
     ...(masterOut ? { masterOut } : {}),
     ...(hardwareInput ? { hardwareInput } : {}),
     ...(fx ? { fx } : {}),
+    ...(signalToTrigger ? { signalToTrigger } : {}),
   };
 }
 
