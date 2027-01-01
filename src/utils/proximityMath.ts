@@ -25,6 +25,7 @@ export const MIDI_IN_COLOR = '#b08ef7';      // luminous iris
 export const FX_AUDIO_COLOR = '#f2c15c';     // studio brass-gold
 export const FX_MIDI_COLOR = '#c084fc';      // electric lavender
 export const SIGNAL_TO_TRIGGER_COLOR = '#f97316'; // vibrant signal-amber
+export const BUTTON_NODE_COLOR = '#f43f5e';       // tactile rose-coral
 
 export const NON_LOOP_DEFAULT_RADIUS = 72;
 export const MASTER_OUT_DEFAULT_RADIUS = 84;
@@ -65,8 +66,19 @@ export function isNonLoopKind(kind: LoopKind): kind is NonLoopKind {
     kind === 'audioInput' ||
     kind === 'midiInput' ||
     kind === 'fx' ||
-    kind === 'signalToTrigger'
+    kind === 'signalToTrigger' ||
+    kind === 'button'
   );
+}
+
+/** Non-loop nodes that emit triggers from their dedicated bottom trigger output handle. */
+export function isTriggerEmitterNonLoop(kind: LoopKind): boolean {
+  return kind === 'signalToTrigger' || kind === 'button';
+}
+
+/** Returns true unless the node is explicitly disabled (`enabled === false`). */
+export function isNodeEnabled(node: Pick<LoopNode, 'enabled'>): boolean {
+  return node.enabled !== false;
 }
 
 /** Hardware inputs are strictly output-only sources (never accept incoming software beams). */
@@ -395,8 +407,9 @@ export function computeProximityBeams(
     rs[i] = r;
     if (r > maxRadius) maxRadius = r;
     vols[i] = clamp01(node.volume);
-    outSigs[i] = getOutputSignalMask(node);
-    inSigs[i] = getInputSignalMask(node);
+    const disabledNonLoop = isNonLoopKind(node.kind) && node.enabled === false;
+    outSigs[i] = disabledNonLoop ? MASK_NONE : getOutputSignalMask(node);
+    inSigs[i] = disabledNonLoop ? MASK_NONE : getInputSignalMask(node);
     ranks[i] = getNodeSignalRank(node);
   }
 
