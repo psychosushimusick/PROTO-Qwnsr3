@@ -2360,34 +2360,38 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
           }
         }
 
-        // Drag spawn preview
+        // Drag spawn / universal trigger wire preview
         if (dragSpawnRef.current && dragSpawnRef.current.movedEnough) {
           const ds = dragSpawnRef.current;
           const parent = loopMap.get(ds.parentId);
           if (parent) {
-            const wp = getPointWorldPosition(parent, ds.pointIndex);
+            const isS2T = ds.pointIndex === null || parent.kind === 'signalToTrigger';
+            const wp = isS2T
+              ? { x: parent.x, y: parent.y + parent.radius }
+              : getPointWorldPosition(parent, ds.pointIndex!);
             const pScreen = worldToScreen(wp.x, wp.y, cam, width, height);
             const ex = ds.currentScreenX;
             const ey = ds.currentScreenY;
-            const angle = getPointAngle(ds.pointIndex, parent.numPoints);
+            const angle = isS2T ? Math.PI / 2 : getPointAngle(ds.pointIndex!, parent.numPoints);
             const [c1x, c1y, c2x, c2y] = getBezierControlPoints(pScreen.x, pScreen.y, ex, ey, angle);
             const ghostR = Math.max(20, parent.radius * CHILD_SCALE_RATIO * cam.zoom);
+            const wireColor = isS2T ? '#f97316' : '#b7ef70';
 
             ctx.save();
             ctx.beginPath();
             ctx.moveTo(pScreen.x, pScreen.y);
             ctx.bezierCurveTo(c1x, c1y, c2x, c2y, ex, ey);
-            ctx.strokeStyle = '#b7ef70';
-            ctx.lineWidth = 2;
+            ctx.strokeStyle = wireColor;
+            ctx.lineWidth = 2.2;
             ctx.setLineDash([6, 5]);
             ctx.stroke();
             ctx.setLineDash([]);
 
             ctx.beginPath();
             ctx.arc(ex, ey, ghostR, 0, TWO_PI);
-            ctx.fillStyle = 'rgba(183, 239, 112, 0.1)';
+            ctx.fillStyle = isS2T ? 'rgba(249, 115, 22, 0.12)' : 'rgba(183, 239, 112, 0.1)';
             ctx.fill();
-            ctx.strokeStyle = '#b7ef70';
+            ctx.strokeStyle = wireColor;
             ctx.lineWidth = 1.8;
             ctx.setLineDash([5, 4]);
             ctx.stroke();
@@ -2395,8 +2399,12 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
 
             ctx.font = '500 11px "DM Mono", monospace';
             ctx.textAlign = 'center';
-            ctx.fillStyle = '#e6f4d4';
-            ctx.fillText(`Branch at div ${ds.pointIndex + 1}/${parent.numPoints}`, ex, ey + ghostR + 18);
+            ctx.fillStyle = isS2T ? '#ffedd5' : '#e6f4d4';
+            ctx.fillText(
+              isS2T ? 'Connect or spawn triggered loop' : `Wire / branch div ${ds.pointIndex! + 1}/${parent.numPoints}`,
+              ex,
+              ey + ghostR + 18,
+            );
             ctx.restore();
           }
         }
