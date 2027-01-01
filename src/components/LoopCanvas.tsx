@@ -1925,7 +1925,34 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
                 ctx.font = `600 ${Math.max(8, Math.min(11, sR * 0.14)).toFixed(1)}px "DM Mono", monospace`;
                 ctx.textAlign = 'center';
                 ctx.textBaseline = 'middle';
-                ctx.fillText(loop.kind === 'audioInput' ? 'AUDIO IN' : 'MIDI IN', center.x, center.y + sR * 0.5);
+                ctx.fillText(
+                  loop.kind === 'signalToTrigger'
+                    ? 'SIG → TRG'
+                    : loop.kind === 'audioInput'
+                      ? 'AUDIO IN'
+                      : 'MIDI IN',
+                  center.x,
+                  center.y + sR * 0.5,
+                );
+              }
+              if (loop.kind === 'signalToTrigger' && sR >= 14) {
+                const cfg = normalizeSignalToTriggerData(loop.signalToTrigger);
+                if (sR >= 34) {
+                  ctx.globalAlpha = 0.82;
+                  ctx.font = `500 ${Math.max(8, Math.min(10, sR * 0.13)).toFixed(1)}px "DM Mono", monospace`;
+                  ctx.fillStyle = '#fdba74';
+                  ctx.fillText(`${cfg.thresholdDb} dB · ${cfg.eqBand.toUpperCase()}`, center.x, center.y - sR * 0.08);
+                }
+                const hx = center.x;
+                const hy = center.y + sR;
+                ctx.globalAlpha = 1;
+                ctx.beginPath();
+                ctx.arc(hx, hy, Math.max(5.5, Math.min(9, sR * 0.13)), 0, TWO_PI);
+                ctx.fillStyle = '#f97316';
+                ctx.fill();
+                ctx.strokeStyle = '#fff7ed';
+                ctx.lineWidth = 1.8;
+                ctx.stroke();
               }
             }
 
@@ -2854,6 +2881,18 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
               >
                 <Keyboard className="w-3.5 h-3.5 text-[#b08ef7]" />
                 Hardware MIDI In
+              </button>
+              <button
+                type="button"
+                data-testid="ctx-add-signal-to-trigger"
+                onClick={() => {
+                  onSpawnNonLoopRef.current('signalToTrigger', contextMenu.worldX, contextMenu.worldY);
+                  setContextMenu(null);
+                }}
+                className="w-full flex items-center gap-2 px-3 py-1.5 hover:bg-[#332012] text-[#fdba74] transition-colors cursor-pointer"
+              >
+                <Zap className="w-3.5 h-3.5 text-[#f97316]" />
+                Signal to Trigger
               </button>
               <button
                 type="button"
