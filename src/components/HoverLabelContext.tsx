@@ -1,56 +1,99 @@
-import React, { createContext, useContext, useState, useCallback, useMemo } from 'react';
+import React, { createContext, useContext, useState, useCallback, useMemo, useRef } from 'react';
 
-interface HoverLabelContextValue {
-  label: string | null;
-  setLabel: (label: string | null) => void;
-  bindHover: (text: string) => {
-    onMouseEnter: () => void;
-    onMouseLeave: () => void;
-    onFocus: () => void;
-    onBlur: () => void;
-  };
+export interface HoverBindHandlers {
+  onMouseEnter: () => void;
+  onMouseLeave: () => void;
+  onFocus: () => void;
+  onBlur: () => void;
 }
 
-const HoverLabelContext = createContext<HoverLabelContextValue>({
-  label: null,
-  setLabel: () => undefined,
-  bindHover: () => ({
-    onMouseEnter: () => undefined,
-    onMouseLeave: () => undefined,
-    onFocus: () => undefined,
-    onBlur: () => undefined,
-  }),
+interface HoverLabelActionsValue {
+  setLabel: (label: string | null) => void;
+  bindHover: (text: string) => HoverBindHandlers;
+}
+
+interface HoverLabelContextValue extends HoverLabelActionsValue {
+  label: string | null;
+}
+
+const NOOP_BIND: HoverBindHandlers = Object.freeze({
+  onMouseEnter: () => undefined,
+  onMouseLeave: () => undefined,
+  onFocus: () => undefined,
+  onBlur: () => undefined,
 });
+
+const HoverLabelValueContext = createContext<string | null>(null);
+const HoverLabelActionsContext = createContext<HoverLabelActionsValue>({
+  setLabel: () => undefined,
+  bindHover: () => NOOP_BIND,
+});
+
+const MAX_BIND_CACHE = 512;
 
 export const HoverLabelProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [label, setLabelState] = useState<string | null>(null);
+  const bindCacheRef = useRef<Map<string, HoverBindHandlers>>(new Map());
 
   const setLabel = useCallback((next: string | null) => {
-    setLabelState(next);
+    setLabelState((prev) => (prev === next ? prev : next));
   }, []);
 
-  const bindHover = useCallback(
-    (text: string) => ({
-      onMouseEnter: () => setLabelState(text),
-      onMouseLeave: () => setLabelState((prev) => (prev === text ? null : prev)),
-      onFocus: () => setLabelState(text),
-      onBlur: () => setLabelState((prev) => (prev === text ? null : prev)),
-    }),
-    [],
-  );
+  const bindHover = useCallback((text: string): HoverBindHandlers => {
+    const cache = bindCacheRef.current;
+    const existing = cache.get(text);
+    if (existing) return existing;
 
-  const value = useMemo(
-    () => ({ label, setLabel, bindHover }),
-    [label, setLabel, bindHover],
+    const handlers: HoverBindHandlers = Object.freeze({
+      onMouseEnter: () => setLabelState((prev) => (prev === text ? prev : text)),
+      onMouseLeave: () => setLabelState((prev) => (prev === text ? null : prev)),
+      onFocus: () => setLabelState((prev) => (prev === text ? prev : text)),
+      onBlur: () => setLabelState((prev) => (prev === text ? null : prev)),
+    });
+
+    if (cache.size >= MAX_BIND_CACHE) {
+      const oldest = cache.keys().next().value;
+      if (oldest !== undefined) cache.delete(oldest);
+    }
+    cache.set(text, handlers);
+    return handlers;
+  }, []);
+
+  // Stable reference for the lifetime of the provider — prevents hover-induced tree re-renders
+  const actionsValue = useMemo<HoverLabelActionsValue>(
+    () => ({ setLabel, bindHover }),
+    [setLabel, bindHover],
   );
 
   return (
-    <HoverLabelContext.Provider value={value}>
-      {children}
-    </HoverLabelContext.Provider>
+    <HoverLabelActionsContext.Provider value={actionsValue}>
+      <HoverLabelValueContext.Provider value={label}>
+        {children}
+      </HoverLabelValueContext.Provider>
+    </HoverLabelActionsContext.Provider>
   );
 };
 
-export function useHoverLabel() {
-  return useContext(HoverLabelContext);
+/**
+ * Subscribe only to stable hover actions (setLabel, bindHover) without re-rendering
+ * when the active hover label text changes.
+ */
+export function useHoverLabelActions(): HoverLabelActionsValue {
+  return useContext(HoverLabelActionsContext);
+}
+
+/**
+ * Subscribe only to the current hover label string (for the status readout).
+ */
+export function useHoverLabelValue(): string | null {
+  return useContext(HoverLabelValueContext);
+}
+
+/**
+ * Backward-compatible combined hook.
+ */
+export function useHoverLabel(): HoverLabelContextValue {
+  const label = useContext(HoverLabelValueContext);
+  const { setLabel, bindHover } = useContext(HoverLabelActionsContext);
+  return useMemo(() => ({ label, setLabel, bindHover }), [label, setLabel, bindHover]);
 }
