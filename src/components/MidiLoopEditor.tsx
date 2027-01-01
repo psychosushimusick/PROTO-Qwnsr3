@@ -67,9 +67,11 @@ export const MidiLoopEditor: React.FC<MidiLoopEditorProps> = React.memo(({
     });
   };
 
-  // Live 60fps playhead bar across piano roll
+  // Live 60fps GPU-composited playhead bar across piano roll (zero layout reflow)
   useEffect(() => {
     let raf = 0;
+    let wasVisible = false;
+    let lastPx = -1;
     const tick = () => {
       const el = playheadRef.current;
       if (el) {
@@ -77,10 +79,20 @@ export const MidiLoopEditor: React.FC<MidiLoopEditorProps> = React.memo(({
         const active = rt.isRootPlaying || rt.isTriggeredRunning || rt.isAuditioning;
         if (active) {
           const phase = rt.isAuditioning ? rt.auditionPhase : rt.phase;
-          el.style.opacity = '1';
-          el.style.left = `${(phase * 100).toFixed(2)}%`;
-        } else {
+          const containerW = el.parentElement?.clientWidth || 270;
+          const px = Math.round(phase * containerW * 2) / 2;
+          if (!wasVisible) {
+            el.style.opacity = '1';
+            wasVisible = true;
+          }
+          if (px !== lastPx) {
+            el.style.transform = `translate3d(${px}px, 0, 0)`;
+            lastPx = px;
+          }
+        } else if (wasVisible) {
           el.style.opacity = '0';
+          wasVisible = false;
+          lastPx = -1;
         }
       }
       raf = requestAnimationFrame(tick);
@@ -307,8 +319,8 @@ export const MidiLoopEditor: React.FC<MidiLoopEditorProps> = React.memo(({
           </div>
           <div
             ref={playheadRef}
-            className="pointer-events-none absolute top-0 bottom-0 w-[2px] bg-[#f4f8f0] shadow-[0_0_8px_rgba(255,255,255,0.65)]"
-            style={{ left: '0%', opacity: 0 }}
+            className="pointer-events-none absolute top-0 bottom-0 left-0 w-[2px] bg-[#f4f8f0] shadow-[0_0_8px_rgba(255,255,255,0.65)] will-change-transform"
+            style={{ transform: 'translate3d(0px, 0, 0)', opacity: 0 }}
           />
         </div>
       </div>
