@@ -1,9 +1,9 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Trash2, TrendingUp, Activity, Triangle, Minus } from 'lucide-react';
 import type { CurveLoopData, CurvePoint, LoopNode } from '../types/loop';
 import { clamp01, normalizeCurvePoints } from '../utils/loopMath';
 import { transportEngine } from '../engine/transportEngine';
-import { useHoverLabel } from './HoverLabelContext';
+import { useHoverLabelActions } from './HoverLabelContext';
 
 interface CurveLoopEditorProps {
   loop: LoopNode;
@@ -33,8 +33,8 @@ const PRESETS: Record<'ramp' | 'arch' | 'sine' | 'flat', CurvePoint[]> = {
   ],
 };
 
-export const CurveLoopEditor: React.FC<CurveLoopEditorProps> = ({ loop, onUpdateLoop }) => {
-  const { bindHover } = useHoverLabel();
+export const CurveLoopEditor: React.FC<CurveLoopEditorProps> = React.memo(({ loop, onUpdateLoop }) => {
+  const { bindHover } = useHoverLabelActions();
   const svgRef = useRef<SVGSVGElement>(null);
   const playheadRef = useRef<HTMLDivElement>(null);
   const readoutRef = useRef<HTMLSpanElement>(null);
@@ -52,9 +52,12 @@ export const CurveLoopEditor: React.FC<CurveLoopEditorProps> = ({ loop, onUpdate
     });
   };
 
-  // Live 60fps playhead line & normalized Y readout
+  // Live 60fps GPU-composited playhead line & dirty-checked normalized Y readout
   useEffect(() => {
     let raf = 0;
+    let wasVisible = false;
+    let lastPx = -1;
+    let lastReadout = '';
     const tick = () => {
       const rt = transportEngine.getRuntime(loop.id);
       const lineEl = playheadRef.current;
@@ -64,20 +67,35 @@ export const CurveLoopEditor: React.FC<CurveLoopEditorProps> = ({ loop, onUpdate
       if (lineEl) {
         if (active && !rt.isReceivingInput) {
           const p = rt.isAuditioning ? rt.auditionPhase : rt.phase;
-          lineEl.style.opacity = '1';
-          lineEl.style.left = `${(p * 100).toFixed(2)}%`;
-        } else {
+          const containerW = lineEl.parentElement?.clientWidth || 270;
+          const px = Math.round(p * containerW * 2) / 2;
+          if (!wasVisible) {
+            lineEl.style.opacity = '1';
+            wasVisible = true;
+          }
+          if (px !== lastPx) {
+            lineEl.style.transform = `translate3d(${px}px, 0, 0)`;
+            lastPx = px;
+          }
+        } else if (wasVisible) {
           lineEl.style.opacity = '0';
+          wasVisible = false;
+          lastPx = -1;
         }
       }
 
       if (valEl) {
+        let nextText: string;
         if (rt.currentCurveValue !== null) {
-          valEl.textContent = `y ${rt.currentCurveValue.toFixed(2)}`;
+          nextText = `y ${rt.currentCurveValue.toFixed(2)}`;
         } else if (rt.isReceivingInput) {
-          valEl.textContent = 'capturing';
+          nextText = 'capturing';
         } else {
-          valEl.textContent = `${points.length} pts`;
+          nextText = `${points.length} pts`;
+        }
+        if (nextText !== lastReadout) {
+          valEl.textContent = nextText;
+          lastReadout = nextText;
         }
       }
 
@@ -139,17 +157,17 @@ export const CurveLoopEditor: React.FC<CurveLoopEditorProps> = ({ loop, onUpdate
     if (selectedPointId === ptId) setSelectedPointId(null);
   };
 
-  const pathD =
-    points.length > 0
-      ? points
-          .map((p, i) => `${i === 0 ? 'M' : 'L'} ${(p.x * 100).toFixed(2)} ${((1 - p.y) * 100).toFixed(2)}`)
-          .join(' ')
-      : '';
-
-  const areaD =
-    points.length > 1
-      ? `${pathD} L ${(points[points.length - 1].x * 100).toFixed(2)} 100 L ${(points[0].x * 100).toFixed(2)} 100 Z`
-      : '';
+  const { pathD, areaD } = useMemo(() => {
+    if (points.length === 0) return { pathD: '', areaD: '' };
+    const pD = points
+      .map((p, i) => `${i === 0 ? 'M' : 'L'} ${(p.x * 100).toFixed(2)} ${((1 - p.y) * 100).toFixed(2)}`)
+      .join(' ');
+    const aD =
+      points.length > 1
+        ? `${pD} L ${(points[points.length - 1].x * 100).toFixed(2)} 100 L ${(points[0].x * 100).toFixed(2)} 100 Z`
+        : '';
+    return { pathD: pD, areaD: aD };
+  }, [points]);
 
   const selectedPt = selectedPointId ? points.find((p) => p.id === selectedPointId) ?? null : null;
 
@@ -307,8 +325,8 @@ export const CurveLoopEditor: React.FC<CurveLoopEditorProps> = ({ loop, onUpdate
 
         <div
           ref={playheadRef}
-          className="pointer-events-none absolute top-0 bottom-0 w-[2px] bg-[#fff4e6] shadow-[0_0_8px_rgba(255,244,230,0.6)]"
-          style={{ left: '0%', opacity: 0 }}
+          className="pointer-events-none absolute top-0 bottom-0 left-0 w-[2px] bg-[#fff4e6] shadow-[0_0_8px_rgba(255,244,230,0.6)] will-change-transform"
+          style={{ transform: 'translate3d(0px, 0, 0)', opacity: 0 }}
         />
       </div>
 
@@ -366,4 +384,5 @@ export const CurveLoopEditor: React.FC<CurveLoopEditorProps> = ({ loop, onUpdate
       )}
     </div>
   );
-};
+});
+CurveLoopEditor.displayName = 'CurveLoopEditor';
