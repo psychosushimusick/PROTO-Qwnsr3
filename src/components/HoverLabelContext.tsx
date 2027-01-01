@@ -1,4 +1,5 @@
-import React, { createContext, useContext, useState, useCallback, useMemo, useRef } from 'react';
+import React, { createContext, useContext, useState, useCallback, useMemo, useRef, useEffect } from 'react';
+import { getVisualCacheBudget, registerCacheTrimmer } from '../utils/visualProfile';
 
 export interface HoverBindHandlers {
   onMouseEnter: () => void;
@@ -29,11 +30,21 @@ const HoverLabelActionsContext = createContext<HoverLabelActionsValue>({
   bindHover: () => NOOP_BIND,
 });
 
-const MAX_BIND_CACHE = 512;
-
 export const HoverLabelProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [label, setLabelState] = useState<string | null>(null);
   const bindCacheRef = useRef<Map<string, HoverBindHandlers>>(new Map());
+
+  useEffect(() => {
+    return registerCacheTrimmer(() => {
+      const cache = bindCacheRef.current;
+      const limit = getVisualCacheBudget().maxHoverEntries;
+      while (cache.size > limit) {
+        const oldest = cache.keys().next().value;
+        if (oldest === undefined) break;
+        cache.delete(oldest);
+      }
+    });
+  }, []);
 
   const setLabel = useCallback((next: string | null) => {
     setLabelState((prev) => (prev === next ? prev : next));
@@ -51,9 +62,11 @@ export const HoverLabelProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       onBlur: () => setLabelState((prev) => (prev === text ? null : prev)),
     });
 
-    if (cache.size >= MAX_BIND_CACHE) {
+    const maxEntries = getVisualCacheBudget().maxHoverEntries;
+    while (cache.size >= maxEntries) {
       const oldest = cache.keys().next().value;
-      if (oldest !== undefined) cache.delete(oldest);
+      if (oldest === undefined) break;
+      cache.delete(oldest);
     }
     cache.set(text, handlers);
     return handlers;
