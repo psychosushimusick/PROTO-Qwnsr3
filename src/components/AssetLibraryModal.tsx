@@ -270,7 +270,98 @@ export const AssetLibraryModal: React.FC<AssetLibraryModalProps> = ({
           </div>
         </div>
 
-        {/* BODY_PLACEHOLDER */}
+        {/* Body: Folders & Assets */}
+        <div className="flex-1 overflow-y-auto p-4 space-y-2">
+          {error && (
+            <div className="px-3 py-2 rounded-lg bg-red-500/15 border border-red-500/30 text-xs text-red-200">
+              {error}
+            </div>
+          )}
+
+          {loading ? (
+            <div className="py-12 text-center text-xs text-zinc-400">Scanning canvas asset folders…</div>
+          ) : childFolders.length === 0 && filesInCurrentFolder.length === 0 ? (
+            <div className="py-12 text-center space-y-2">
+              <p className="text-sm text-zinc-300 font-medium">
+                No {kindLabel.toLowerCase()} found{currentFolder ? ` in ${currentFolder}` : ''}.
+              </p>
+              <p className="text-xs text-zinc-500">
+                Import a file from disk or place files inside this canvas&apos;s <code className="text-zinc-300">assets/</code> folder.
+              </p>
+            </div>
+          ) : (
+            <div className="space-y-1.5">
+              {/* Subfolders */}
+              {childFolders.map((folder) => {
+                const label = folder.split('/').pop() ?? folder;
+                const count = kindFiltered.filter((e) => {
+                  const fp = getFolderPath(e);
+                  return fp === folder || fp.startsWith(`${folder}/`);
+                }).length;
+                return (
+                  <button
+                    key={folder}
+                    type="button"
+                    data-testid={`asset-library-folder-${label}`}
+                    onClick={() => setCurrentFolder(folder)}
+                    className="w-full flex items-center justify-between px-3 py-2.5 rounded-xl bg-zinc-900/60 hover:bg-zinc-800/80 border border-white/5 hover:border-white/15 transition-colors text-left"
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <Folder className="w-4 h-4 text-amber-400 shrink-0" />
+                      <span className="text-xs font-medium text-zinc-100 truncate">{label}</span>
+                    </div>
+                    <div className="flex items-center gap-2 text-[11px] text-zinc-400 shrink-0">
+                      <span>{count} {count === 1 ? 'item' : 'items'}</span>
+                      <ChevronRight className="w-3.5 h-3.5 text-zinc-500" />
+                    </div>
+                  </button>
+                );
+              })}
+
+              {/* Asset Files */}
+              {filesInCurrentFolder.map((entry) => {
+                const isBusy = busyPath === entry.assetPath;
+                return (
+                  <button
+                    key={entry.assetPath}
+                    type="button"
+                    disabled={isBusy}
+                    data-testid={`asset-library-item-${entry.fileName}`}
+                    onClick={() => void handleSelect(entry)}
+                    className="w-full flex items-center justify-between px-3 py-2.5 rounded-xl bg-zinc-900/40 hover:bg-zinc-800/90 border border-white/5 hover:border-white/20 transition-colors text-left disabled:opacity-50"
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <KindIcon className="w-4 h-4 shrink-0" style={{ color: accentColor }} />
+                      <div className="min-w-0">
+                        <div className="text-xs font-medium text-zinc-100 truncate">{entry.fileName}</div>
+                        <div className="text-[10px] text-zinc-500 font-mono truncate">
+                          {getFolderPath(entry)} · {formatBytes(entry.sizeBytes)}
+                        </div>
+                      </div>
+                    </div>
+                    <span
+                      className="px-2.5 py-1 rounded-lg text-[11px] font-medium shrink-0"
+                      style={{ backgroundColor: `${accentColor}20`, color: accentColor }}
+                    >
+                      {isBusy ? 'Loading…' : 'Load'}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        {/* Footer */}
+        <div className="px-5 py-2.5 border-t border-white/10 bg-zinc-900/50 flex items-center justify-between text-[11px] text-zinc-400">
+          <div className="flex items-center gap-1.5">
+            <FolderOpen className="w-3.5 h-3.5 text-zinc-500" />
+            <span>
+              {kindFiltered.length} compatible {kindFiltered.length === 1 ? 'asset' : 'assets'} in canvas
+            </span>
+          </div>
+          <span>Click any asset to load directly into {targetLoopName}</span>
+        </div>
       </div>
     </div>
   );
