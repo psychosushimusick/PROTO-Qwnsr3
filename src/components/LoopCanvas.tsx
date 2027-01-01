@@ -22,6 +22,7 @@ import {
   Mic,
   Keyboard,
   SlidersHorizontal,
+  Zap,
 } from 'lucide-react';
 import type {
   CameraState,
@@ -32,7 +33,17 @@ import type {
   LoopNode,
   NonLoopKind,
   PointHandleHit,
+  TriggerConnection,
 } from '../types/loop';
+import { mergeTriggerConnections } from '../utils/loopMath';
+import {
+  createTouchGestureState,
+  onTouchPointerDown,
+  onTouchPointerMove,
+  onTouchPointerUpOrCancel,
+  type TouchGestureState,
+} from '../utils/touchGestures';
+import { normalizeSignalToTriggerData } from '../engine/signalToTrigger';
 import {
   CHILD_SCALE_RATIO,
   CURVE_COLOR,
@@ -77,6 +88,7 @@ interface LoopCanvasProps {
   canvasId: string;
   bpm: number;
   loops: LoopNode[];
+  triggerConnections?: TriggerConnection[];
   selectedLoopIds: string[];
   playingRootIds: string[];
   auditioningIds: string[];
@@ -90,7 +102,8 @@ interface LoopCanvasProps {
   onToggleRootPlay: (rootId: string) => void;
   onToggleAudition: (loopId: string) => void;
   onTogglePoint: (loopId: string, pointIndex: number) => void;
-  onSpawnChildLoop: (parentId: string, pointIndex: number, worldX: number, worldY: number, mode?: LoopMode, kind?: LoopKind) => void;
+  onSpawnChildLoop: (parentId: string, pointIndex: number | null, worldX: number, worldY: number, mode?: LoopMode, kind?: LoopKind) => void;
+  onAddTriggerConnection?: (fromLoopId: string, fromPointIndex: number | null, toLoopId: string) => void;
   onSpawnRootLoopAtCoords: (worldX: number, worldY: number, mode: LoopMode, kind?: LoopKind) => void;
   onSpawnNonLoopAtCoords: (kind: NonLoopKind, worldX: number, worldY: number, options?: { fxType?: FxType }) => void;
   onResizeNode: (loopId: string, nextRadius: number) => void;
