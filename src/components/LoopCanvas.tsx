@@ -387,6 +387,7 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
   canvasId,
   bpm,
   loops,
+  triggerConnections = [],
   selectedLoopIds,
   playingRootIds,
   auditioningIds,
@@ -401,6 +402,7 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
   onToggleAudition,
   onTogglePoint,
   onSpawnChildLoop,
+  onAddTriggerConnection,
   onSpawnRootLoopAtCoords,
   onSpawnNonLoopAtCoords,
   onResizeNode,
@@ -424,6 +426,9 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
   const lastFittedCanvasIdRef = useRef<string | null>(null);
 
   const loopsRef = useRef<LoopNode[]>(loops);
+  const triggerConnectionsRef = useRef<TriggerConnection[]>(triggerConnections);
+  const onAddTriggerConnectionRef = useRef(onAddTriggerConnection);
+  const touchGestureRef = useRef<TouchGestureState>(createTouchGestureState());
   const selectedIdsRef = useRef<string[]>(selectedLoopIds);
   const onSelectRef = useRef(onSelectLoops);
   const onTogglePointRef = useRef(onTogglePoint);
@@ -441,6 +446,8 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
   recentlyAddedRef.current = recentlyAddedId;
 
   loopsRef.current = loops;
+  triggerConnectionsRef.current = triggerConnections;
+  onAddTriggerConnectionRef.current = onAddTriggerConnection;
   selectedIdsRef.current = selectedLoopIds;
   onSelectRef.current = onSelectLoops;
   onTogglePointRef.current = onTogglePoint;
