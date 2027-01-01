@@ -1040,7 +1040,7 @@ function QwnsrApp() {
   const handleSpawnChildLoop = useCallback(
     (
       parentId: string,
-      pointIndex: number,
+      pointIndex: number | null,
       worldX: number,
       worldY: number,
       mode: LoopMode = 'continuous',
@@ -1049,23 +1049,44 @@ function QwnsrApp() {
       if (!activeCanvas) return;
       const parent = activeCanvas.loops.find((l) => l.id === parentId);
       if (!parent) return;
-      const draft = createChildLoop(
-        parent,
-        pointIndex,
-        worldX,
-        worldY,
-        activeCanvas.loops.length,
-        mode,
-        kind,
-        activeCanvas.loops,
-      );
+
+      const isFromS2T = pointIndex === null || parent.kind === 'signalToTrigger';
+      const draft = isFromS2T
+        ? createRootLoop(
+            worldX,
+            worldY,
+            getRootLoops(activeCanvas.loops).length,
+            mode,
+            kind,
+            undefined,
+            false,
+            activeCanvas.loops,
+          )
+        : createChildLoop(
+            parent,
+            pointIndex,
+            worldX,
+            worldY,
+            activeCanvas.loops.length,
+            mode,
+            kind,
+            activeCanvas.loops,
+          );
       const safePos = findNonOverlappingPosition(activeCanvas.loops, worldX, worldY, draft.radius, mode, 28);
       const nextChild: LoopNode = { ...draft, x: safePos.x, y: safePos.y };
       const nextLoops = resolveNodeCollisions([...activeCanvas.loops, nextChild], new Set([parentId]));
-      updateActiveCanvas((c) => ({ ...c, loops: nextLoops }), { immediate: true });
+      const wire = {
+        id: `trig-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+        fromLoopId: parentId,
+        fromPointIndex: isFromS2T ? null : pointIndex,
+        toLoopId: nextChild.id,
+      };
+      const nextConns = [...(activeCanvas.triggerConnections ?? []), wire];
+      updateActiveCanvas((c) => ({ ...c, loops: nextLoops, triggerConnections: nextConns }), { immediate: true });
       setSelectedLoopIds([nextChild.id]);
       markRecentlyAdded(nextChild.id);
       transportEngine.setLoops(nextLoops);
+      transportEngine.setTriggerConnections(nextConns);
       transportEngine.pulsePointPreview(nextChild, 0);
       pushToast(`Added ${nextChild.name}`, 'success');
     },
