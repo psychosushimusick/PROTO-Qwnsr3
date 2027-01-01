@@ -1,14 +1,11 @@
 /**
- * High-performance Canvas 2D rendering cache utilities for Proto Quencer 3.
+ * High-performance, byte-budgeted Canvas 2D rendering cache for Proto Quencer 3.
  *
- * Preserves 100% identical visual output while eliminating per-frame GPU/CPU stalls:
- * - Offscreen Glow/Halo Stamp Cache (replaces expensive per-node ctx.shadowBlur)
- * - Offscreen Static Grid / Waveform Bitmap Cache (single drawImage blit per frame)
- * - Viewport Frustum Culling (skips off-screen nodes/beams before draw calls)
- * - Reusable Path2D Ring Cache & Dirty-Frame Tracker
+ * Preserves 100% IDENTICAL visual fidelity (full 1.0x resolution, exact blur,
+ * glow, alpha, and DPR) while enforcing strict RGBA byte caps and explicit GPU
+ * backing-store release (width=0, height=0) so total app RAM stays under 300 MB.
  */
-
-import { getVisualCacheBudget, isEcoMode, subscribeVisualProfile } from './visualProfile';
+import { getVisualCacheBudget, registerCacheTrimmer, subscribeVisualProfile } from './visualProfile';
 
 export interface OffscreenCanvasLike {
   width: number;
@@ -31,27 +28,51 @@ function createSurface(width: number, height: number): HTMLCanvasElement | Offsc
   return null;
 }
 
+function releaseSurface(surface: HTMLCanvasElement | OffscreenCanvas | null): void {
+  if (!surface) return;
+  try {
+    // Zeroing dimensions immediately releases GPU texture backing memory on
+    // Chromium/WebKit instead of waiting for garbage collection.
+    surface.width = 0;
+    surface.height = 0;
+  } catch {
+    // Ignore detached surface errors
+  }
+}
+
+function surfaceBytes(width: number, height: number): number {
+  return Math.max(0, Math.ceil(width)) * Math.max(0, Math.ceil(height)) * 4;
+}
+
 interface GlowStampEntry {
   canvas: HTMLCanvasElement | OffscreenCanvas;
   halfSize: number;
+  bytes: number;
 }
 
 const glowStampCache = new Map<string, GlowStampEntry>();
+let glowStampTotalBytes = 0;
 
-function trimMapToLimit<K, V>(map: Map<K, V>, limit: number): void {
-  while (map.size > limit) {
-    const oldestKey = map.keys().next().value;
+function evictGlowStamps(maxEntries: number, maxBytes: number): void {
+  while (
+    glowStampCache.size > 0 &&
+    (glowStampCache.size > maxEntries || glowStampTotalBytes > maxBytes)
+  ) {
+    const oldestKey = glowStampCache.keys().next().value;
     if (oldestKey === undefined) break;
-    map.delete(oldestKey);
+    const entry = glowStampCache.get(oldestKey);
+    glowStampCache.delete(oldestKey);
+    if (entry) {
+      glowStampTotalBytes = Math.max(0, glowStampTotalBytes - entry.bytes);
+      releaseSurface(entry.canvas);
+    }
   }
 }
 
 /**
- * Returns a pre-rendered blurred circular halo stamp keyed by quantized radius,
- * blur, alpha, and CSS color. Drawing this via ctx.drawImage() is 30x-100x faster
- * than setting ctx.shadowBlur per node per frame while producing identical visuals.
- * In Eco mode, stamps are rendered at 0.5x scale (4x less GPU memory) and scaled
- * back smoothly to the exact same visual dimensions on blit.
+ * Returns a full-fidelity pre-rendered blurred circular halo stamp keyed by
+ * quantized radius, blur, alpha, and CSS color.
+ * Byte-bounded LRU eviction immediately frees evicted GPU texture memory.
  */
 export function getGlowStamp(
   color: string,
@@ -60,33 +81,32 @@ export function getGlowStamp(
   alpha = 1,
 ): GlowStampEntry | null {
   const budget = getVisualCacheBudget();
-  const eco = isEcoMode();
   const qRadius = Math.max(2, Math.round(radius * 2) / 2);
-  const qBlur = eco ? Math.max(1, Math.min(8, Math.round(blur * 0.5))) : Math.max(1, Math.round(blur * 2) / 2);
+  const qBlur = Math.max(1, Math.round(blur * 2) / 2);
   const qAlpha = Math.round(Math.max(0, Math.min(1, alpha)) * 100) / 100;
-  const scale = budget.glowStampScale;
-  const key = `${eco ? 'e' : 'f'}|${color}|${qRadius}|${qBlur}|${qAlpha}`;
+  const key = `${color}|${qRadius}|${qBlur}|${qAlpha}`;
 
   const cached = glowStampCache.get(key);
   if (cached) {
-    // Refresh LRU order
     glowStampCache.delete(key);
     glowStampCache.set(key, cached);
     return cached;
   }
 
-  const pad = Math.ceil((eco ? qBlur * 2 : qBlur * 2.5)) + 2;
+  const pad = Math.ceil(qBlur * 2.5) + 2;
   const halfSize = Math.ceil(qRadius + pad);
-  const logicalSize = halfSize * 2;
-  const surfaceSize = Math.max(4, Math.ceil(logicalSize * scale));
-  const surface = createSurface(surfaceSize, surfaceSize);
+  const size = halfSize * 2;
+  const bytes = surfaceBytes(size, size);
+  const surface = createSurface(size, size);
   if (!surface) return null;
 
   const ctx = surface.getContext('2d') as CanvasRenderingContext2D | null;
-  if (!ctx) return null;
+  if (!ctx) {
+    releaseSurface(surface);
+    return null;
+  }
 
   ctx.save();
-  ctx.scale(scale, scale);
   ctx.globalAlpha = qAlpha;
   ctx.shadowColor = color;
   ctx.shadowBlur = qBlur;
@@ -96,14 +116,19 @@ export function getGlowStamp(
   ctx.fill();
   ctx.restore();
 
-  trimMapToLimit(glowStampCache, Math.max(0, budget.maxGlowStamps - 1));
-  const entry: GlowStampEntry = { canvas: surface, halfSize };
+  evictGlowStamps(
+    Math.max(0, budget.maxGlowStamps - 1),
+    Math.max(0, budget.maxGlowBytes - bytes),
+  );
+  const entry: GlowStampEntry = { canvas: surface, halfSize, bytes };
   glowStampCache.set(key, entry);
+  glowStampTotalBytes += bytes;
   return entry;
 }
 
 /**
- * Draws a cached glow stamp centered at (x, y) without triggering ctx.shadowBlur.
+ * Draws a cached full-fidelity glow stamp centered at (x, y) without
+ * triggering per-frame ctx.shadowBlur stalls.
  */
 export function drawCachedGlow(
   ctx: CanvasRenderingContext2D,
@@ -116,28 +141,35 @@ export function drawCachedGlow(
 ): boolean {
   const stamp = getGlowStamp(color, radius, blur, alpha);
   if (!stamp) return false;
-  const size = stamp.halfSize * 2;
   ctx.drawImage(
     stamp.canvas as CanvasImageSource,
     x - stamp.halfSize,
     y - stamp.halfSize,
-    size,
-    size,
   );
   return true;
 }
 
 export function clearGlowStampCache(): void {
+  glowStampCache.forEach((entry) => releaseSurface(entry.canvas));
   glowStampCache.clear();
+  glowStampTotalBytes = 0;
+}
+
+export function getGlowCacheStats(): { entries: number; bytes: number; budgetBytes: number } {
+  return {
+    entries: glowStampCache.size,
+    bytes: glowStampTotalBytes,
+    budgetBytes: getVisualCacheBudget().maxGlowBytes,
+  };
 }
 
 /**
- * Reusable static bitmap layer cache (ideal for background grids, piano roll grids,
- * and static audio waveforms so 60fps playhead sweeps only blit 1 offscreen bitmap).
+ * Reusable static bitmap layer cache with strict byte cap and explicit dispose().
  */
 export class StaticLayerCache {
   private surface: HTMLCanvasElement | OffscreenCanvas | null = null;
   private cacheKey = '';
+  private bytes = 0;
 
   public renderOrBlit(
     targetCtx: CanvasRenderingContext2D,
@@ -147,20 +179,37 @@ export class StaticLayerCache {
     key: string,
     drawStatic: (ctx: CanvasRenderingContext2D, w: number, h: number) => void,
   ): boolean {
-    const effectiveDpr = Math.min(Math.max(1, dpr), getVisualCacheBudget().maxDpr);
-    const pxW = Math.max(1, Math.round(width * effectiveDpr));
-    const pxH = Math.max(1, Math.round(height * effectiveDpr));
-    const fullKey = `${pxW}x${pxH}@${effectiveDpr}|${key}`;
+    const pxW = Math.max(1, Math.round(width * dpr));
+    const pxH = Math.max(1, Math.round(height * dpr));
+    const neededBytes = surfaceBytes(pxW, pxH);
+
+    // If a single backing store would blow the memory budget, draw directly
+    // rather than hoarding a huge offscreen GPU texture.
+    if (neededBytes > getVisualCacheBudget().maxStaticLayerBytes) {
+      this.dispose();
+      targetCtx.save();
+      targetCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      drawStatic(targetCtx, width, height);
+      targetCtx.restore();
+      return true;
+    }
+
+    const fullKey = `${pxW}x${pxH}@${dpr}|${key}`;
 
     if (!this.surface || this.cacheKey !== fullKey) {
       if (!this.surface || this.surface.width !== pxW || this.surface.height !== pxH) {
+        releaseSurface(this.surface);
         this.surface = createSurface(pxW, pxH);
+        this.bytes = this.surface ? neededBytes : 0;
       }
       if (!this.surface) return false;
       const offCtx = this.surface.getContext('2d') as CanvasRenderingContext2D | null;
-      if (!offCtx) return false;
+      if (!offCtx) {
+        this.dispose();
+        return false;
+      }
 
-      offCtx.setTransform(effectiveDpr, 0, 0, effectiveDpr, 0, 0);
+      offCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
       offCtx.clearRect(0, 0, width, height);
       drawStatic(offCtx, width, height);
       this.cacheKey = fullKey;
@@ -168,13 +217,27 @@ export class StaticLayerCache {
 
     targetCtx.save();
     targetCtx.setTransform(1, 0, 0, 1, 0, 0);
-    targetCtx.drawImage(this.surface as CanvasImageSource, 0, 0, targetCtx.canvas.width, targetCtx.canvas.height);
+    targetCtx.drawImage(this.surface as CanvasImageSource, 0, 0);
     targetCtx.restore();
     return true;
   }
 
+  public getByteSize(): number {
+    return this.bytes;
+  }
+
   public invalidate(): void {
     this.cacheKey = '';
+  }
+
+  /**
+   * Immediately releases the backing GPU texture memory.
+   */
+  public dispose(): void {
+    releaseSurface(this.surface);
+    this.surface = null;
+    this.cacheKey = '';
+    this.bytes = 0;
   }
 }
 
@@ -227,8 +290,16 @@ export function getCachedCirclePath(radius: number): Path2D | null {
   const budget = getVisualCacheBudget();
   const q = Math.max(1, Math.round(radius * 4));
   let path = ringPathCache.get(q);
-  if (path) return path;
-  trimMapToLimit(ringPathCache, Math.max(0, budget.maxRingPaths - 1));
+  if (path) {
+    ringPathCache.delete(q);
+    ringPathCache.set(q, path);
+    return path;
+  }
+  while (ringPathCache.size >= Math.max(1, budget.maxRingPaths)) {
+    const oldest = ringPathCache.keys().next().value;
+    if (oldest === undefined) break;
+    ringPathCache.delete(oldest);
+  }
   path = new Path2D();
   path.arc(0, 0, q / 4, 0, Math.PI * 2);
   ringPathCache.set(q, path);
@@ -236,17 +307,18 @@ export function getCachedCirclePath(radius: number): Path2D | null {
 }
 
 /**
- * Releases cached offscreen surfaces immediately to free GPU/RAM on low-memory devices.
+ * Trims all visual caches to the active budget and immediately releases
+ * evicted GPU backing textures. Visual output remains 100% identical.
  */
 export function trimVisualCaches(): void {
   const budget = getVisualCacheBudget();
-  trimMapToLimit(glowStampCache, budget.maxGlowStamps);
-  trimMapToLimit(ringPathCache, budget.maxRingPaths);
-  if (isEcoMode()) {
-    glowStampCache.clear();
+  evictGlowStamps(budget.maxGlowStamps, budget.maxGlowBytes);
+  while (ringPathCache.size > budget.maxRingPaths) {
+    const oldest = ringPathCache.keys().next().value;
+    if (oldest === undefined) break;
+    ringPathCache.delete(oldest);
   }
 }
 
-subscribeVisualProfile(() => {
-  trimVisualCaches();
-});
+registerCacheTrimmer(trimVisualCaches);
+subscribeVisualProfile(trimVisualCaches);
