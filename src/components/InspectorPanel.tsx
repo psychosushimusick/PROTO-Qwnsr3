@@ -871,6 +871,189 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               );
             })()}
 
+            {selectedLoop.kind === 'signalToTrigger' && (() => {
+              const cfg = normalizeSignalToTriggerData(selectedLoop.signalToTrigger);
+              const updateCfg = (patch: Partial<typeof cfg>) => {
+                onUpdateLoop(selectedLoop.id, {
+                  signalToTrigger: { ...cfg, ...patch },
+                });
+              };
+              const bands: Array<{ id: SignalEqBand; label: string }> = [
+                { id: 'full', label: 'Full' },
+                { id: 'low', label: 'Low' },
+                { id: 'mid', label: 'Mid' },
+                { id: 'high', label: 'High' },
+                { id: 'bandpass', label: 'Band' },
+              ];
+              const dirs: Array<{ id: TriggerCrossingMode; label: string }> = [
+                { id: 'rising', label: 'Rising' },
+                { id: 'falling', label: 'Falling' },
+                { id: 'both', label: 'Both' },
+              ];
+              const midiModes: Array<{ id: MidiNoteFilterMode; label: string }> = [
+                { id: 'all', label: 'All Notes' },
+                { id: 'note', label: 'Single Note' },
+                { id: 'range', label: 'Note Range' },
+              ];
+              return (
+                <div
+                  data-testid="inspector-signal-to-trigger"
+                  className="p-3.5 border-b border-[#262e24] space-y-3"
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="font-mono text-[10px] text-[#f97316] uppercase tracking-wider font-semibold">
+                      Signal to Trigger
+                    </span>
+                    <span className="font-mono text-[9px] text-[#8d9a87]">
+                      Audio / MIDI pass-through
+                    </span>
+                  </div>
+
+                  {/* Audio Detection */}
+                  <div className="space-y-2 p-2.5 rounded-lg bg-[#161b15] border border-[#283127]">
+                    <span className="block font-mono text-[9.5px] text-[#c7d3c1] uppercase tracking-wider">
+                      Audio Detection
+                    </span>
+
+                    <div>
+                      <div className="flex justify-between font-mono text-[10px] text-[#8d9a87] mb-1">
+                        <span>Threshold</span>
+                        <span data-testid="s2t-threshold-value" className="tabular-nums text-[#e6ede0]">
+                          {cfg.thresholdDb} dB
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        data-testid="s2t-threshold-slider"
+                        min={-60}
+                        max={0}
+                        step={1}
+                        value={cfg.thresholdDb}
+                        onChange={(e) => updateCfg({ thresholdDb: Number(e.target.value) })}
+                        className="loop-slider w-full"
+                      />
+                    </div>
+
+                    <div>
+                      <span className="block font-mono text-[10px] text-[#8d9a87] mb-1">Crossing</span>
+                      <div className="grid grid-cols-3 gap-1 bg-[#121611] p-0.5 rounded border border-[#2a3328]">
+                        {dirs.map((d) => (
+                          <button
+                            key={d.id}
+                            type="button"
+                            data-testid={`s2t-direction-${d.id}`}
+                            aria-pressed={cfg.crossingMode === d.id}
+                            onClick={() => updateCfg({ crossingMode: d.id })}
+                            className={`py-1 rounded font-mono text-[9.5px] cursor-pointer transition-colors ${
+                              cfg.crossingMode === d.id
+                                ? 'bg-[#3b2414] text-[#fb923c] font-semibold'
+                                : 'text-[#879481] hover:text-white'
+                            }`}
+                          >
+                            {d.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div>
+                      <span className="block font-mono text-[10px] text-[#8d9a87] mb-1">Sidechain EQ Band</span>
+                      <div className="grid grid-cols-5 gap-1 bg-[#121611] p-0.5 rounded border border-[#2a3328]">
+                        {bands.map((b) => (
+                          <button
+                            key={b.id}
+                            type="button"
+                            data-testid={`s2t-eq-${b.id}`}
+                            aria-pressed={cfg.eqBand === b.id}
+                            onClick={() => updateCfg({ eqBand: b.id })}
+                            className={`py-1 rounded font-mono text-[9px] cursor-pointer transition-colors ${
+                              cfg.eqBand === b.id
+                                ? 'bg-[#3b2414] text-[#fb923c] font-semibold'
+                                : 'text-[#879481] hover:text-white'
+                            }`}
+                          >
+                            {b.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    {cfg.eqBand !== 'full' && (
+                      <div className="grid grid-cols-2 gap-2">
+                        <div>
+                          <div className="flex justify-between font-mono text-[9.5px] text-[#8d9a87] mb-0.5">
+                            <span>Freq</span>
+                            <span className="tabular-nums text-[#e6ede0]">{Math.round(cfg.eqFrequencyHz)} Hz</span>
+                          </div>
+                          <input
+                            type="range"
+                            data-testid="s2t-eq-freq-slider"
+                            min={40}
+                            max={12000}
+                            step={10}
+                            value={cfg.eqFrequencyHz}
+                            onChange={(e) => updateCfg({ eqFrequencyHz: Number(e.target.value) })}
+                            className="loop-slider w-full"
+                          />
+                        </div>
+                        <div>
+                          <div className="flex justify-between font-mono text-[9.5px] text-[#8d9a87] mb-0.5">
+                            <span>Q</span>
+                            <span className="tabular-nums text-[#e6ede0]">{cfg.eqQ.toFixed(1)}</span>
+                          </div>
+                          <input
+                            type="range"
+                            data-testid="s2t-eq-q-slider"
+                            min={0.3}
+                            max={8}
+                            step={0.1}
+                            value={cfg.eqQ}
+                            onChange={(e) => updateCfg({ eqQ: Number(e.target.value) })}
+                            className="loop-slider w-full"
+                          />
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="grid grid-cols-2 gap-2">
+                      <div>
+                        <div className="flex justify-between font-mono text-[9.5px] text-[#8d9a87] mb-0.5">
+                          <span>Hysteresis</span>
+                          <span className="tabular-nums text-[#e6ede0]">{cfg.hysteresisDb} dB</span>
+                        </div>
+                        <input
+                          type="range"
+                          min={0.5}
+                          max={12}
+                          step={0.5}
+                          value={cfg.hysteresisDb}
+                          onChange={(e) => updateCfg({ hysteresisDb: Number(e.target.value) })}
+                          className="loop-slider w-full"
+                        />
+                      </div>
+                      <div>
+                        <div className="flex justify-between font-mono text-[9.5px] text-[#8d9a87] mb-0.5">
+                          <span>Debounce</span>
+                          <span className="tabular-nums text-[#e6ede0]">{cfg.debounceMs} ms</span>
+                        </div>
+                        <input
+                          type="range"
+                          min={10}
+                          max={500}
+                          step={10}
+                          value={cfg.debounceMs}
+                          onChange={(e) => updateCfg({ debounceMs: Number(e.target.value) })}
+                          className="loop-slider w-full"
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* S2T_MIDI_SECTION */}
+                </div>
+              );
+            })()}
+
             {renderProximityBeamsList()}
           </>
         ) : (
