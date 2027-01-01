@@ -12,7 +12,7 @@ interface ToastHostProps {
   onDismiss: (id: number) => void;
 }
 
-export const ToastHost: React.FC<ToastHostProps> = ({ toasts, onDismiss }) => {
+export const ToastHost: React.FC<ToastHostProps> = React.memo(({ toasts, onDismiss }) => {
   if (toasts.length === 0) return null;
 
   return (
@@ -51,4 +51,5 @@ export const ToastHost: React.FC<ToastHostProps> = ({ toasts, onDismiss }) => {
       })}
     </div>
   );
-};
+});
+ToastHost.displayName = 'ToastHost';
