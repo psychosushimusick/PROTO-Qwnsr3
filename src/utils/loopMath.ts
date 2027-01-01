@@ -55,6 +55,46 @@ export const CURVE_COLOR = '#f2a66d';      // soft apricot (curve loop)
 export const WAITING_OUTER_RAIL_FACTOR = 1.13;
 export const DATA_HANDLE_OFFSET_FACTOR = 0.54;
 
+function round2(n: number): number {
+  return Math.round(n * 100) * 0.01;
+}
+
+// WeakMap topology caches keyed by LoopNode[] reference (auto-invalidated on immutable updates)
+const loopByIdCache = new WeakMap<LoopNode[], Map<string, LoopNode>>();
+const childrenByParentCache = new WeakMap<LoopNode[], Map<string, LoopNode[]>>();
+
+function getLoopByIdMap(loops: LoopNode[]): Map<string, LoopNode> {
+  let map = loopByIdCache.get(loops);
+  if (!map) {
+    map = new Map<string, LoopNode>();
+    for (let i = 0; i < loops.length; i++) {
+      map.set(loops[i].id, loops[i]);
+    }
+    loopByIdCache.set(loops, map);
+  }
+  return map;
+}
+
+function getChildrenByParentMap(loops: LoopNode[]): Map<string, LoopNode[]> {
+  let map = childrenByParentCache.get(loops);
+  if (!map) {
+    map = new Map<string, LoopNode[]>();
+    for (let i = 0; i < loops.length; i++) {
+      const loop = loops[i];
+      if (loop.parentId !== null) {
+        let list = map.get(loop.parentId);
+        if (!list) {
+          list = [];
+          map.set(loop.parentId, list);
+        }
+        list.push(loop);
+      }
+    }
+    childrenByParentCache.set(loops, map);
+  }
+  return map;
+}
+
 export function isDataLoopKind(kind: LoopKind): kind is DataSignalType {
   return kind === 'audio' || kind === 'midi' || kind === 'curve';
 }
@@ -126,87 +166,173 @@ export function getNodeCollisionRadius(loop: Pick<LoopNode, 'radius' | 'mode'>):
 
 /** Minimum breathing gap between two nodes, scaled gently for infinite zoom depth. */
 export function getMinNodeGap(a: Pick<LoopNode, 'radius'>, b: Pick<LoopNode, 'radius'>): number {
-  const minR = Math.min(a.radius, b.radius);
-  return Math.max(0.5, Math.min(18, minR * 0.24));
+  const minR = a.radius < b.radius ? a.radius : b.radius;
+  const g = minR * 0.24;
+  return g < 0.5 ? 0.5 : g > 18 ? 18 : g;
 }
 
-/** Iterative fluid-like collision solver ensuring zero overlap between any pair of nodes. */
+/**
+ * Iterative fluid-like collision solver ensuring zero overlap between any pair of nodes.
+ * Uses flat Float64Array buffers, squared-distance early rejection (no Math.hypot),
+ * precomputed driver flags, and uniform spatial grid hashing for large canvases (N >= 24).
+ */
 export function resolveNodeCollisions(
   loops: LoopNode[],
   pushedByIds?: ReadonlySet<string>,
   iterations = 24,
 ): LoopNode[] {
-  if (loops.length <= 1) return loops;
-  const working = loops.map((l) => ({ ...l }));
+  const n = loops.length;
+  if (n <= 1) return loops;
 
-  for (let iter = 0; iter < iterations; iter++) {
-    let anyMoved = false;
+  const xs = new Float64Array(n);
+  const ys = new Float64Array(n);
+  const rawRs = new Float64Array(n);
+  const colRs = new Float64Array(n);
+  const drivers = new Uint8Array(n);
+  let maxColR = 0;
 
-    for (let i = 0; i < working.length; i++) {
-      const a = working[i];
-      const rA = getNodeCollisionRadius(a);
-      const aIsDriver = pushedByIds ? pushedByIds.has(a.id) : false;
-
-      for (let j = i + 1; j < working.length; j++) {
-        const b = working[j];
-        const rB = getNodeCollisionRadius(b);
-        const bIsDriver = pushedByIds ? pushedByIds.has(b.id) : false;
-
-        const minDist = rA + rB + getMinNodeGap(a, b);
-        let dx = b.x - a.x;
-        let dy = b.y - a.y;
-        let dist = Math.hypot(dx, dy);
-
-        if (dist >= minDist) continue;
-
-        if (dist < 1e-6) {
-          const fallbackAngle = ((i + 1) * 2.399963 + (j + 1) * 1.13) % TWO_PI;
-          dx = Math.cos(fallbackAngle);
-          dy = Math.sin(fallbackAngle);
-          dist = 1;
-        }
-
-        const nx = dx / dist;
-        const ny = dy / dist;
-        const overlap = minDist - dist;
-
-        let weightA: number;
-        let weightB: number;
-        if (aIsDriver && !bIsDriver) {
-          weightA = 0;
-          weightB = 1;
-        } else if (bIsDriver && !aIsDriver) {
-          weightA = 1;
-          weightB = 0;
-        } else {
-          const totalR = rA + rB || 1;
-          weightA = rB / totalR;
-          weightB = rA / totalR;
-        }
-
-        a.x -= nx * overlap * weightA;
-        a.y -= ny * overlap * weightA;
-        b.x += nx * overlap * weightB;
-        b.y += ny * overlap * weightB;
-        anyMoved = true;
-      }
-    }
-
-    if (!anyMoved) break;
+  for (let i = 0; i < n; i++) {
+    const l = loops[i];
+    xs[i] = l.x;
+    ys[i] = l.y;
+    rawRs[i] = l.radius;
+    const cr = l.radius * (l.mode === 'waiting' ? WAITING_OUTER_RAIL_FACTOR : 1);
+    colRs[i] = cr;
+    if (cr > maxColR) maxColR = cr;
+    drivers[i] = pushedByIds && pushedByIds.has(l.id) ? 1 : 0;
   }
 
-  return working;
+  let everMoved = false;
+
+  const resolvePair = (i: number, j: number): boolean => {
+    const rA = colRs[i];
+    const rB = colRs[j];
+    const minRaw = rawRs[i] < rawRs[j] ? rawRs[i] : rawRs[j];
+    let gap = minRaw * 0.24;
+    if (gap < 0.5) gap = 0.5;
+    else if (gap > 18) gap = 18;
+
+    const minDist = rA + rB + gap;
+    let dx = xs[j] - xs[i];
+    let dy = ys[j] - ys[i];
+    const distSq = dx * dx + dy * dy;
+    if (distSq >= minDist * minDist) return false;
+
+    let dist = Math.sqrt(distSq);
+    if (dist < 1e-6) {
+      const fallbackAngle = ((i + 1) * 2.399963 + (j + 1) * 1.13) % TWO_PI;
+      dx = Math.cos(fallbackAngle);
+      dy = Math.sin(fallbackAngle);
+      dist = 1;
+    }
+
+    const invDist = 1 / dist;
+    const nx = dx * invDist;
+    const ny = dy * invDist;
+    const overlap = minDist - dist;
+
+    let weightA: number;
+    let weightB: number;
+    const aDrv = drivers[i];
+    const bDrv = drivers[j];
+    if (aDrv && !bDrv) {
+      weightA = 0;
+      weightB = 1;
+    } else if (bDrv && !aDrv) {
+      weightA = 1;
+      weightB = 0;
+    } else {
+      const totalR = rA + rB || 1;
+      weightA = rB / totalR;
+      weightB = rA / totalR;
+    }
+
+    const moveA = overlap * weightA;
+    const moveB = overlap * weightB;
+    xs[i] -= nx * moveA;
+    ys[i] -= ny * moveA;
+    xs[j] += nx * moveB;
+    ys[j] += ny * moveB;
+    return true;
+  };
+
+  if (n < 24) {
+    for (let iter = 0; iter < iterations; iter++) {
+      let anyMoved = false;
+      for (let i = 0; i < n; i++) {
+        for (let j = i + 1; j < n; j++) {
+          if (resolvePair(i, j)) {
+            anyMoved = true;
+            everMoved = true;
+          }
+        }
+      }
+      if (!anyMoved) break;
+    }
+  } else {
+    const cellSize = Math.max(32, maxColR * 2 + 18);
+    const invCell = 1 / cellSize;
+    const grid = new Map<number, number[]>();
+    const hashCell = (cx: number, cy: number): number => ((cx + 32768) << 16) ^ (cy + 32768);
+
+    for (let iter = 0; iter < iterations; iter++) {
+      let anyMoved = false;
+      grid.clear();
+      for (let i = 0; i < n; i++) {
+        const key = hashCell(Math.floor(xs[i] * invCell), Math.floor(ys[i] * invCell));
+        let bucket = grid.get(key);
+        if (!bucket) {
+          bucket = [];
+          grid.set(key, bucket);
+        }
+        bucket.push(i);
+      }
+
+      for (let i = 0; i < n; i++) {
+        const cx = Math.floor(xs[i] * invCell);
+        const cy = Math.floor(ys[i] * invCell);
+        for (let ox = -1; ox <= 1; ox++) {
+          for (let oy = -1; oy <= 1; oy++) {
+            const bucket = grid.get(hashCell(cx + ox, cy + oy));
+            if (!bucket) continue;
+            for (let b = 0; b < bucket.length; b++) {
+              const j = bucket[b];
+              if (j > i && resolvePair(i, j)) {
+                anyMoved = true;
+                everMoved = true;
+              }
+            }
+          }
+        }
+      }
+      if (!anyMoved) break;
+    }
+  }
+
+  if (!everMoved) {
+    return loops.map((l) => ({ ...l }));
+  }
+
+  const out = new Array<LoopNode>(n);
+  for (let i = 0; i < n; i++) {
+    out[i] = { ...loops[i], x: xs[i], y: ys[i] };
+  }
+  return out;
 }
 
 export function hasNodeOverlap(loops: LoopNode[], tolerance = 0.25): boolean {
-  for (let i = 0; i < loops.length; i++) {
+  const n = loops.length;
+  for (let i = 0; i < n; i++) {
     const a = loops[i];
     const rA = getNodeCollisionRadius(a);
-    for (let j = i + 1; j < loops.length; j++) {
+    for (let j = i + 1; j < n; j++) {
       const b = loops[j];
       const rB = getNodeCollisionRadius(b);
       const minDist = rA + rB + getMinNodeGap(a, b) - tolerance;
-      if (Math.hypot(b.x - a.x, b.y - a.y) < minDist) {
+      if (minDist <= 0) continue;
+      const dx = b.x - a.x;
+      const dy = b.y - a.y;
+      if (dx * dx + dy * dy < minDist * minDist) {
         return true;
       }
     }
@@ -414,43 +540,52 @@ export function didCrossPhase(
 }
 
 export function getLoopDepth(loops: LoopNode[], loopId: string): number {
+  const byId = getLoopByIdMap(loops);
   let depth = 0;
-  let current = loops.find((l) => l.id === loopId);
+  let current = byId.get(loopId);
   const seen = new Set<string>();
   while (current && current.parentId && !seen.has(current.id)) {
     seen.add(current.id);
     depth += 1;
-    current = loops.find((l) => l.id === current!.parentId);
+    current = byId.get(current.parentId);
   }
   return depth;
 }
 
 export function getAncestorChain(loops: LoopNode[], loopId: string): LoopNode[] {
+  const byId = getLoopByIdMap(loops);
   const chain: LoopNode[] = [];
-  let current = loops.find((l) => l.id === loopId);
+  let current = byId.get(loopId);
   const seen = new Set<string>();
   while (current && !seen.has(current.id)) {
     seen.add(current.id);
-    chain.unshift(current);
-    current = current.parentId ? loops.find((l) => l.id === current!.parentId) : undefined;
+    chain.push(current);
+    current = current.parentId ? byId.get(current.parentId) : undefined;
   }
+  chain.reverse();
   return chain;
 }
 
 export function getRootLoops(loops: LoopNode[]): LoopNode[] {
-  return loops.filter((l) => l.parentId === null);
+  const roots: LoopNode[] = [];
+  for (let i = 0; i < loops.length; i++) {
+    if (loops[i].parentId === null) roots.push(loops[i]);
+  }
+  return roots;
 }
 
 export function collectSubtreeIds(loops: LoopNode[], rootId: string): Set<string> {
+  const childrenMap = getChildrenByParentMap(loops);
   const result = new Set<string>();
   const stack = [rootId];
   while (stack.length > 0) {
     const id = stack.pop()!;
     if (result.has(id)) continue;
     result.add(id);
-    for (const loop of loops) {
-      if (loop.parentId === id) {
-        stack.push(loop.id);
+    const children = childrenMap.get(id);
+    if (children) {
+      for (let i = 0; i < children.length; i++) {
+        stack.push(children[i].id);
       }
     }
   }
@@ -538,27 +673,46 @@ export function createDefaultCurveData(): CurveLoopData {
   };
 }
 
-/** Evaluates a normalized curve at x in [0, 1] via piecewise linear interpolation, returning y in [0, 1]. */
+/** Evaluates a normalized curve at x in [0, 1] via piecewise linear interpolation, returning y in [0, 1]. Uses binary search for dense curves (> 8 points). */
 export function sampleCurveValue(curve: CurveLoopData | undefined, x: number): number {
-  if (!curve || curve.points.length === 0) return 0;
+  if (!curve) return 0;
   const pts = curve.points;
+  const len = pts.length;
+  if (len === 0) return 0;
   const t = clamp01(x);
-  if (pts.length === 1) return clamp01(pts[0].y);
+  if (len === 1) return clamp01(pts[0].y);
   if (t <= pts[0].x) return clamp01(pts[0].y);
-  const last = pts[pts.length - 1];
+  const last = pts[len - 1];
   if (t >= last.x) return clamp01(last.y);
 
-  for (let i = 0; i < pts.length - 1; i++) {
-    const a = pts[i];
-    const b = pts[i + 1];
-    if (t >= a.x && t <= b.x) {
-      const span = b.x - a.x;
-      if (span <= 1e-6) return clamp01(b.y);
-      const frac = (t - a.x) / span;
-      return clamp01(a.y + (b.y - a.y) * frac);
+  let idx = 0;
+  if (len > 8) {
+    let lo = 0;
+    let hi = len - 2;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (t < pts[mid].x) hi = mid - 1;
+      else if (t > pts[mid + 1].x) lo = mid + 1;
+      else {
+        idx = mid;
+        break;
+      }
+    }
+  } else {
+    for (let i = 0; i < len - 1; i++) {
+      if (t >= pts[i].x && t <= pts[i + 1].x) {
+        idx = i;
+        break;
+      }
     }
   }
-  return clamp01(last.y);
+
+  const a = pts[idx];
+  const b = pts[idx + 1];
+  const span = b.x - a.x;
+  if (span <= 1e-6) return clamp01(b.y);
+  const frac = (t - a.x) / span;
+  return clamp01(a.y + (b.y - a.y) * frac);
 }
 
 export function slugifyFolderName(name: string): string {
@@ -895,11 +1049,16 @@ export function findNonOverlappingPosition(
 ): { x: number; y: number } {
   const probe = { radius, mode };
   const probeR = getNodeCollisionRadius(probe);
+  const n = existingLoops.length;
   const isClear = (cx: number, cy: number): boolean => {
-    for (const node of existingLoops) {
+    for (let i = 0; i < n; i++) {
+      const node = existingLoops[i];
       const otherR = getNodeCollisionRadius(node);
-      const minDist = probeR + otherR + Math.max(extraGap, getMinNodeGap(probe, node));
-      if (Math.hypot(cx - node.x, cy - node.y) < minDist) return false;
+      const gap = getMinNodeGap(probe, node);
+      const minDist = probeR + otherR + (extraGap > gap ? extraGap : gap);
+      const dx = cx - node.x;
+      const dy = cy - node.y;
+      if (dx * dx + dy * dy < minDist * minDist) return false;
     }
     return true;
   };
@@ -916,7 +1075,7 @@ export function findNonOverlappingPosition(
       const cx = preferredX + Math.cos(angle) * dist;
       const cy = preferredY + Math.sin(angle) * dist;
       if (isClear(cx, cy)) {
-        return { x: Number(cx.toFixed(2)), y: Number(cy.toFixed(2)) };
+        return { x: round2(cx), y: round2(cy) };
       }
     }
   }
