@@ -40,7 +40,14 @@ import type {
   LoopNode,
   SpeakerConfig,
   TimeSignature,
+  TriggerConnection,
+  SignalEqBand,
+  TriggerCrossingMode,
+  MidiNoteFilterMode,
+  NodeIoChannels,
 } from '../types/loop';
+import { normalizeSignalToTriggerData } from '../engine/signalToTrigger';
+import { mergeTriggerConnections } from '../utils/loopMath';
 import type { LibraryClipKind } from '../types/hardware';
 import {
   MAX_DIVISIONS,
@@ -74,7 +81,7 @@ import {
   getSpeakerChannelCount,
   isNonLoopKind,
 } from '../utils/proximityMath';
-import { getBeatsPerBar, isSoloSafeNode } from '../utils/dawMath';
+import { getBeatsPerBar } from '../utils/dawMath';
 import { hardwareIoEngine } from '../audio/hardwareIoEngine';
 import { synthEngine } from '../audio/synthEngine';
 import { AudioLoopEditor } from './AudioLoopEditor';
@@ -101,13 +108,15 @@ interface InspectorPanelProps {
   onTogglePoint: (loopId: string, pointIndex: number) => void;
   onAddChild: (parentId: string, mode?: LoopMode, kind?: LoopKind) => void;
   onDuplicateNode?: (loopId: string) => void;
-  onPunchInRecord?: (loopId: string) => void;
   onFocusLoop: (loopId: string) => void;
   onDeleteBranch: (loopId: string) => void;
   onToggleRootPlay: (rootId: string) => void;
   onToggleAudition: (loopId: string) => void;
   onOpenLibrary?: (kind: LibraryClipKind) => void;
+  onOpenAssetBrowser?: (loopId: string) => void;
   onOpenHardwareIo?: () => void;
+  triggerConnections?: TriggerConnection[];
+  onRemoveTriggerConnection?: (connectionId: string) => void;
 }
 
 const FX_TYPES: ReadonlyArray<{ id: FxType; label: string; group: 'audio' | 'midi' }> = [
@@ -155,17 +164,18 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   onTogglePoint,
   onAddChild,
   onDuplicateNode,
-  onPunchInRecord,
   onFocusLoop,
   onDeleteBranch,
   onToggleRootPlay,
   onToggleAudition,
   onOpenLibrary,
+  onOpenAssetBrowser,
   onOpenHardwareIo,
+  triggerConnections = [],
+  onRemoveTriggerConnection,
 }) => {
   const { bindHover } = useHoverLabel();
   const nonLoop = isNonLoopKind(selectedLoop.kind);
-  const soloSafe = isSoloSafeNode(selectedLoop);
   const beatsPerBar = getBeatsPerBar(timeSignature);
   const isRoot = selectedLoop.parentId === null;
   const depth = getLoopDepth(loops, selectedLoop.id);
