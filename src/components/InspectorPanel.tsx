@@ -1299,12 +1299,101 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             </div>
           </div>
 
-          {soloSafe && (
-            <div className="flex items-center justify-between font-mono text-[10px] text-[#7da365]">
-              <span>Solo routing</span>
-              <span>Solo-safe</span>
+          {/* Spatial Stereo / Mono I/O Configuration (no pan knobs) */}
+          {(selectedLoop.kind === 'audio' ||
+            selectedLoop.kind === 'audioInput' ||
+            selectedLoop.kind === 'masterOut' ||
+            selectedLoop.kind === 'signalToTrigger' ||
+            (selectedLoop.kind === 'fx' && selectedLoop.fx?.signalType === 'audio')) && (
+            <div className="flex items-center justify-between gap-2 pt-1 border-t border-[#222a21]">
+              <span className="font-mono text-[10px] text-[#8d9a87]">Spatial I/O</span>
+              <div className="flex items-center gap-1 bg-[#1a2019] p-0.5 rounded border border-[#2a3328]">
+                {(['mono', 'stereo'] as NodeIoChannels[]).map((mode) => {
+                  const activeMode: NodeIoChannels =
+                    selectedLoop.ioChannels ?? (selectedLoop.kind === 'masterOut' ? 'stereo' : 'mono');
+                  return (
+                    <button
+                      key={mode}
+                      type="button"
+                      data-testid={`inspector-io-${mode}-btn`}
+                      aria-pressed={activeMode === mode}
+                      onClick={() => onUpdateLoop(selectedLoop.id, { ioChannels: mode })}
+                      className={`px-2 py-0.5 rounded font-mono text-[9.5px] uppercase cursor-pointer ${
+                        activeMode === mode
+                          ? 'bg-[#1d343a] text-[#7bd3e8] font-semibold'
+                          : 'text-[#879481] hover:text-white'
+                      }`}
+                    >
+                      {mode}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
           )}
+
+          {/* Universal Trigger Connections (outgoing & incoming) */}
+          {(() => {
+            const allWires = mergeTriggerConnections(loops, triggerConnections);
+            const outgoing = allWires.filter((w) => w.fromLoopId === selectedLoop.id);
+            const incoming = allWires.filter((w) => w.toLoopId === selectedLoop.id);
+            if (outgoing.length === 0 && incoming.length === 0) return null;
+            return (
+              <div
+                data-testid="inspector-trigger-connections"
+                className="space-y-1.5 pt-2 border-t border-[#222a21]"
+              >
+                <span className="block font-mono text-[10px] text-[#f0c96d]">
+                  Trigger Wires ({outgoing.length} out · {incoming.length} in)
+                </span>
+                {outgoing.map((w) => {
+                  const target = loops.find((l) => l.id === w.toLoopId);
+                  return (
+                    <div
+                      key={w.id}
+                      data-testid={`trigger-wire-out-${w.toLoopId}`}
+                      className="flex items-center justify-between gap-1.5 px-2 py-1 rounded bg-[#181e17] border border-[#2a3328] font-mono text-[9.5px]"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => onFocusLoop(w.toLoopId)}
+                        className="truncate text-[#d9e5d3] hover:text-[#b7ef70] text-left cursor-pointer"
+                      >
+                        {w.fromPointIndex === null ? 'S2T' : `P${w.fromPointIndex + 1}`} → {target?.name ?? w.toLoopId}
+                      </button>
+                      {onRemoveTriggerConnection && !w.id.startsWith('legacy-') && (
+                        <button
+                          type="button"
+                          onClick={() => onRemoveTriggerConnection(w.id)}
+                          className="text-[#8e9b88] hover:text-[#ff8e92] cursor-pointer px-1"
+                          title="Remove trigger wire"
+                        >
+                          ×
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+                {incoming.map((w) => {
+                  const src = loops.find((l) => l.id === w.fromLoopId);
+                  return (
+                    <div
+                      key={`in-${w.id}`}
+                      className="flex items-center justify-between gap-1.5 px-2 py-1 rounded bg-[#141914] border border-[#232b22] font-mono text-[9.5px] text-[#8d9a87]"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => onFocusLoop(w.fromLoopId)}
+                        className="truncate hover:text-white text-left cursor-pointer"
+                      >
+                        ← {src?.name ?? w.fromLoopId} ({w.fromPointIndex === null ? 'S2T' : `P${w.fromPointIndex + 1}`})
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            );
+          })()}
 
           {!nonLoop && isRoot && (
             <div className="space-y-1.5 pt-1 border-t border-[#222a21]">
