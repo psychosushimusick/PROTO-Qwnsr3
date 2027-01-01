@@ -7,7 +7,7 @@ import {
   selectWorkspace,
   type WorkspaceInfo,
 } from '../utils/workspaceApi';
-import { useHoverLabel } from './HoverLabelContext';
+import { useHoverLabelActions } from './HoverLabelContext';
 
 interface WorkspaceModalProps {
   open: boolean;
@@ -16,13 +16,13 @@ interface WorkspaceModalProps {
   onWorkspaceChanged: () => void;
 }
 
-export const WorkspaceModal: React.FC<WorkspaceModalProps> = ({
+export const WorkspaceModal: React.FC<WorkspaceModalProps> = React.memo(({
   open,
   activeCanvas,
   onClose,
   onWorkspaceChanged,
 }) => {
-  const { bindHover } = useHoverLabel();
+  const { bindHover } = useHoverLabelActions();
   const [info, setInfo] = useState<WorkspaceInfo | null>(null);
   const [yamlText, setYamlText] = useState<string>('');
   const [selectedFolder, setSelectedFolder] = useState<string | null>(null);
@@ -294,4 +294,5 @@ export const WorkspaceModal: React.FC<WorkspaceModalProps> = ({
       </div>
     </div>
   );
-};
+});
+WorkspaceModal.displayName = 'WorkspaceModal';
