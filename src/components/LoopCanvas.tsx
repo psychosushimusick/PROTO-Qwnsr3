@@ -933,6 +933,41 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
         activePointersRef.current.set(e.pointerId, { x, y });
       }
 
+      if (e.pointerType === 'touch' && touchGestureRef.current.pointers.has(e.pointerId)) {
+        const action = onTouchPointerMove(touchGestureRef.current, e.pointerId, x, y);
+        if (action.type === 'pan-zoom') {
+          const { width, height } = sizeRef.current;
+          if (Math.abs(action.dx) > 0.01 || Math.abs(action.dy) > 0.01) {
+            cameraRef.current = {
+              ...cameraRef.current,
+              x: cameraRef.current.x - action.dx / cameraRef.current.zoom,
+              y: cameraRef.current.y - action.dy / cameraRef.current.zoom,
+            };
+          }
+          if (Math.abs(action.scaleFactor - 1) > 0.001) {
+            cameraRef.current = zoomAtScreenPoint(
+              cameraRef.current,
+              action.midX,
+              action.midY,
+              action.scaleFactor,
+              width,
+              height,
+            );
+            syncZoomReadout(cameraRef.current.zoom);
+          }
+          return;
+        }
+        if (action.type === 'box-update') {
+          setSelectionBoxState({
+            startX: action.startX,
+            startY: action.startY,
+            currentX: action.currentX,
+            currentY: action.currentY,
+          });
+          return;
+        }
+      }
+
       if (activePointersRef.current.size === 2 && pinchRef.current) {
         const pts = [...activePointersRef.current.values()];
         const dist = Math.max(10, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y));
@@ -1080,6 +1115,22 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
       activePointersRef.current.delete(e.pointerId);
       if (activePointersRef.current.size < 2) pinchRef.current = null;
 
+      if (e.pointerType === 'touch' && touchGestureRef.current.pointers.has(e.pointerId)) {
+        const end = onTouchPointerUpOrCancel(touchGestureRef.current, e.pointerId, performance.now(), false);
+        if (end.type === 'two-finger-tap') {
+          const { width, height } = sizeRef.current;
+          const worldPt = screenToWorld(end.clientX, end.clientY, cameraRef.current, width, height);
+          const hit = hitTestLoopBody(end.clientX, end.clientY);
+          setContextMenu(
+            hit
+              ? { type: 'node', x: end.clientX, y: end.clientY, worldX: worldPt.x, worldY: worldPt.y, loopId: hit.id }
+              : { type: 'canvas', x: end.clientX, y: end.clientY, worldX: worldPt.x, worldY: worldPt.y },
+          );
+          setSelectionBoxState(null);
+          return;
+        }
+      }
+
       if (resizeDragRef.current) {
         resizeDragRef.current = null;
         setCursorStyle('grab');
@@ -1091,10 +1142,15 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
         const { x, y } = getLocalCoords(e.clientX, e.clientY);
         dragSpawnRef.current = null;
         if (ds.movedEnough) {
-          const { width, height } = sizeRef.current;
-          const worldDrop = screenToWorld(x, y, cameraRef.current, width, height);
-          onSpawnRef.current(ds.parentId, ds.pointIndex, worldDrop.x, worldDrop.y, 'continuous', 'empty');
-        } else {
+          const targetHit = hitTestLoopBody(x, y);
+          if (targetHit && targetHit.id !== ds.parentId && !isNonLoopKind(targetHit.kind)) {
+            onAddTriggerConnectionRef.current?.(ds.parentId, ds.pointIndex, targetHit.id);
+          } else {
+            const { width, height } = sizeRef.current;
+            const worldDrop = screenToWorld(x, y, cameraRef.current, width, height);
+            onSpawnRef.current(ds.parentId, ds.pointIndex, worldDrop.x, worldDrop.y, 'continuous', 'empty');
+          }
+        } else if (ds.pointIndex !== null) {
           onTogglePointRef.current(ds.parentId, ds.pointIndex);
         }
         setCursorStyle('grab');
