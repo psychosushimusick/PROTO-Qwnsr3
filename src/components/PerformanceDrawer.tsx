@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   Camera,
   ChevronLeft,
@@ -59,7 +59,15 @@ interface PerformanceDrawerProps {
   isExportingWav: boolean;
 }
 
-export const PerformanceDrawer: React.FC<PerformanceDrawerProps> = ({
+const BASE_LEARN_TARGETS: ReadonlyArray<{ label: string; target: MidiMappingTarget }> = [
+  { label: 'Play/Pause', target: { type: 'transportPlayStop' } },
+  { label: 'Stop', target: { type: 'transportStop' } },
+  { label: 'Tempo', target: { type: 'tempo' } },
+  { label: 'Crossfader', target: { type: 'crossfader' } },
+  { label: 'Metronome', target: { type: 'metronomeToggle' } },
+];
+
+export const PerformanceDrawer: React.FC<PerformanceDrawerProps> = React.memo(({
   open,
   onClose,
   timeSignature,
@@ -93,6 +101,20 @@ export const PerformanceDrawer: React.FC<PerformanceDrawerProps> = ({
 }) => {
   const [sceneDraftName, setSceneDraftName] = useState('');
   const [bounceBars, setBounceBars] = useState(4);
+
+  const selectedNodeId = selectedNode?.id ?? null;
+  const learnTargets = useMemo<ReadonlyArray<{ label: string; target: MidiMappingTarget }>>(
+    () =>
+      selectedNodeId
+        ? [
+            ...BASE_LEARN_TARGETS,
+            { label: 'Mute Node', target: { type: 'nodeMute' as const, nodeId: selectedNodeId } },
+            { label: 'Solo Node', target: { type: 'nodeSolo' as const, nodeId: selectedNodeId } },
+            { label: 'Gain Node', target: { type: 'nodeGain' as const, nodeId: selectedNodeId } },
+          ]
+        : BASE_LEARN_TARGETS,
+    [selectedNodeId],
+  );
 
   if (!open) return null;
 
@@ -421,22 +443,7 @@ export const PerformanceDrawer: React.FC<PerformanceDrawerProps> = ({
           )}
 
           <div className="grid grid-cols-2 gap-1">
-            {(
-              [
-                { label: 'Play/Pause', target: { type: 'transportPlayStop' } },
-                { label: 'Stop', target: { type: 'transportStop' } },
-                { label: 'Tempo', target: { type: 'tempo' } },
-                { label: 'Crossfader', target: { type: 'crossfader' } },
-                { label: 'Metronome', target: { type: 'metronomeToggle' } },
-                ...(selectedNode
-                  ? [
-                      { label: `Mute Node`, target: { type: 'nodeMute' as const, nodeId: selectedNode.id } },
-                      { label: `Solo Node`, target: { type: 'nodeSolo' as const, nodeId: selectedNode.id } },
-                      { label: `Gain Node`, target: { type: 'nodeGain' as const, nodeId: selectedNode.id } },
-                    ]
-                  : []),
-              ] as Array<{ label: string; target: MidiMappingTarget }>
-            ).map((item) => {
+            {learnTargets.map((item) => {
               const active = isTargetLearning(item.target);
               return (
                 <button
@@ -522,4 +529,5 @@ export const PerformanceDrawer: React.FC<PerformanceDrawerProps> = ({
       </div>
     </aside>
   );
-};
+});
+PerformanceDrawer.displayName = 'PerformanceDrawer';
