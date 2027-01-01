@@ -993,87 +993,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   <span>{retriggerOn ? 'Retrigger' : 'No retrig'}</span>
                 </button>
 
-                <button
-                  type="button"
-                  data-testid="inspector-mute-btn"
-                  aria-label={selectedLoop.muteSound ? 'Unmute node' : 'Mute node'}
-                  aria-pressed={selectedLoop.muteSound}
-                  onClick={() => onUpdateLoop(selectedLoop.id, { muteSound: !selectedLoop.muteSound })}
-                  {...bindHover(selectedLoop.muteSound ? 'Unmute' : 'Mute')}
-                  className={`w-9 h-9 rounded-lg border flex items-center justify-center cursor-pointer transition-colors shrink-0 ${
-                    selectedLoop.muteSound
-                      ? 'border-[#5a4337] bg-[#291e1a] text-[#e09d88]'
-                      : 'border-[#2f392d] bg-[#1c221b] text-[#9aa894] hover:text-[#b7ef70]'
-                  }`}
-                >
-                  {selectedLoop.muteSound ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
-                </button>
-
-                <button
-                  type="button"
-                  data-testid="inspector-solo-btn"
-                  aria-label={selectedLoop.solo ? 'Unsolo node' : 'Solo node'}
-                  aria-pressed={Boolean(selectedLoop.solo)}
-                  onClick={() => onUpdateLoop(selectedLoop.id, { solo: !selectedLoop.solo })}
-                  {...bindHover(selectedLoop.solo ? 'Solo ON' : 'Solo node')}
-                  className={`w-9 h-9 rounded-lg border font-mono text-xs font-bold flex items-center justify-center cursor-pointer transition-colors shrink-0 ${
-                    selectedLoop.solo
-                      ? 'border-[#d4ab48] bg-[#362c14] text-[#f0c96d]'
-                      : 'border-[#2f392d] bg-[#1c221b] text-[#9aa894] hover:text-[#f0c96d]'
-                  }`}
-                >
-                  S
-                </button>
               </div>
-
-              {/* Record-Arm, Input Monitor & Quantized Punch-In for audio/MIDI loops */}
-              {(selectedLoop.kind === 'audio' || selectedLoop.kind === 'midi') && (
-                <div className="flex items-center gap-1.5 pt-1">
-                  <button
-                    type="button"
-                    data-testid="inspector-record-arm-btn"
-                    aria-pressed={Boolean(selectedLoop.recordArm)}
-                    onClick={() => onUpdateLoop(selectedLoop.id, { recordArm: !selectedLoop.recordArm })}
-                    {...bindHover('Arm loop for recording')}
-                    className={`flex-1 h-7 rounded border font-mono text-[10px] flex items-center justify-center gap-1 cursor-pointer transition-colors ${
-                      selectedLoop.recordArm
-                        ? 'border-[#a64447] bg-[#361618] text-[#ff8e92] font-semibold'
-                        : 'border-[#2f392d] bg-[#1a2019] text-[#98a492] hover:text-white'
-                    }`}
-                  >
-                    <Disc className="w-3 h-3" />
-                    <span>{selectedLoop.recordArm ? 'Armed' : 'Arm'}</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    data-testid="inspector-input-monitor-btn"
-                    aria-pressed={Boolean(selectedLoop.inputMonitor)}
-                    onClick={() => onUpdateLoop(selectedLoop.id, { inputMonitor: !selectedLoop.inputMonitor })}
-                    {...bindHover('Input monitoring')}
-                    className={`flex-1 h-7 rounded border font-mono text-[10px] flex items-center justify-center gap-1 cursor-pointer transition-colors ${
-                      selectedLoop.inputMonitor
-                        ? 'border-[#58d1b5] bg-[#17302c] text-[#9ef2de]'
-                        : 'border-[#2f392d] bg-[#1a2019] text-[#98a492] hover:text-white'
-                    }`}
-                  >
-                    <Headphones className="w-3 h-3" />
-                    <span>Monitor</span>
-                  </button>
-
-                  {onPunchInRecord && (
-                    <button
-                      type="button"
-                      data-testid="inspector-punch-in-btn"
-                      onClick={() => onPunchInRecord(selectedLoop.id)}
-                      {...bindHover('Quantized punch-in record')}
-                      className="h-7 px-2 rounded border border-[#5d3738] bg-[#261616] text-[#f2a291] hover:border-[#ff5a5f] font-mono text-[10px] cursor-pointer"
-                    >
-                      Punch
-                    </button>
-                  )}
-                </div>
-              )}
             </div>
 
             {/* Duration (also serves as the retrospective recording buffer length for data loops) */}
@@ -1175,6 +1095,21 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 <span>{formatTimeClock(effectiveSec)}</span>
               </div>
             </div>
+
+            {/* Universal Asset Library Browser Button for Audio, MIDI & Curve */}
+            {isDataLoop && onOpenAssetBrowser && (
+              <div className="px-3.5 py-2.5 border-b border-[#262e24]">
+                <button
+                  type="button"
+                  data-testid="inspector-browse-library-btn"
+                  onClick={() => onOpenAssetBrowser(selectedLoop.id)}
+                  className="w-full h-8 rounded-lg border border-[#3e5038] bg-[#1d271b] hover:bg-[#253322] hover:border-[#628554] text-[#d6f5b0] font-mono text-[11px] flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                >
+                  <Library className="w-3.5 h-3.5" />
+                  <span>Browse Library</span>
+                </button>
+              </div>
+            )}
 
             {/* Node-specific Data Editors */}
             {selectedLoop.kind === 'audio' && (
