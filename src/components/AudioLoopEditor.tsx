@@ -16,7 +16,7 @@ import {
 } from '../utils/loopMath';
 import { synthEngine } from '../audio/synthEngine';
 import { transportEngine } from '../engine/transportEngine';
-import { useHoverLabel } from './HoverLabelContext';
+import { useHoverLabelActions } from './HoverLabelContext';
 
 interface AudioLoopEditorProps {
   folderName: string;
@@ -25,13 +25,13 @@ interface AudioLoopEditorProps {
   onUpdateLoop: (loopId: string, patch: Partial<LoopNode>) => void;
 }
 
-export const AudioLoopEditor: React.FC<AudioLoopEditorProps> = ({
+export const AudioLoopEditor: React.FC<AudioLoopEditorProps> = React.memo(({
   folderName,
   loop,
   bpm,
   onUpdateLoop,
 }) => {
-  const { bindHover } = useHoverLabel();
+  const { bindHover } = useHoverLabelActions();
   const fileInputRef = useRef<HTMLInputElement>(null);
   const waveCanvasRef = useRef<HTMLCanvasElement>(null);
   const playheadRef = useRef<HTMLDivElement>(null);
@@ -132,16 +132,26 @@ export const AudioLoopEditor: React.FC<AudioLoopEditorProps> = ({
     ctx.fillStyle = 'rgba(123, 211, 232, 0.08)';
     ctx.fillRect(trimStartX, 0, Math.max(2, trimEndX - trimStartX), h);
 
-    // Draw bars (flipped when reversed!)
+    // Draw bars in two batched fillStyle passes (flipped when reversed!)
     const barW = w / peaks.length;
+    const drawW = Math.max(1, barW - 1);
+    ctx.fillStyle = '#394649';
     for (let i = 0; i < peaks.length; i++) {
+      const x = i * barW;
+      if (x + barW >= trimStartX && x <= trimEndX) continue;
       const sampleIdx = audio.reverse ? peaks.length - 1 - i : i;
       const amp = peaks[sampleIdx] ?? 0;
-      const x = i * barW;
       const barH = Math.max(2, amp * (h - 10));
-      const inSelection = x + barW >= trimStartX && x <= trimEndX;
-      ctx.fillStyle = inSelection ? '#7bd3e8' : '#394649';
-      ctx.fillRect(x + 0.5, (h - barH) / 2, Math.max(1, barW - 1), barH);
+      ctx.fillRect(x + 0.5, (h - barH) / 2, drawW, barH);
+    }
+    ctx.fillStyle = '#7bd3e8';
+    for (let i = 0; i < peaks.length; i++) {
+      const x = i * barW;
+      if (x + barW < trimStartX || x > trimEndX) continue;
+      const sampleIdx = audio.reverse ? peaks.length - 1 - i : i;
+      const amp = peaks[sampleIdx] ?? 0;
+      const barH = Math.max(2, amp * (h - 10));
+      ctx.fillRect(x + 0.5, (h - barH) / 2, drawW, barH);
     }
 
     // Dim excluded regions outside trim handles
@@ -155,9 +165,11 @@ export const AudioLoopEditor: React.FC<AudioLoopEditorProps> = ({
     ctx.fillRect(Math.min(w - 2, trimEndX - 1), 0, 2, h);
   }, [audio.waveformPeaks, audio.trimStart, audio.trimEnd, audio.reverse]);
 
-  // Smooth 60fps live playhead line synced with transportEngine
+  // Smooth 60fps GPU-composited playhead line synced with transportEngine (zero layout reflow)
   useEffect(() => {
     let raf = 0;
+    let wasVisible = false;
+    let lastPx = -1;
     const tick = () => {
       const el = playheadRef.current;
       if (el) {
@@ -166,10 +178,20 @@ export const AudioLoopEditor: React.FC<AudioLoopEditorProps> = ({
         if (active) {
           const p = rt.isAuditioning ? rt.auditionPhase : rt.phase;
           const pos = audio.trimStart + p * (audio.trimEnd - audio.trimStart);
-          el.style.opacity = '1';
-          el.style.left = `${(pos * 100).toFixed(2)}%`;
-        } else {
+          const containerW = el.parentElement?.clientWidth || 270;
+          const px = Math.round(pos * containerW * 2) / 2;
+          if (!wasVisible) {
+            el.style.opacity = '1';
+            wasVisible = true;
+          }
+          if (px !== lastPx) {
+            el.style.transform = `translate3d(${px}px, 0, 0)`;
+            lastPx = px;
+          }
+        } else if (wasVisible) {
           el.style.opacity = '0';
+          wasVisible = false;
+          lastPx = -1;
         }
       }
       raf = requestAnimationFrame(tick);
@@ -325,8 +347,8 @@ export const AudioLoopEditor: React.FC<AudioLoopEditorProps> = ({
         <canvas ref={waveCanvasRef} width={270} height={80} className="w-full h-full block" />
         <div
           ref={playheadRef}
-          className="pointer-events-none absolute top-0 bottom-0 w-[2px] bg-[#f4f8f0] shadow-[0_0_8px_rgba(255,255,255,0.65)]"
-          style={{ left: '0%', opacity: 0 }}
+          className="pointer-events-none absolute top-0 bottom-0 left-0 w-[2px] bg-[#f4f8f0] shadow-[0_0_8px_rgba(255,255,255,0.65)] will-change-transform"
+          style={{ transform: 'translate3d(0px, 0, 0)', opacity: 0 }}
         />
       </div>
 
@@ -522,4 +544,5 @@ export const AudioLoopEditor: React.FC<AudioLoopEditorProps> = ({
       )}
     </div>
   );
-};
+});
+AudioLoopEditor.displayName = 'AudioLoopEditor';
