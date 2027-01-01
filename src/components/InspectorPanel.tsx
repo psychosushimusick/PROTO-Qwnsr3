@@ -1049,7 +1049,105 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     </div>
                   </div>
 
-                  {/* S2T_MIDI_SECTION */}
+                  {/* MIDI Detection */}
+                  <div className="space-y-2 p-2.5 rounded-lg bg-[#161b15] border border-[#283127]">
+                    <span className="block font-mono text-[9.5px] text-[#c7d3c1] uppercase tracking-wider">
+                      MIDI Detection
+                    </span>
+                    <div className="grid grid-cols-3 gap-1 bg-[#121611] p-0.5 rounded border border-[#2a3328]">
+                      {midiModes.map((m) => (
+                        <button
+                          key={m.id}
+                          type="button"
+                          data-testid={`s2t-midi-mode-${m.id}`}
+                          aria-pressed={cfg.midiNoteMode === m.id}
+                          onClick={() => updateCfg({ midiNoteMode: m.id })}
+                          className={`py-1 rounded font-mono text-[9px] cursor-pointer transition-colors ${
+                            cfg.midiNoteMode === m.id
+                              ? 'bg-[#2e243b] text-[#c9a6f7] font-semibold'
+                              : 'text-[#879481] hover:text-white'
+                          }`}
+                        >
+                          {m.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    {cfg.midiNoteMode === 'note' && (
+                      <div className="flex items-center justify-between font-mono text-[10px] text-[#8d9a87]">
+                        <span>Note (0-127)</span>
+                        <input
+                          type="number"
+                          data-testid="s2t-midi-note-input"
+                          min={0}
+                          max={127}
+                          value={cfg.midiNote}
+                          onChange={(e) => updateCfg({ midiNote: Math.max(0, Math.min(127, Number(e.target.value) || 0)) })}
+                          className="w-16 px-2 py-0.5 rounded bg-[#121611] border border-[#2f392d] text-[#e6ede0] text-right"
+                        />
+                      </div>
+                    )}
+
+                    {cfg.midiNoteMode === 'range' && (
+                      <div className="grid grid-cols-2 gap-2 font-mono text-[10px] text-[#8d9a87]">
+                        <label className="flex items-center justify-between gap-1">
+                          <span>Min</span>
+                          <input
+                            type="number"
+                            data-testid="s2t-midi-min-input"
+                            min={0}
+                            max={127}
+                            value={cfg.midiNoteMin}
+                            onChange={(e) => updateCfg({ midiNoteMin: Math.max(0, Math.min(127, Number(e.target.value) || 0)) })}
+                            className="w-14 px-1.5 py-0.5 rounded bg-[#121611] border border-[#2f392d] text-[#e6ede0] text-right"
+                          />
+                        </label>
+                        <label className="flex items-center justify-between gap-1">
+                          <span>Max</span>
+                          <input
+                            type="number"
+                            data-testid="s2t-midi-max-input"
+                            min={0}
+                            max={127}
+                            value={cfg.midiNoteMax}
+                            onChange={(e) => updateCfg({ midiNoteMax: Math.max(0, Math.min(127, Number(e.target.value) || 0)) })}
+                            className="w-14 px-1.5 py-0.5 rounded bg-[#121611] border border-[#2f392d] text-[#e6ede0] text-right"
+                          />
+                        </label>
+                      </div>
+                    )}
+
+                    <div className="grid grid-cols-2 gap-2 font-mono text-[10px] text-[#8d9a87]">
+                      <label className="flex items-center justify-between gap-1">
+                        <span>Vel Min</span>
+                        <input
+                          type="number"
+                          data-testid="s2t-vel-min-input"
+                          min={0}
+                          max={127}
+                          value={cfg.midiVelocityMin}
+                          onChange={(e) => updateCfg({ midiVelocityMin: Math.max(0, Math.min(127, Number(e.target.value) || 0)) })}
+                          className="w-14 px-1.5 py-0.5 rounded bg-[#121611] border border-[#2f392d] text-[#e6ede0] text-right"
+                        />
+                      </label>
+                      <label className="flex items-center justify-between gap-1">
+                        <span>Vel Max</span>
+                        <input
+                          type="number"
+                          data-testid="s2t-vel-max-input"
+                          min={0}
+                          max={127}
+                          value={cfg.midiVelocityMax}
+                          onChange={(e) => updateCfg({ midiVelocityMax: Math.max(0, Math.min(127, Number(e.target.value) || 0)) })}
+                          className="w-14 px-1.5 py-0.5 rounded bg-[#121611] border border-[#2f392d] text-[#e6ede0] text-right"
+                        />
+                      </label>
+                    </div>
+                  </div>
+
+                  <p className="font-mono text-[9.5px] text-[#758270]">
+                    Drag the bottom trigger handle onto empty space to spawn a loop, or onto any existing loop to connect.
+                  </p>
                 </div>
               );
             })()}
