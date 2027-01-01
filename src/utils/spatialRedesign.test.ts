@@ -183,5 +183,103 @@ describe('PR #3 Spatial Loop & Signal Interaction Redesign', () => {
     expect(evaluateAudioThresholdCrossing(stBoth, -30, bothCfg, 120)).toBe(true);
   });
 
-  // MORE_TESTS_2
+  it('produces valid sidechain BiquadFilter specs for frequency-selective EQ bands', () => {
+    expect(getEqBandFilterSpec(normalizeSignalToTriggerData({ eqBand: 'full' })).bypass).toBe(true);
+    expect(getEqBandFilterSpec(normalizeSignalToTriggerData({ eqBand: 'low', eqFrequencyHz: 180 }))?.type).toBe('lowpass');
+    expect(getEqBandFilterSpec(normalizeSignalToTriggerData({ eqBand: 'high', eqFrequencyHz: 4000 }))?.type).toBe('highpass');
+    expect(getEqBandFilterSpec(normalizeSignalToTriggerData({ eqBand: 'mid', eqFrequencyHz: 1200, eqQ: 2.0 }))?.type).toBe('bandpass');
+    expect(getEqBandFilterSpec(normalizeSignalToTriggerData({ eqBand: 'bandpass', eqFrequencyHz: 600, eqQ: 3.5 }))?.type).toBe('bandpass');
+  });
+
+  it('filters MIDI note-on events by all, single note, note range, and velocity while preserving pass-through', () => {
+    const allCfg = normalizeSignalToTriggerData({ midiNoteMode: 'all', midiVelocityMin: 1, midiVelocityMax: 127 });
+    expect(matchesMidiTriggerFilter(60, 100, allCfg)).toBe(true);
+    expect(matchesMidiTriggerFilter(60, 0, allCfg)).toBe(false); // note-off velocity 0
+
+    const singleCfg = normalizeSignalToTriggerData({ midiNoteMode: 'note', midiNote: 60, midiVelocityMin: 50, midiVelocityMax: 110 });
+    expect(matchesMidiTriggerFilter(60, 80, singleCfg)).toBe(true);
+    expect(matchesMidiTriggerFilter(62, 80, singleCfg)).toBe(false);
+    expect(matchesMidiTriggerFilter(60, 30, singleCfg)).toBe(false);
+
+    const rangeCfg = normalizeSignalToTriggerData({ midiNoteMode: 'range', midiNoteMin: 48, midiNoteMax: 72, midiVelocityMin: 20, midiVelocityMax: 127 });
+    expect(matchesMidiTriggerFilter(60, 90, rangeCfg)).toBe(true);
+    expect(matchesMidiTriggerFilter(36, 90, rangeCfg)).toBe(false);
+    expect(matchesMidiTriggerFilter(84, 90, rangeCfg)).toBe(false);
+  });
+
+  it('fires Signal-to-Trigger fan-out in TransportEngine from audio threshold and MIDI note-on', () => {
+    const engine = new TransportEngine();
+    const s2t = createNonLoopNode('signalToTrigger', 0, 0, 0);
+    const loop1 = createRootLoop(180, -60, 1, 'continuous', 'empty');
+    const loop2 = createRootLoop(180, 60, 2, 'continuous', 'empty');
+    const wires: TriggerConnection[] = [
+      { id: 's1', fromLoopId: s2t.id, fromPointIndex: null, toLoopId: loop1.id },
+      { id: 's2', fromLoopId: s2t.id, fromPointIndex: null, toLoopId: loop2.id },
+    ];
+    engine.setLoops([s2t, loop1, loop2]);
+    engine.setTriggerConnections(wires);
+
+    // Feed audio below then above threshold
+    expect(engine.feedSignalToTriggerAudioDb(s2t.id, -40, 0)).toBe(false);
+    expect(engine.feedSignalToTriggerAudioDb(s2t.id, -6, 100)).toBe(true);
+    expect(engine.getRuntime(loop1.id).isRootPlaying).toBe(true);
+    expect(engine.getRuntime(loop2.id).isRootPlaying).toBe(true);
+  });
+
+  it('persists triggerConnections, ioChannels, and signalToTrigger in YAML with backwards compatibility', () => {
+    const root = { ...createRootLoop(0, 0, 0, 'continuous', 'audio'), ioChannels: 'stereo' as const };
+    const s2t = createNonLoopNode('signalToTrigger', 180, 0, 1);
+    const target = createRootLoop(360, 0, 2, 'continuous', 'empty');
+    const canvas: StudioCanvas = {
+      id: 'c-test',
+      folderName: 'c-test',
+      name: 'Spatial Test',
+      bpm: 120,
+      masterVolume: 0.9,
+      loops: [root, s2t, target],
+      triggerConnections: [
+        { id: 't1', fromLoopId: s2t.id, fromPointIndex: null, toLoopId: target.id },
+      ],
+      createdAt: 1000,
+      updatedAt: 2000,
+    };
+
+    const yaml = serializeCanvasToYaml(canvas);
+    const loaded = deserializeCanvasFromYaml(yaml, 'c-test');
+
+    expect(loaded.loops.length).toBe(3);
+    expect(loaded.loops.find((l) => l.id === root.id)?.ioChannels).toBe('stereo');
+    expect(loaded.loops.find((l) => l.id === s2t.id)?.kind).toBe('signalToTrigger');
+    expect(loaded.loops.find((l) => l.id === s2t.id)?.signalToTrigger?.thresholdDb).toBe(-18);
+    expect(loaded.triggerConnections?.length).toBe(1);
+    expect(loaded.triggerConnections?.[0]?.toLoopId).toBe(target.id);
+  });
+
+  it('arbitrates touch gestures: 1-finger box select, 2-finger pan/pinch, and 2-finger tap', () => {
+    const st = createTouchGestureState();
+
+    // 1-finger drag -> box selection
+    const d1 = onTouchPointerDown(st, 1, 100, 100, 0, true);
+    expect(d1.type).toBe('box-start');
+    const m1 = onTouchPointerMove(st, 1, 220, 210);
+    expect(m1.type).toBe('box-update');
+    const u1 = onTouchPointerUpOrCancel(st, 1, 150);
+    expect(u1.type).toBe('box-end');
+
+    // 2-finger pan & pinch
+    onTouchPointerDown(st, 10, 100, 100, 1000, true);
+    const d2 = onTouchPointerDown(st, 11, 200, 100, 1010, true);
+    expect(d2.type).toBe('box-cancel');
+    const pan = onTouchPointerMove(st, 10, 140, 120);
+    expect(pan.type).toBe('pan-zoom');
+    onTouchPointerUpOrCancel(st, 10, 1200);
+    onTouchPointerUpOrCancel(st, 11, 1210);
+
+    // 2-finger quick tap -> context menu
+    onTouchPointerDown(st, 20, 300, 300, 2000, true);
+    onTouchPointerDown(st, 21, 340, 300, 2010, true);
+    onTouchPointerUpOrCancel(st, 20, 2080);
+    const tap = onTouchPointerUpOrCancel(st, 21, 2090);
+    expect(tap.type).toBe('two-finger-tap');
+  });
 });
