@@ -1797,6 +1797,70 @@ function QwnsrApp() {
     [activeCanvas, updateActiveCanvas],
   );
 
+  const handleSelectAssetFromBrowser = useCallback(
+    async (entry: LibraryClipEntry) => {
+      if (!activeCanvas || !assetBrowserLoopId) return;
+      const target = activeCanvas.loops.find((l) => l.id === assetBrowserLoopId);
+      if (!target) return;
+
+      if (entry.kind === 'audio') {
+        const buffer = await synthEngine.fetchFreshAudioBuffer(activeCanvas.folderName, entry.assetPath);
+        if (!buffer) throw new Error(`Could not decode audio file ${entry.fileName}`);
+        const channel = buffer.getChannelData(0);
+        const peaks = extractWaveformPeaks(channel, 96);
+        handleLoadClipIntoLoop(target.id, {
+          kind: 'audio',
+          audio: {
+            assetPath: entry.assetPath,
+            fileName: entry.fileName,
+            originalDurationSec: buffer.duration,
+            trimStart: 0,
+            trimEnd: 1,
+            reverse: false,
+            stretchRatio: 1,
+            pitchSemitones: 0,
+            fadeInSec: 0,
+            fadeOutSec: 0,
+            waveformPeaks: peaks,
+          },
+        });
+        pushToast(`Loaded ${entry.fileName}`, 'success');
+        return;
+      }
+
+      if (entry.kind === 'midi') {
+        const res = await fetch(getCanvasAssetUrl(activeCanvas.folderName, entry.assetPath), { cache: 'no-store' });
+        if (!res.ok) throw new Error(`Failed to fetch MIDI file ${entry.fileName}`);
+        const bytes = new Uint8Array(await res.arrayBuffer());
+        const parsed = parseMidiFile(bytes);
+        handleLoadClipIntoLoop(target.id, {
+          kind: 'midi',
+          midi: {
+            assetPath: entry.assetPath,
+            fileName: entry.fileName,
+            notes: parsed.notes,
+            wave: target.midi?.wave ?? 'triangle',
+            transpose: target.midi?.transpose ?? 0,
+            stretchRatio: 1,
+            lengthBeats: parsed.lengthBeats || target.durationBeats || 4,
+          },
+        });
+        pushToast(`Loaded ${entry.fileName}`, 'success');
+        return;
+      }
+
+      if (entry.kind === 'curve') {
+        const clip = await fetchCurveClip(activeCanvas.folderName, entry.assetPath);
+        handleLoadClipIntoLoop(target.id, {
+          kind: 'curve',
+          points: Array.isArray(clip.points) ? clip.points : [],
+        });
+        pushToast(`Loaded ${entry.fileName}`, 'success');
+      }
+    },
+    [activeCanvas, assetBrowserLoopId, handleLoadClipIntoLoop, pushToast],
+  );
+
   const confirmDeleteNode =
     confirmDeleteNodeId && activeCanvas
       ? activeCanvas.loops.find((l) => l.id === confirmDeleteNodeId) ?? null
