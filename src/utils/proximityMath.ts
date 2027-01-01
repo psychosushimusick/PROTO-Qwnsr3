@@ -9,7 +9,10 @@ import type {
   NodeCategory,
   NonLoopKind,
   ProximityBeam,
+  NodeIoChannels,
   SpeakerConfig,
+  StereoChannelSelection,
+  StereoRoutingInfo,
 } from '../types/loop';
 
 export const PROXIMITY_MAX_EDGE_DIST = 260;
@@ -21,6 +24,7 @@ export const AUDIO_IN_COLOR = '#58d1b5';     // crisp seafoam-teal
 export const MIDI_IN_COLOR = '#b08ef7';      // luminous iris
 export const FX_AUDIO_COLOR = '#f2c15c';     // studio brass-gold
 export const FX_MIDI_COLOR = '#c084fc';      // electric lavender
+export const SIGNAL_TO_TRIGGER_COLOR = '#f97316'; // vibrant signal-amber
 
 export const NON_LOOP_DEFAULT_RADIUS = 72;
 export const MASTER_OUT_DEFAULT_RADIUS = 84;
@@ -56,7 +60,148 @@ function round4(n: number): number {
 }
 
 export function isNonLoopKind(kind: LoopKind): kind is NonLoopKind {
-  return kind === 'masterOut' || kind === 'audioInput' || kind === 'midiInput' || kind === 'fx';
+  return (
+    kind === 'masterOut' ||
+    kind === 'audioInput' ||
+    kind === 'midiInput' ||
+    kind === 'fx' ||
+    kind === 'signalToTrigger'
+  );
+}
+
+/** Hardware inputs are strictly output-only sources (never accept incoming software beams). */
+export function isOutputOnlyNode(node: Pick<LoopNode, 'kind'>): boolean {
+  return node.kind === 'audioInput' || node.kind === 'midiInput';
+}
+
+/** Hardware outputs (Master Out) are strictly input-only sinks (never emit beams back into software). */
+export function isInputOnlyNode(node: Pick<LoopNode, 'kind'>): boolean {
+  return node.kind === 'masterOut';
+}
+
+export function getNodeIoChannels(node: Pick<LoopNode, 'kind' | 'ioChannels' | 'masterOut'>): NodeIoChannels {
+  if (node.ioChannels === 'stereo' || node.ioChannels === 'mono') return node.ioChannels;
+  if (node.kind === 'masterOut') {
+    return (node.masterOut?.channelCount ?? 2) >= 2 ? 'stereo' : 'mono';
+  }
+  return 'mono';
+}
+
+export function isStereoNode(node: Pick<LoopNode, 'kind' | 'ioChannels' | 'masterOut'>): boolean {
+  return getNodeIoChannels(node) === 'stereo';
+}
+
+export const STEREO_CENTRE_SNAP_THRESHOLD = 0.22;
+
+/**
+ * Computes spatial stereo channel selection and 2x2 routing matrix [L->L, L->R, R->L, R->R].
+ * - Upper positioning (dy < -threshold) selects upper channel (Ch 1 / Left).
+ * - Lower positioning (dy > +threshold) selects lower channel (Ch 2 / Right).
+ * - Horizontal centre-axis snapping (|dy| <= threshold) duplicates mono into both L+R (or maps stereo L->L, R->R).
+ */
+export function computeSpatialStereoRouting(
+  src: Pick<LoopNode, 'x' | 'y' | 'radius' | 'kind' | 'ioChannels' | 'masterOut'>,
+  dst: Pick<LoopNode, 'x' | 'y' | 'radius' | 'kind' | 'ioChannels' | 'masterOut'>,
+): StereoRoutingInfo {
+  const sourceChannels = getNodeIoChannels(src);
+  const targetChannels = getNodeIoChannels(dst);
+
+  // Relative vertical offset of src vs dst normalized by target radius (for target input zone)
+  const dstRefR = Math.max(24, dst.radius);
+  const srcRelToDst = (src.y - dst.y) / dstRefR;
+  // Relative vertical offset of dst vs src normalized by source radius (for source output zone)
+  const srcRefR = Math.max(24, src.radius);
+  const dstRelToSrc = (dst.y - src.y) / srcRefR;
+
+  let targetSelection: StereoChannelSelection = 'both';
+  let sourceSelection: StereoChannelSelection = 'both';
+  let snappedToCentre = false;
+
+  if (targetChannels === 'stereo') {
+    if (Math.abs(srcRelToDst) <= STEREO_CENTRE_SNAP_THRESHOLD) {
+      targetSelection = 'both';
+      snappedToCentre = true;
+    } else if (srcRelToDst < 0) {
+      targetSelection = 'ch1';
+    } else {
+      targetSelection = 'ch2';
+    }
+  }
+
+  if (sourceChannels === 'stereo') {
+    if (Math.abs(dstRelToSrc) <= STEREO_CENTRE_SNAP_THRESHOLD) {
+      sourceSelection = 'both';
+      snappedToCentre = true;
+    } else if (dstRelToSrc < 0) {
+      sourceSelection = 'ch1';
+    } else {
+      sourceSelection = 'ch2';
+    }
+  }
+
+  // Build deterministic 2x2 matrix: [L->L, L->R, R->L, R->R]
+  let matrix: [number, number, number, number] = [1, 0, 0, 1];
+  if (sourceChannels === 'mono' && targetChannels === 'mono') {
+    matrix = [1, 0, 0, 1];
+  } else if (sourceChannels === 'mono' && targetChannels === 'stereo') {
+    if (targetSelection === 'ch1') {
+      matrix = [1, 0, 0, 0];
+    } else if (targetSelection === 'ch2') {
+      matrix = [0, 1, 0, 0];
+    } else {
+      // Centre-axis snap duplicates mono into both L and R
+      matrix = [1, 1, 0, 0];
+    }
+  } else if (sourceChannels === 'stereo' && targetChannels === 'mono') {
+    if (sourceSelection === 'ch1') {
+      matrix = [1, 0, 0, 0];
+    } else if (sourceSelection === 'ch2') {
+      matrix = [0, 0, 1, 0];
+    } else {
+      matrix = [0.5, 0, 0.5, 0];
+    }
+  } else {
+    // Stereo -> Stereo
+    if (sourceSelection === 'both' && targetSelection === 'both') {
+      matrix = [1, 0, 0, 1];
+    } else if (sourceSelection === 'ch1' && targetSelection === 'ch1') {
+      matrix = [1, 0, 0, 0];
+    } else if (sourceSelection === 'ch1' && targetSelection === 'ch2') {
+      matrix = [0, 1, 0, 0];
+    } else if (sourceSelection === 'ch1' && targetSelection === 'both') {
+      matrix = [1, 1, 0, 0];
+    } else if (sourceSelection === 'ch2' && targetSelection === 'ch1') {
+      matrix = [0, 0, 1, 0];
+    } else if (sourceSelection === 'ch2' && targetSelection === 'ch2') {
+      matrix = [0, 0, 0, 1];
+    } else if (sourceSelection === 'ch2' && targetSelection === 'both') {
+      matrix = [0, 0, 1, 1];
+    } else if (sourceSelection === 'both' && targetSelection === 'ch1') {
+      matrix = [0.5, 0, 0.5, 0];
+    } else {
+      // both -> ch2
+      matrix = [0, 0.5, 0, 0.5];
+    }
+  }
+
+  return {
+    sourceChannels,
+    targetChannels,
+    sourceSelection,
+    targetSelection,
+    snappedToCentre,
+    matrix,
+  };
+}
+
+export function computeChannelMatrixGains(
+  routing: StereoRoutingInfo | undefined,
+  gain: number,
+): [number, number, number, number] {
+  const g = clamp01(gain);
+  if (!routing) return [g, 0, 0, g];
+  const [m0, m1, m2, m3] = routing.matrix;
+  return [m0 * g, m1 * g, m2 * g, m3 * g];
 }
 
 export function getNodeCategory(kind: LoopKind): NodeCategory {
