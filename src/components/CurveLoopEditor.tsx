@@ -39,10 +39,14 @@ export const CurveLoopEditor: React.FC<CurveLoopEditorProps> = React.memo(({ loo
   const playheadRef = useRef<HTMLDivElement>(null);
   const readoutRef = useRef<HTMLSpanElement>(null);
   const dragIdRef = useRef<string | null>(null);
+  const dragRafRef = useRef<number>(0);
+  const pendingDragRef = useRef<{ id: string; x: number; y: number } | null>(null);
+  const latestPointsRef = useRef<CurvePoint[]>([]);
   const [selectedPointId, setSelectedPointId] = useState<string | null>(null);
 
   const curve: CurveLoopData = loop.curve ?? { points: [] };
   const points = curve.points;
+  latestPointsRef.current = points;
 
   const commitPoints = (next: CurvePoint[]) => {
     onUpdateLoop(loop.id, {
@@ -52,13 +56,47 @@ export const CurveLoopEditor: React.FC<CurveLoopEditorProps> = React.memo(({ loo
     });
   };
 
-  // Live 60fps GPU-composited playhead line & dirty-checked normalized Y readout
+  // Zero-reflow 60fps GPU-composited playhead line & dirty-checked normalized Y readout.
+  // Caches container width via ResizeObserver (eliminates 60fps clientWidth layout thrash)
+  // and backs off to low-CPU idle polling when stopped or tab-hidden.
   useEffect(() => {
     let raf = 0;
+    let idleTimer: ReturnType<typeof setTimeout> | null = null;
+    let stopped = false;
     let wasVisible = false;
     let lastPx = -1;
     let lastReadout = '';
+    let cachedW = playheadRef.current?.parentElement?.clientWidth || 270;
+
+    const container = playheadRef.current?.parentElement ?? null;
+    let ro: ResizeObserver | null = null;
+    if (container && typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver((entries) => {
+        const w = entries[0]?.contentRect?.width;
+        if (typeof w === 'number' && w > 0) cachedW = w;
+      });
+      ro.observe(container);
+    }
+
+    const scheduleNext = (active: boolean) => {
+      if (stopped) return;
+      if (typeof document !== 'undefined' && document.hidden) {
+        idleTimer = setTimeout(() => {
+          idleTimer = null;
+          raf = requestAnimationFrame(tick);
+        }, 250);
+      } else if (active) {
+        raf = requestAnimationFrame(tick);
+      } else {
+        idleTimer = setTimeout(() => {
+          idleTimer = null;
+          raf = requestAnimationFrame(tick);
+        }, 120);
+      }
+    };
+
     const tick = () => {
+      if (stopped) return;
       const rt = transportEngine.getRuntime(loop.id);
       const lineEl = playheadRef.current;
       const valEl = readoutRef.current;
@@ -67,8 +105,7 @@ export const CurveLoopEditor: React.FC<CurveLoopEditorProps> = React.memo(({ loo
       if (lineEl) {
         if (active && !rt.isReceivingInput) {
           const p = rt.isAuditioning ? rt.auditionPhase : rt.phase;
-          const containerW = lineEl.parentElement?.clientWidth || 270;
-          const px = Math.round(p * containerW * 2) / 2;
+          const px = Math.round(p * cachedW * 2) / 2;
           if (!wasVisible) {
             lineEl.style.opacity = '1';
             wasVisible = true;
@@ -99,10 +136,16 @@ export const CurveLoopEditor: React.FC<CurveLoopEditorProps> = React.memo(({ loo
         }
       }
 
-      raf = requestAnimationFrame(tick);
+      scheduleNext(active || rt.isReceivingInput);
     };
     raf = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(raf);
+    return () => {
+      stopped = true;
+      cancelAnimationFrame(raf);
+      if (idleTimer !== null) clearTimeout(idleTimer);
+      if (dragRafRef.current) cancelAnimationFrame(dragRafRef.current);
+      ro?.disconnect();
+    };
   }, [loop.id, points.length]);
 
   const clientToNormalized = (clientX: number, clientY: number): { x: number; y: number } | null => {
@@ -144,12 +187,37 @@ export const CurveLoopEditor: React.FC<CurveLoopEditorProps> = React.memo(({ loo
     if (!dragIdRef.current) return;
     const norm = clientToNormalized(e.clientX, e.clientY);
     if (!norm) return;
-    const dragId = dragIdRef.current;
-    commitPoints(points.map((p) => (p.id === dragId ? { ...p, x: norm.x, y: norm.y } : p)));
+    pendingDragRef.current = { id: dragIdRef.current, x: norm.x, y: norm.y };
+    if (!dragRafRef.current) {
+      dragRafRef.current = requestAnimationFrame(() => {
+        dragRafRef.current = 0;
+        const pending = pendingDragRef.current;
+        pendingDragRef.current = null;
+        if (!pending) return;
+        commitPoints(
+          latestPointsRef.current.map((p) =>
+            p.id === pending.id ? { ...p, x: pending.x, y: pending.y } : p,
+          ),
+        );
+      });
+    }
   };
 
   const handleSvgPointerUp = () => {
     dragIdRef.current = null;
+    if (dragRafRef.current) {
+      cancelAnimationFrame(dragRafRef.current);
+      dragRafRef.current = 0;
+    }
+    const pending = pendingDragRef.current;
+    pendingDragRef.current = null;
+    if (pending) {
+      commitPoints(
+        latestPointsRef.current.map((p) =>
+          p.id === pending.id ? { ...p, x: pending.x, y: pending.y } : p,
+        ),
+      );
+    }
   };
 
   const handleRemovePoint = (ptId: string) => {

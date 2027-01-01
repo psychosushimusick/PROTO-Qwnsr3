@@ -25,7 +25,7 @@ interface HardwareIoPanelProps {
 const SAMPLE_RATES: Array<44100 | 48000 | 88200 | 96000> = [44100, 48000, 88200, 96000];
 const BUFFER_SIZES: Array<64 | 128 | 256 | 512 | 1024> = [64, 128, 256, 512, 1024];
 
-export const HardwareIoPanel: React.FC<HardwareIoPanelProps> = ({ open, onClose }) => {
+export const HardwareIoPanel: React.FC<HardwareIoPanelProps> = React.memo(({ open, onClose }) => {
   const [tab, setTab] = useState<'audio' | 'midi'>('audio');
   const [state, setState] = useState<HardwareIoState>(() => hardwareIoEngine.getState());
   const [audioDevices, setAudioDevices] = useState(() => hardwareIoEngine.getAudioDevices());
@@ -60,25 +60,37 @@ export const HardwareIoPanel: React.FC<HardwareIoPanelProps> = ({ open, onClose 
     }
   }, [open, activeMeterIds.length]);
 
-  // Live level meter & MIDI activity LED polling while open
+  // Live level meter & MIDI activity LED polling while open (dirty-checked to avoid idle re-renders)
   useEffect(() => {
     if (!open) return;
     const timer = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
       if (tab === 'audio' && activeMeterIds.length > 0) {
-        const next: Record<string, number> = {};
-        for (const id of activeMeterIds) {
-          next[id] = hardwareIoEngine.getInputLevel(id);
-        }
-        setMeterLevels(next);
+        setMeterLevels((prev) => {
+          let changed = false;
+          const next: Record<string, number> = {};
+          for (const id of activeMeterIds) {
+            const val = Math.round(hardwareIoEngine.getInputLevel(id) * 100) / 100;
+            next[id] = val;
+            if (prev[id] !== val) changed = true;
+          }
+          return changed ? next : prev;
+        });
       }
       if (tab === 'midi') {
         const now = performance.now();
-        const nextLeds: Record<string, boolean> = {};
-        for (const dev of hardwareIoEngine.getState().midiDevices) {
-          const ts = hardwareIoEngine.getLastMidiActivity(dev.id);
-          nextLeds[dev.id] = ts > 0 && now - ts < 220;
-        }
-        setMidiLeds(nextLeds);
+        const devices = hardwareIoEngine.getState().midiDevices;
+        setMidiLeds((prev) => {
+          let changed = false;
+          const nextLeds: Record<string, boolean> = {};
+          for (const dev of devices) {
+            const ts = hardwareIoEngine.getLastMidiActivity(dev.id);
+            const active = ts > 0 && now - ts < 220;
+            nextLeds[dev.id] = active;
+            if (Boolean(prev[dev.id]) !== active) changed = true;
+          }
+          return changed ? nextLeds : prev;
+        });
       }
     }, 60);
     return () => window.clearInterval(timer);
@@ -247,9 +259,9 @@ export const HardwareIoPanel: React.FC<HardwareIoPanelProps> = ({ open, onClose 
         {isInput && (
           <div className="h-1.5 w-full rounded-sm bg-[#121612] overflow-hidden border border-[#242b24]">
             <div
-              className="h-full transition-[width] duration-75"
+              className="h-full w-full origin-left transition-transform duration-75"
               style={{
-                width: `${Math.round(level * 100)}%`,
+                transform: `scaleX(${Math.max(0, Math.min(1, level))})`,
                 background:
                   level > 0.85
                     ? '#ee6850'
@@ -743,4 +755,5 @@ export const HardwareIoPanel: React.FC<HardwareIoPanelProps> = ({ open, onClose 
       </div>
     </div>
   );
-};
+});
+HardwareIoPanel.displayName = 'HardwareIoPanel';

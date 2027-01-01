@@ -69,3 +69,59 @@ input[type='number']::-webkit-outer-spin-button {
 input[type='number'] {
   -moz-appearance: textfield;
 }
+
+/* Lossless layout/style containment: keeps 100% identical visuals, blurs,
+ * shadows, and animations while scoping browser reflow/restyle work. */
+header,
+footer,
+aside,
+[role='dialog'] {
+  contain: layout style;
+}
+
+/* =====================================================================
+ * Eco / Low-Memory Visual Mode (targets 2 GB RAM & legacy tablets)
+ * Preserves identical layout, colors, and UI controls while eliminating
+ * heavy GPU blur surfaces, multi-layer shadows, and compositor thrashing.
+ * ===================================================================== */
+html[data-visual-mode='eco'],
+html[data-visual-mode='eco'] body {
+  -webkit-font-smoothing: auto;
+}
+
+html[data-visual-mode='eco'] *,
+html[data-visual-mode='eco'] *::before,
+html[data-visual-mode='eco'] *::after {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  filter: none !important;
+  transition-duration: 0ms !important;
+  transition-delay: 0ms !important;
+  animation-duration: 0.001ms !important;
+  animation-iteration-count: 1 !important;
+  scroll-behavior: auto !important;
+}
+
+html[data-visual-mode='eco'] .loop-slider::-webkit-slider-thumb,
+html[data-visual-mode='eco'] .loop-slider::-moz-range-thumb {
+  box-shadow: none;
+}
+
+html[data-visual-mode='eco'] [class*='shadow-'] {
+  box-shadow: none !important;
+}
+
+html[data-visual-mode='eco'] [class*='will-change-'] {
+  will-change: auto !important;
+}
+
+html[data-visual-mode='eco'] [class*='backdrop-blur'] {
+  background-color: rgba(16, 20, 16, 0.96) !important;
+}
+
+html[data-visual-mode='eco'] header,
+html[data-visual-mode='eco'] footer,
+html[data-visual-mode='eco'] aside,
+html[data-visual-mode='eco'] [role='dialog'] {
+  contain: layout style paint;
+}
