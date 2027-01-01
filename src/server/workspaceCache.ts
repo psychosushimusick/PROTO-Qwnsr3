@@ -110,6 +110,35 @@ async function listDirSafe(dir: string): Promise<string[]> {
   }
 }
 
+async function listFilesRecursiveSafe(baseDir: string, relPrefix = ''): Promise<string[]> {
+  const results: string[] = [];
+  try {
+    const entries = await fs.readdir(baseDir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (entry.name.startsWith('.')) continue;
+      const relPath = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) {
+        const sub = await listFilesRecursiveSafe(path.join(baseDir, entry.name), relPath);
+        results.push(...sub);
+      } else if (entry.isFile()) {
+        results.push(relPath);
+      }
+    }
+  } catch {
+    return [];
+  }
+  return results.sort();
+}
+
+function sanitizeRelativeAssetPath(rawPath: string): string {
+  const segments = rawPath
+    .split('/')
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0 && s !== '.' && s !== '..');
+  if (segments.length === 0) return 'unnamed';
+  return segments.map((s) => sanitizeSegment(s)).join('/');
+}
+
 export function sendCompressedJson(req: Request, res: Response, payload: unknown, status = 200, etag?: string): void {
   if (etag) {
     res.setHeader('ETag', etag);
@@ -535,12 +564,24 @@ export class WorkspaceCache {
     const perCat = await Promise.all(
       categories.map(async ({ category, kind }) => {
         const catDir = resolveInside(canvasDir, 'assets', category);
-        const files = await listDirSafe(catDir);
+        const relFiles = await listFilesRecursiveSafe(catDir);
         const items = await Promise.all(
-          files.map(async (fileName): Promise<LibraryClipEntry | null> => {
+          relFiles.map(async (relFile): Promise<LibraryClipEntry | null> => {
             try {
-              const stat = await fs.stat(resolveInside(catDir, fileName));
-              return { assetPath: `assets/${category}/${fileName}`, fileName, category, kind, sizeBytes: stat.size, updatedAt: stat.mtimeMs };
+              const stat = await fs.stat(resolveInside(catDir, ...relFile.split('/')));
+              const parts = relFile.split('/');
+              const fileName = parts[parts.length - 1];
+              const subFolder = parts.length > 1 ? parts.slice(0, -1).join('/') : '';
+              const folderPath = subFolder ? `${category}/${subFolder}` : category;
+              return {
+                assetPath: `assets/${category}/${relFile}`,
+                fileName,
+                folderPath,
+                category,
+                kind,
+                sizeBytes: stat.size,
+                updatedAt: stat.mtimeMs,
+              };
             } catch { return null; }
           }),
         );
@@ -582,12 +623,13 @@ export class WorkspaceCache {
     if (!ALLOWED_ASSET_CATEGORIES.has(category)) return null;
     const { name, dir } = await this.getActiveWorkspace();
     const folderName = sanitizeSegment(rawFolderName);
-    const fileName = sanitizeSegment(rawFileName);
-    const key = this.assetKey(name, folderName, category, fileName);
+    const relPath = sanitizeRelativeAssetPath(rawFileName);
+    const fileName = relPath.split('/').pop() ?? relPath;
+    const key = this.assetKey(name, folderName, category, relPath);
     const cached = this.assetCache.get(key);
     if (cached) { this.hits++; this.assetCache.delete(key); this.assetCache.set(key, cached); return cached; }
     this.misses++;
-    const filePath = resolveInside(dir, folderName, 'assets', category, fileName);
+    const filePath = resolveInside(dir, folderName, 'assets', category, ...relPath.split('/'));
     try {
       const [buffer, stat] = await Promise.all([fs.readFile(filePath), fs.stat(filePath)]);
       const entry: CachedBinaryAsset = { buffer, etag: computeEtag(buffer), mimeType: getMimeType(fileName), sizeBytes: buffer.length, updatedAt: stat.mtimeMs };
@@ -638,9 +680,10 @@ export class WorkspaceCache {
     if (!ALLOWED_ASSET_CATEGORIES.has(category)) throw Object.assign(new Error('Invalid asset category'), { statusCode: 400 });
     const { name, dir } = await this.getActiveWorkspace();
     const folderName = sanitizeSegment(rawFolderName);
-    const fileName = sanitizeSegment(rawFileName);
-    await fs.rm(resolveInside(dir, folderName, 'assets', category, fileName), { force: true });
-    const key = this.assetKey(name, folderName, category, fileName);
+    const relPath = sanitizeRelativeAssetPath(rawFileName);
+    const fileName = relPath.split('/').pop() ?? relPath;
+    await fs.rm(resolveInside(dir, folderName, 'assets', category, ...relPath.split('/')), { force: true });
+    const key = this.assetKey(name, folderName, category, relPath);
     const existing = this.assetCache.get(key);
     if (existing) { this.assetCacheBytes -= existing.sizeBytes; this.assetCache.delete(key); }
     const rec = this.canvasMap.get(folderName);
