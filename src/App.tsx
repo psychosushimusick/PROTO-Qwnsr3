@@ -999,6 +999,44 @@ function QwnsrApp() {
   }, [stopAllAudio, flushPendingSave]);
 
   // Node editing actions
+  const handleAddTriggerConnection = useCallback(
+    (fromLoopId: string, fromPointIndex: number | null, toLoopId: string) => {
+      if (!activeCanvas || fromLoopId === toLoopId) return;
+      const existing = activeCanvas.triggerConnections ?? [];
+      if (
+        existing.some(
+          (w) =>
+            w.fromLoopId === fromLoopId &&
+            w.fromPointIndex === fromPointIndex &&
+            w.toLoopId === toLoopId,
+        )
+      ) {
+        return;
+      }
+      const wire = {
+        id: `trig-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+        fromLoopId,
+        fromPointIndex,
+        toLoopId,
+      };
+      const nextConns = [...existing, wire];
+      updateActiveCanvas((c) => ({ ...c, triggerConnections: nextConns }), { immediate: true });
+      transportEngine.setTriggerConnections(nextConns);
+      pushToast('Connected trigger wire', 'success');
+    },
+    [activeCanvas, updateActiveCanvas, pushToast],
+  );
+
+  const handleRemoveTriggerConnection = useCallback(
+    (connectionId: string) => {
+      if (!activeCanvas) return;
+      const nextConns = (activeCanvas.triggerConnections ?? []).filter((w) => w.id !== connectionId);
+      updateActiveCanvas((c) => ({ ...c, triggerConnections: nextConns }), { immediate: true });
+      transportEngine.setTriggerConnections(nextConns);
+    },
+    [activeCanvas, updateActiveCanvas],
+  );
+
   const handleSpawnChildLoop = useCallback(
     (
       parentId: string,
