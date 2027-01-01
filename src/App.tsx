@@ -68,7 +68,10 @@ import {
 import { transportEngine, type BufferCommitEvent } from './engine/transportEngine';
 import { synthEngine } from './audio/synthEngine';
 import { hardwareIoEngine } from './audio/hardwareIoEngine';
-import type { LibraryClipKind } from './types/hardware';
+import type { LibraryClipEntry, LibraryClipKind } from './types/hardware';
+import { parseMidiFile } from './utils/midiCodec';
+import { fetchCurveClip, getCanvasAssetUrl } from './utils/workspaceApi';
+import { AssetLibraryModal } from './components/AssetLibraryModal';
 import { encodeWavPcm16, extractWaveformPeaks } from './utils/wavCodec';
 import { HoverLabelProvider } from './components/HoverLabelContext';
 import { CanvasLobby } from './components/CanvasLobby';
@@ -125,6 +128,7 @@ function QwnsrApp() {
 
   const [autoInspectorOnNodeClick, setAutoInspectorOnNodeClick] = useState(true);
   const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [assetBrowserLoopId, setAssetBrowserLoopId] = useState<string | null>(null);
   const [focusRequest, setFocusRequest] = useState<{ loopId: string; nonce: number } | null>(null);
   const [resetViewNonce, setResetViewNonce] = useState(0);
   const [zoomCommand, setZoomCommand] = useState<{
@@ -341,6 +345,7 @@ function QwnsrApp() {
     if (!activeCanvas) return;
     transportEngine.folderName = activeCanvas.folderName;
     transportEngine.setLoops(activeCanvas.loops);
+    transportEngine.setTriggerConnections(activeCanvas.triggerConnections ?? []);
     transportEngine.setDataConnections(activeCanvas.dataConnections ?? []);
     transportEngine.bpm = clampBpm(activeCanvas.bpm);
     transportEngine.setDawSettings({
