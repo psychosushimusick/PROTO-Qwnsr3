@@ -30,6 +30,32 @@ export const DEFAULT_METRONOME: MetronomeConfig = {
   countInBars: 0,
 };
 
+const TIME_SIG_TABLE: Record<TimeSignature, Readonly<{ numerator: number; denominator: number; beatsPerBar: number; stepBeats: number }>> = {
+  '3/4': Object.freeze({ numerator: 3, denominator: 4, beatsPerBar: 3, stepBeats: 1 }),
+  '4/4': Object.freeze({ numerator: 4, denominator: 4, beatsPerBar: 4, stepBeats: 1 }),
+  '5/4': Object.freeze({ numerator: 5, denominator: 4, beatsPerBar: 5, stepBeats: 1 }),
+  '6/8': Object.freeze({ numerator: 6, denominator: 8, beatsPerBar: 3, stepBeats: 0.5 }),
+  '7/8': Object.freeze({ numerator: 7, denominator: 8, beatsPerBar: 3.5, stepBeats: 0.5 }),
+};
+
+const HALF_PI = Math.PI * 0.5;
+
+// WeakMap cache eliminates O(N^2) scans when isNodeEffectivelyMuted / getEffectiveNodeGain
+// are invoked inside per-node loops over the same immutable loops array.
+const soloStateCache = new WeakMap<LoopNode[], boolean>();
+
+function round2(n: number): number {
+  return Math.round(n * 100) * 0.01;
+}
+
+function round3(n: number): number {
+  return Math.round(n * 1000) * 0.001;
+}
+
+function round4(n: number): number {
+  return Math.round(n * 10000) * 0.0001;
+}
+
 export function clampBpm(bpm: number): number {
   if (!Number.isFinite(bpm)) return 112;
   return Math.min(MAX_BPM, Math.max(MIN_BPM, Math.round(bpm)));
@@ -56,29 +82,22 @@ export function normalizeCrossfadeGroup(raw: unknown): CrossfadeGroup {
 
 export function clampSwing(value: unknown): number {
   const n = typeof value === 'number' && Number.isFinite(value) ? value : 0;
-  return Math.max(0, Math.min(0.75, Number(n.toFixed(3))));
+  if (n <= 0) return 0;
+  if (n >= 0.75) return 0.75;
+  return round3(n);
 }
 
 export function clampCrossfader(value: unknown): number {
   const n = typeof value === 'number' && Number.isFinite(value) ? value : 0.5;
-  return Math.max(0, Math.min(1, Number(n.toFixed(3))));
+  if (n <= 0) return 0;
+  if (n >= 1) return 1;
+  return round3(n);
 }
 
 /** Parses a time signature into numerator (beats/subdivisions) and denominator (note value). */
 export function parseTimeSignature(sig: TimeSignature = '4/4'): { numerator: number; denominator: number } {
-  switch (sig) {
-    case '3/4':
-      return { numerator: 3, denominator: 4 };
-    case '5/4':
-      return { numerator: 5, denominator: 4 };
-    case '6/8':
-      return { numerator: 6, denominator: 8 };
-    case '7/8':
-      return { numerator: 7, denominator: 8 };
-    case '4/4':
-    default:
-      return { numerator: 4, denominator: 4 };
-  }
+  const entry = TIME_SIG_TABLE[sig] ?? TIME_SIG_TABLE['4/4'];
+  return { numerator: entry.numerator, denominator: entry.denominator };
 }
 
 /**
@@ -90,27 +109,25 @@ export function parseTimeSignature(sig: TimeSignature = '4/4'): { numerator: num
  * - 7/8 = 3.5 quarter-note beats (7 eighth-note subdivisions)
  */
 export function getBeatsPerBar(sig: TimeSignature = '4/4'): number {
-  const { numerator, denominator } = parseTimeSignature(sig);
-  return numerator * (4 / denominator);
+  return (TIME_SIG_TABLE[sig] ?? TIME_SIG_TABLE['4/4']).beatsPerBar;
 }
 
 /** Returns the number of metronome pulse clicks per bar (numerator). */
 export function getMetronomeClicksPerBar(sig: TimeSignature = '4/4'): number {
-  return parseTimeSignature(sig).numerator;
+  return (TIME_SIG_TABLE[sig] ?? TIME_SIG_TABLE['4/4']).numerator;
 }
 
 /** Duration of one metronome click in quarter-note beats. */
 export function getMetronomeClickStepBeats(sig: TimeSignature = '4/4'): number {
-  const { denominator } = parseTimeSignature(sig);
-  return 4 / denominator;
+  return (TIME_SIG_TABLE[sig] ?? TIME_SIG_TABLE['4/4']).stepBeats;
 }
 
 /** Formats a total beat position into bar.beat.sixteenth respecting the active time signature. */
 export function formatBarBeatSub(totalBeats: number, sig: TimeSignature = '4/4'): string {
-  const safeBeats = Math.max(0, Number.isFinite(totalBeats) ? totalBeats : 0);
-  const { numerator, denominator } = parseTimeSignature(sig);
-  const stepBeats = 4 / denominator;
-  const barBeats = numerator * stepBeats;
+  const safeBeats = Number.isFinite(totalBeats) && totalBeats > 0 ? totalBeats : 0;
+  const entry = TIME_SIG_TABLE[sig] ?? TIME_SIG_TABLE['4/4'];
+  const stepBeats = entry.stepBeats;
+  const barBeats = entry.beatsPerBar;
   const bar = Math.floor(safeBeats / barBeats) + 1;
   const beatInBarRaw = safeBeats % barBeats;
   const beatIndex = Math.floor(beatInBarRaw / stepBeats) + 1;
@@ -124,13 +141,13 @@ export function formatDurationForTimeSig(
   beats: number,
   sig: TimeSignature = '4/4',
 ): string {
-  const barBeats = getBeatsPerBar(sig);
+  const barBeats = (TIME_SIG_TABLE[sig] ?? TIME_SIG_TABLE['4/4']).beatsPerBar;
   const bars = beats / barBeats;
-  if (Math.abs(bars - Math.round(bars)) < 0.001 && Math.round(bars) >= 1) {
-    const rounded = Math.round(bars);
+  const rounded = Math.round(bars);
+  if (Math.abs(bars - rounded) < 0.001 && rounded >= 1) {
     return `${rounded} ${rounded === 1 ? 'bar' : 'bars'}`;
   }
-  const cleanBeats = Number(beats.toFixed(2));
+  const cleanBeats = round2(beats);
   return `${cleanBeats} ${cleanBeats === 1 ? 'beat' : 'beats'}`;
 }
 
@@ -144,10 +161,10 @@ export function applySwingToBeat(beat: number, swing: number): number {
   if (s <= 0.001) return beat;
   const beatFloor = Math.floor(beat);
   const frac = beat - beatFloor;
-  // Delay the center (0.5) toward up to 0.72 smoothly with triangular offset
   const maxDelay = 0.22 * (s / 0.75);
   const weight = frac <= 0.5 ? frac * 2 : (1 - frac) * 2;
-  return beatFloor + Math.min(0.999, frac + weight * maxDelay);
+  const shifted = frac + weight * maxDelay;
+  return beatFloor + (shifted < 0.999 ? shifted : 0.999);
 }
 
 /**
@@ -159,18 +176,17 @@ export function getNextQuantizedBeat(
   quantization: LaunchQuantization,
   sig: TimeSignature = '4/4',
 ): number {
-  const safeBeat = Math.max(0, Number.isFinite(currentBeat) ? currentBeat : 0);
+  const safeBeat = Number.isFinite(currentBeat) && currentBeat > 0 ? currentBeat : 0;
   if (quantization === 'off') return safeBeat;
-  const barBeats = getBeatsPerBar(sig);
+  const entry = TIME_SIG_TABLE[sig] ?? TIME_SIG_TABLE['4/4'];
   const grid =
     quantization === 'beat'
-      ? getMetronomeClickStepBeats(sig)
+      ? entry.stepBeats
       : quantization === '2bars'
-        ? barBeats * 2
-        : barBeats;
-  const eps = 1e-4;
+        ? entry.beatsPerBar * 2
+        : entry.beatsPerBar;
   const remainder = safeBeat % grid;
-  if (remainder < eps) return safeBeat;
+  if (remainder < 1e-4) return safeBeat;
   return safeBeat + (grid - remainder);
 }
 
@@ -183,13 +199,12 @@ export function getCrossfaderGain(group: CrossfadeGroup | undefined, crossfader:
   const x = clampCrossfader(crossfader);
   if (group === 'A') {
     if (x <= 0.5) return 1;
-    const t = (x - 0.5) * 2; // 0..1
-    return Number(Math.cos(t * (Math.PI / 2)).toFixed(4));
+    const t = (x - 0.5) * 2;
+    return round4(Math.cos(t * HALF_PI));
   }
-  // group === 'B'
   if (x >= 0.5) return 1;
-  const t = x * 2; // 0..1
-  return Number(Math.sin(t * (Math.PI / 2)).toFixed(4));
+  const t = x * 2;
+  return round4(Math.sin(t * HALF_PI));
 }
 
 /** Solo-safe check: Master Out and FX nodes never get muted when another node is soloed. */
@@ -197,11 +212,31 @@ export function isSoloSafeNode(node: Pick<LoopNode, 'kind'>): boolean {
   return node.kind === 'masterOut' || node.kind === 'fx';
 }
 
+/** O(1) cached check for whether any non-solo-safe node in `allNodes` is currently soloed. */
+export function hasAnySoloedNode(allNodes: LoopNode[]): boolean {
+  const cached = soloStateCache.get(allNodes);
+  if (cached !== undefined) return cached;
+  let anySolo = false;
+  for (let i = 0; i < allNodes.length; i++) {
+    const n = allNodes[i];
+    if (n.solo && n.kind !== 'masterOut' && n.kind !== 'fx') {
+      anySolo = true;
+      break;
+    }
+  }
+  soloStateCache.set(allNodes, anySolo);
+  return anySolo;
+}
+
 /** Computes whether a node is effectively audible considering mute + solo + solo-safe rules. */
-export function isNodeEffectivelyMuted(node: LoopNode, allNodes: LoopNode[]): boolean {
+export function isNodeEffectivelyMuted(
+  node: LoopNode,
+  allNodes: LoopNode[],
+  anySoloedOverride?: boolean,
+): boolean {
   if (node.muteSound) return true;
-  if (isSoloSafeNode(node)) return false;
-  const anySoloed = allNodes.some((n) => !isSoloSafeNode(n) && Boolean(n.solo));
+  if (node.kind === 'masterOut' || node.kind === 'fx') return false;
+  const anySoloed = anySoloedOverride !== undefined ? anySoloedOverride : hasAnySoloedNode(allNodes);
   if (!anySoloed) return false;
   return !node.solo;
 }
@@ -211,10 +246,12 @@ export function getEffectiveNodeGain(
   node: LoopNode,
   allNodes: LoopNode[],
   crossfader = 0.5,
+  anySoloedOverride?: boolean,
 ): number {
-  if (isNodeEffectivelyMuted(node, allNodes)) return 0;
+  if (isNodeEffectivelyMuted(node, allNodes, anySoloedOverride)) return 0;
   const xf = isSoloSafeNode(node) ? 1 : getCrossfaderGain(node.crossfadeGroup, crossfader);
-  return Math.max(0, Math.min(1, node.volume * xf));
+  const g = node.volume * xf;
+  return g <= 0 ? 0 : g >= 1 ? 1 : g;
 }
 
 /** Captures a named SceneSnapshot of node mute/solo/gain/radius/position/FX/crossfade state. */
@@ -223,19 +260,20 @@ export function captureSceneSnapshot(
   name: string,
   id?: string,
 ): SceneSnapshot {
+  const now = Date.now();
   return {
-    id: id ?? `scene-${Date.now()}-${Math.floor(Math.random() * 10000)}`,
+    id: id ?? `scene-${now}-${Math.floor(Math.random() * 10000)}`,
     name: name.trim() || 'Scene',
-    createdAt: Date.now(),
+    createdAt: now,
     crossfader: clampCrossfader(canvas.crossfader ?? 0.5),
     nodes: canvas.loops.map((node) => ({
       id: node.id,
       muteSound: Boolean(node.muteSound),
       solo: Boolean(node.solo),
-      volume: Number(node.volume.toFixed(3)),
-      radius: Number(node.radius.toFixed(2)),
-      x: Number(node.x.toFixed(2)),
-      y: Number(node.y.toFixed(2)),
+      volume: round3(node.volume),
+      radius: round2(node.radius),
+      x: round2(node.x),
+      y: round2(node.y),
       crossfadeGroup: normalizeCrossfadeGroup(node.crossfadeGroup),
       ...(node.fx ? { fx: { ...node.fx } } : {}),
     })),
@@ -247,7 +285,10 @@ export function applySceneSnapshot(
   canvas: StudioCanvas,
   scene: SceneSnapshot,
 ): StudioCanvas {
-  const byId = new Map(scene.nodes.map((n) => [n.id, n]));
+  const byId = new Map<string, SceneSnapshot['nodes'][number]>();
+  for (let i = 0; i < scene.nodes.length; i++) {
+    byId.set(scene.nodes[i].id, scene.nodes[i]);
+  }
   const nextLoops = canvas.loops.map((loop) => {
     const snap = byId.get(loop.id);
     if (!snap) return loop;
@@ -279,13 +320,16 @@ export function matchMidiMappings(
   mappings: MidiMapping[],
   event: { deviceId: string; channel: number; messageType: 'cc' | 'note'; number: number },
 ): MidiMapping[] {
-  return mappings.filter((m) => {
-    if (m.messageType !== event.messageType) return false;
-    if (m.number !== event.number) return false;
-    if (m.deviceId !== 'any' && m.deviceId !== event.deviceId) return false;
-    if (m.channel !== 0 && event.channel !== 0 && m.channel !== event.channel) return false;
-    return true;
-  });
+  const out: MidiMapping[] = [];
+  for (let i = 0; i < mappings.length; i++) {
+    const m = mappings[i];
+    if (m.messageType !== event.messageType) continue;
+    if (m.number !== event.number) continue;
+    if (m.deviceId !== 'any' && m.deviceId !== event.deviceId) continue;
+    if (m.channel !== 0 && event.channel !== 0 && m.channel !== event.channel) continue;
+    out.push(m);
+  }
+  return out;
 }
 
 export function formatMidiTargetLabel(target: MidiMappingTarget, loops: LoopNode[], scenes: SceneSnapshot[]): string {
@@ -325,16 +369,18 @@ export function formatMidiTargetLabel(target: MidiMappingTarget, loops: LoopNode
 
 /** Computes BPM from a list of recent tap timestamps (ms). Returns null if fewer than 2 taps. */
 export function computeTapTempo(tapTimesMs: number[]): number | null {
-  if (tapTimesMs.length < 2) return null;
-  const recent = tapTimesMs.slice(-6);
-  const intervals: number[] = [];
-  for (let i = 1; i < recent.length; i++) {
-    const dt = recent[i] - recent[i - 1];
+  const len = tapTimesMs.length;
+  if (len < 2) return null;
+  const start = len > 6 ? len - 6 : 0;
+  let sum = 0;
+  let count = 0;
+  for (let i = start + 1; i < len; i++) {
+    const dt = tapTimesMs[i] - tapTimesMs[i - 1];
     if (dt >= 200 && dt <= 3500) {
-      intervals.push(dt);
+      sum += dt;
+      count += 1;
     }
   }
-  if (intervals.length === 0) return null;
-  const avgMs = intervals.reduce((a, b) => a + b, 0) / intervals.length;
-  return clampBpm(60000 / avgMs);
+  if (count === 0) return null;
+  return clampBpm(60000 / (sum / count));
 }
