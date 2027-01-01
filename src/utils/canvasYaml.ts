@@ -119,6 +119,8 @@ export interface YamlLoopNode {
   };
   ioChannels?: 'mono' | 'stereo';
   signalToTrigger?: import('../types/loop').SignalToTriggerData;
+  button?: import('../types/loop').ButtonNodeData;
+  enabled?: boolean;
   children?: YamlLoopNode[];
 }
 
@@ -259,6 +261,14 @@ function buildTreeNode(loop: LoopNode, childrenMap: Map<string, LoopNode[]>): Ya
     node.signalToTrigger = { ...loop.signalToTrigger };
   }
 
+  if (loop.kind === 'button' && loop.button) {
+    node.button = { ...loop.button };
+  }
+
+  if (loop.enabled === false) {
+    node.enabled = false;
+  }
+
   const children = childrenMap.get(loop.id) ?? [];
   if (children.length > 0) {
     node.children = children
@@ -307,15 +317,6 @@ export function canvasToYamlObject(canvas: StudioCanvas): YamlCanvasFile {
     const src = nodeById.get(conn.fromLoopId);
     const dst = nodeById.get(conn.toLoopId);
     if (!src || !dst) return false;
-    if (
-      dst.kind === 'masterOut' ||
-      dst.kind === 'audioInput' ||
-      dst.kind === 'midiInput' ||
-      dst.kind === 'fx' ||
-      dst.kind === 'signalToTrigger'
-    ) {
-      return false;
-    }
     return true;
   });
 
@@ -573,6 +574,28 @@ function flattenYamlNode(
     };
   }
 
+  if (kind === 'button') {
+    const rawBtn = node.button;
+    loop.button = {
+      midiDeviceId: typeof rawBtn?.midiDeviceId === 'string' && rawBtn.midiDeviceId.trim() && rawBtn.midiDeviceId !== 'any'
+        ? rawBtn.midiDeviceId
+        : null,
+      midiDeviceName: typeof rawBtn?.midiDeviceName === 'string' && rawBtn.midiDeviceName.trim()
+        ? rawBtn.midiDeviceName
+        : null,
+      midiNote: typeof rawBtn?.midiNote === 'number' && Number.isFinite(rawBtn.midiNote)
+        ? Math.max(0, Math.min(127, Math.round(rawBtn.midiNote)))
+        : 60,
+      midiChannel: typeof rawBtn?.midiChannel === 'number' && Number.isFinite(rawBtn.midiChannel)
+        ? Math.max(0, Math.min(16, Math.round(rawBtn.midiChannel)))
+        : 0,
+    };
+  }
+
+  if (typeof node.enabled === 'boolean') {
+    loop.enabled = node.enabled;
+  }
+
   out.push(loop);
 
   if (Array.isArray(node.children)) {
@@ -650,22 +673,15 @@ export function deserializeCanvasFromYaml(yamlText: string, folderName: string):
       ) {
         const src = nodeById.get(tc.fromLoopId);
         const dst = nodeById.get(tc.toLoopId);
-        if (
-          src &&
-          dst &&
-          dst.kind !== 'masterOut' &&
-          dst.kind !== 'audioInput' &&
-          dst.kind !== 'midiInput' &&
-          dst.kind !== 'fx' &&
-          dst.kind !== 'signalToTrigger'
-        ) {
+        if (src && dst) {
+          const isEmitterNonLoop = src.kind === 'signalToTrigger' || src.kind === 'button';
           const fromPointIndex =
-            src.kind === 'signalToTrigger'
+            isEmitterNonLoop
               ? null
               : typeof tc.fromPointIndex === 'number' && Number.isInteger(tc.fromPointIndex)
                 ? tc.fromPointIndex
                 : null;
-          if (src.kind === 'signalToTrigger' || (fromPointIndex !== null && fromPointIndex >= 0 && fromPointIndex < src.numPoints)) {
+          if (isEmitterNonLoop || (fromPointIndex !== null && fromPointIndex >= 0 && fromPointIndex < src.numPoints)) {
             triggerConnections.push({
               id: typeof tc.id === 'string' && tc.id.trim() ? tc.id : `tc-${i}`,
               fromLoopId: tc.fromLoopId,
