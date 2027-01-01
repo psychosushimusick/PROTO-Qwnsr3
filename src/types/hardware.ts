@@ -1,51 +1,43 @@
-import type { CurvePoint } from './loop';
+export type AudioDriverType = 'webaudio' | 'coreaudio' | 'wasapi' | 'asio' | 'alsa' | 'jack';
 
-export type AudioBusDirection = 'in' | 'out';
-export type AudioBusChannels = 'mono' | 'stereo';
+export interface AudioBusConfig {
+  id: string;
+  name: string;
+  channelIndices: number[]; // 1-based channel numbers
+  stereo: boolean;
+  deviceId: string | null;
+}
 
-export interface AudioDriverConfig {
-  inputDeviceId: string;
-  outputDeviceId: string;
+export interface AudioDriverSettings {
+  driver: AudioDriverType;
+  inputDeviceId: string | null;
+  outputDeviceId: string | null;
   sampleRate: 44100 | 48000 | 88200 | 96000;
   bufferSize: 64 | 128 | 256 | 512 | 1024;
-  inputLatencyMs: number;
-  outputLatencyMs: number;
-  monitoringEnabled: boolean;
+  inputBuses: AudioBusConfig[];
+  outputBuses: AudioBusConfig[];
 }
 
-export interface AudioBus {
-  id: string;
-  name: string;
-  direction: AudioBusDirection;
-  channels: AudioBusChannels;
-  /** 1-based physical channel start (e.g. 1 => Ch 1 or Ch 1/2) */
-  channelStart: number;
+export type MidiPortDirection = 'input' | 'output';
+
+export interface MidiDeviceRule {
   deviceId: string;
-  enabled: boolean;
-  isMain?: boolean;
-}
-
-export type MidiPortDirection = 'in' | 'out';
-
-export interface MidiDeviceConfig {
-  id: string;
   name: string;
-  manufacturer: string;
   direction: MidiPortDirection;
   enabled: boolean;
-  sendClock: boolean;
-  sendTransport: boolean;
-  mpeEnabled: boolean;
-  channelFilter: number | 'all';
-  midiThru: boolean;
-  isVirtual?: boolean;
+  /** Receive or transmit MIDI Beat Clock (24 PPQN) */
+  syncClock: boolean;
+  /** Allow MIDI Learn / remote control messages */
+  remoteControl: boolean;
+  /** Filter channel (0 = Omni/All, 1..16 = specific channel) */
+  channel: number;
 }
 
 export interface HardwareIoState {
-  audioDriver: AudioDriverConfig;
-  audioInputs: AudioBus[];
-  audioOutputs: AudioBus[];
-  midiDevices: MidiDeviceConfig[];
+  schema: 'qwnsr-io/1';
+  updatedAt: number;
+  audioDriver: AudioDriverSettings;
+  midiDevices: MidiDeviceRule[];
 }
 
 export interface EnumeratedAudioDevice {
@@ -67,6 +59,8 @@ export type LibraryClipKind = 'audio' | 'midi' | 'curve';
 export interface LibraryClipEntry {
   assetPath: string;
   fileName: string;
+  /** Relative folder path inside the canvas assets directory (e.g. 'audio/drums') */
+  folderPath?: string;
   category: 'audio' | 'midi' | 'curves' | 'recordings';
   kind: LibraryClipKind;
   sizeBytes: number;
@@ -78,3 +72,5 @@ export interface CurveClipFile {
   name: string;
   points: CurvePoint[];
 }
+
+import type { CurvePoint } from './loop';

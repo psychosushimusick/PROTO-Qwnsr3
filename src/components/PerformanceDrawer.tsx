@@ -108,8 +108,6 @@ export const PerformanceDrawer: React.FC<PerformanceDrawerProps> = React.memo(({
       selectedNodeId
         ? [
             ...BASE_LEARN_TARGETS,
-            { label: 'Mute Node', target: { type: 'nodeMute' as const, nodeId: selectedNodeId } },
-            { label: 'Solo Node', target: { type: 'nodeSolo' as const, nodeId: selectedNodeId } },
             { label: 'Gain Node', target: { type: 'nodeGain' as const, nodeId: selectedNodeId } },
           ]
         : BASE_LEARN_TARGETS,
@@ -376,7 +374,7 @@ export const PerformanceDrawer: React.FC<PerformanceDrawerProps> = React.memo(({
 
           {scenes.length === 0 ? (
             <p className="text-[10px] text-[#707d6a]">
-              Save a snapshot to capture node mute, solo, gain, position, crossfade, and FX states.
+              Save a snapshot to capture node gain, position, crossfade, and FX states.
             </p>
           ) : (
             <ul className="space-y-1">

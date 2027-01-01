@@ -244,6 +244,21 @@ export function createProtoQuencerSchema(): ExecutableSchema<GraphQLContext> {
         const scene: PerformanceScene = {
           id: `scene-${Date.now().toString(36)}`,
           name: String(args.name ?? 'Scene'),
+          createdAt: Date.now(),
+          crossfader: canvas.crossfader ?? 0.5,
+          nodes: canvas.loops.map((l) => ({
+            id: l.id,
+            volume: l.volume,
+            radius: l.radius,
+            x: l.x,
+            y: l.y,
+            muteSound: l.muteSound,
+            solo: Boolean(l.solo),
+            fxMix: l.fx?.mix,
+            fxParam1: l.fx?.param1,
+            fxParam2: l.fx?.param2,
+            crossfadeGroup: l.crossfadeGroup ?? 'none',
+          })),
           color: typeof args.color === 'string' ? args.color : '#38bdf8',
           states: Object.fromEntries(
             canvas.loops.map((l) => [l.id, { muteSound: l.muteSound, solo: Boolean(l.solo), volume: l.volume, activePoints: [...l.activePoints] }]),
@@ -259,8 +274,16 @@ export function createProtoQuencerSchema(): ExecutableSchema<GraphQLContext> {
         const scene = (canvas.scenes ?? []).find((s) => s.id === sceneId);
         if (!scene) throw new Error(`Scene "${sceneId}" not found`);
         const loops = canvas.loops.map((l) => {
-          const st = scene.states[l.id];
-          return st ? { ...l, muteSound: st.muteSound, solo: st.solo, volume: st.volume, activePoints: st.activePoints ? [...st.activePoints] : l.activePoints } : l;
+          const st = scene.states?.[l.id];
+          return st
+            ? {
+                ...l,
+                muteSound: st.muteSound ?? l.muteSound,
+                solo: st.solo ?? l.solo,
+                volume: typeof st.volume === 'number' ? st.volume : l.volume,
+                activePoints: st.activePoints ? [...st.activePoints] : l.activePoints,
+              }
+            : l;
         });
         return { __typename: 'StudioCanvas', ...(await ctx.cache.saveCanvas(folderName, { ...canvas, loops })).canvas };
       },

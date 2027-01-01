@@ -1,3 +1,6 @@
+import type { TriggerConnection } from '../types/loop';
+import { mergeTriggerConnections } from '../utils/loopMath';
+import { createAudioEdgeDetectorState, evaluateAudioThresholdCrossing, matchesMidiTriggerFilter, normalizeSignalToTriggerData, type AudioEdgeDetectorState } from './signalToTrigger';
 import type {
   CurveLoopData,
   DataConnection,
@@ -119,6 +122,8 @@ export class TransportEngine {
   private pulseSeq = 1;
   private loops: LoopNode[] = [];
   private dataConnections: DataConnection[] = [];
+  private triggerConnections: TriggerConnection[] = [];
+  private s2tDetectors = new Map<string, AudioEdgeDetectorState>();
   public proximityBeams: ProximityBeam[] = [];
   private pendingActions: Array<
     | { targetBeat: number; type: 'toggleRoot'; rootId: string }
@@ -261,6 +266,14 @@ export class TransportEngine {
 
   public getDataConnections(): DataConnection[] {
     return this.dataConnections;
+  }
+
+  public setTriggerConnections(connections: TriggerConnection[]) {
+    this.triggerConnections = connections;
+  }
+
+  public getTriggerConnections(): TriggerConnection[] {
+    return this.triggerConnections;
   }
 
   public getRuntime(loopId: string): LoopRuntimeState {
@@ -931,6 +944,18 @@ export class TransportEngine {
       rt.activeMidiNotes = [...rt.activeMidiNotes.slice(-7), note.pitch];
     }
 
+    // Signal-to-Trigger node: ALWAYS preserve original MIDI stream unchanged through pass-through,
+    // and evaluate optional note/range/velocity filter to fire outgoing trigger wires.
+    if (targetLoop.kind === 'signalToTrigger') {
+      const cfg = normalizeSignalToTriggerData(targetLoop.signalToTrigger);
+      const velMidi = Math.round(Math.max(0, Math.min(1, note.velocity)) * 127);
+      if (matchesMidiTriggerFilter(note.pitch, velMidi, cfg)) {
+        this.fireSignalToTrigger(targetLoop);
+      }
+      this.forwardMidiNoteDownstream(targetLoop.id, note, visited);
+      return;
+    }
+
     // MIDI FX node transforms notes (transpose / echo) and beams them onward!
     if (targetLoop.kind === 'fx' && targetLoop.fx?.signalType === 'midi') {
       const fx = targetLoop.fx;
@@ -1116,6 +1141,7 @@ export class TransportEngine {
     child: LoopNode,
     fromLoop: LoopNode | null,
     fromPointIndex: number | null,
+    visited: Set<string> = new Set(),
   ): boolean {
     const childRt = this.getRuntime(child.id);
 
@@ -1132,16 +1158,16 @@ export class TransportEngine {
       return false;
     }
 
-    // Visual trigger pulse along circumference tether
-    if (fromLoop && fromPointIndex !== null) {
+    // Visual trigger pulse along wire (fromPointIndex === -1 represents Signal-to-Trigger handle)
+    if (fromLoop) {
       this.pulses.push({
         id: this.pulseSeq++,
         fromLoopId: fromLoop.id,
-        fromPointIndex,
+        fromPointIndex: fromPointIndex ?? -1,
         toLoopId: child.id,
         progress: 0,
         durationSec: 0.22,
-        color: child.color,
+        color: fromLoop.kind === 'signalToTrigger' ? fromLoop.color : child.color,
       });
     }
 
@@ -1168,11 +1194,71 @@ export class TransportEngine {
       childRt.outgoingPulse = 1;
       this.forwardCurveSampleDownstream(child.id, val, new Set([child.id]));
     }
-    this.fireLoopPoint(child, 0, true);
+    this.fireLoopPoint(child, 0, true, visited);
     return true;
   }
 
-  private fireLoopPoint(loop: LoopNode, pointIndex: number, isGlobalSource: boolean) {
+  /** Fires all outgoing trigger wires from a Signal-to-Trigger node (fan-out, cycle-safe). */
+  public fireSignalToTrigger(sourceNode: LoopNode): number {
+    const rt = this.getRuntime(sourceNode.id);
+    rt.ringPulse = 1;
+    rt.outgoingPulse = 1;
+    const allWires = mergeTriggerConnections(this.loops, this.triggerConnections);
+    const targets: LoopNode[] = [];
+    for (const w of allWires) {
+      if (w.fromLoopId === sourceNode.id && w.fromPointIndex === null) {
+        const dst = this.getLoopById(w.toLoopId);
+        if (dst) targets.push(dst);
+      }
+    }
+    const visited = new Set<string>([sourceNode.id]);
+    let firedCount = 0;
+    for (const target of targets) {
+      if (visited.has(target.id)) continue;
+      visited.add(target.id);
+      if (this.acceptTrigger(target, sourceNode, null, visited)) {
+        firedCount += 1;
+      }
+    }
+    return firedCount;
+  }
+
+  /** Feeds a dBFS level sample into a Signal-to-Trigger node's edge detector (used by step() & tests). */
+  public feedSignalToTriggerAudioDb(
+    nodeId: string,
+    levelDb: number,
+    nowMs: number = typeof performance !== 'undefined' ? performance.now() : Date.now(),
+  ): boolean {
+    const node = this.getLoopById(nodeId);
+    if (!node || node.kind !== 'signalToTrigger') return false;
+    const cfg = normalizeSignalToTriggerData(node.signalToTrigger);
+    let detector = this.s2tDetectors.get(nodeId);
+    if (!detector) {
+      detector = createAudioEdgeDetectorState();
+      this.s2tDetectors.set(nodeId, detector);
+    }
+    const rt = this.getRuntime(nodeId);
+    rt.detectorDb = levelDb;
+    const fired = evaluateAudioThresholdCrossing(detector, levelDb, cfg, nowMs);
+    if (fired) {
+      this.fireSignalToTrigger(node);
+    }
+    return fired;
+  }
+
+  private getTriggerTargetsForPoint(loopId: string, pointIndex: number): LoopNode[] {
+    const allWires = mergeTriggerConnections(this.loops, this.triggerConnections);
+    const targets: LoopNode[] = [];
+    for (const w of allWires) {
+      if (w.fromLoopId === loopId && w.fromPointIndex === pointIndex) {
+        const dst = this.getLoopById(w.toLoopId);
+        if (dst) targets.push(dst);
+      }
+    }
+    return targets;
+  }
+
+  private fireLoopPoint(loop: LoopNode, pointIndex: number, isGlobalSource: boolean, visited: Set<string> = new Set([loop.id])) {
     const rt = this.getRuntime(loop.id);
     if (pointIndex >= 0 && pointIndex < rt.pointPulses.length) {
       rt.pointPulses[pointIndex] = 1;
@@ -1186,14 +1272,16 @@ export class TransportEngine {
 
     if (!isGlobalSource) return;
 
-    const childBranches = this.getChildBranches(loop.id, pointIndex);
-    if (childBranches.length === 0) return;
+    const targetLoops = this.getTriggerTargetsForPoint(loop.id, pointIndex);
+    if (targetLoops.length === 0) return;
 
     const startedChildren: string[] = [];
-    for (const child of childBranches) {
-      const accepted = this.acceptTrigger(child, loop, pointIndex);
-      if (accepted || this.isChildStillActive(child.id)) {
-        startedChildren.push(child.id);
+    for (const target of targetLoops) {
+      if (visited.has(target.id)) continue;
+      visited.add(target.id);
+      const accepted = this.acceptTrigger(target, loop, pointIndex, visited);
+      if (accepted || this.isChildStillActive(target.id)) {
+        startedChildren.push(target.id);
       }
     }
 
@@ -1253,6 +1341,17 @@ export class TransportEngine {
     }
 
     this.metronomeFlash = Math.max(0, this.metronomeFlash - dt * 4.5);
+
+    // Poll Signal-to-Trigger sidechain audio analysers
+    const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    for (let i = 0; i < this.loops.length; i++) {
+      const l = this.loops[i];
+      if (l.kind !== 'signalToTrigger') continue;
+      const db = synthEngine.getSignalToTriggerDb(l.id);
+      if (db !== null) {
+        this.feedSignalToTriggerAudioDb(l.id, db, nowMs);
+      }
+    }
 
     if (this.status === 'playing') {
       const clickStepBeats = getMetronomeClickStepBeats(this.timeSignature);

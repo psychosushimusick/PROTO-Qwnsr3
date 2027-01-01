@@ -9,7 +9,10 @@ import type {
   NodeCategory,
   NonLoopKind,
   ProximityBeam,
+  NodeIoChannels,
   SpeakerConfig,
+  StereoChannelSelection,
+  StereoRoutingInfo,
 } from '../types/loop';
 
 export const PROXIMITY_MAX_EDGE_DIST = 260;
@@ -21,6 +24,7 @@ export const AUDIO_IN_COLOR = '#58d1b5';     // crisp seafoam-teal
 export const MIDI_IN_COLOR = '#b08ef7';      // luminous iris
 export const FX_AUDIO_COLOR = '#f2c15c';     // studio brass-gold
 export const FX_MIDI_COLOR = '#c084fc';      // electric lavender
+export const SIGNAL_TO_TRIGGER_COLOR = '#f97316'; // vibrant signal-amber
 
 export const NON_LOOP_DEFAULT_RADIUS = 72;
 export const MASTER_OUT_DEFAULT_RADIUS = 84;
@@ -56,44 +60,234 @@ function round4(n: number): number {
 }
 
 export function isNonLoopKind(kind: LoopKind): kind is NonLoopKind {
-  return kind === 'masterOut' || kind === 'audioInput' || kind === 'midiInput' || kind === 'fx';
+  return (
+    kind === 'masterOut' ||
+    kind === 'audioInput' ||
+    kind === 'midiInput' ||
+    kind === 'fx' ||
+    kind === 'signalToTrigger'
+  );
+}
+
+/** Hardware inputs are strictly output-only sources (never accept incoming software beams). */
+export function isOutputOnlyNode(node: Pick<LoopNode, 'kind'>): boolean {
+  return node.kind === 'audioInput' || node.kind === 'midiInput';
+}
+
+/** Hardware outputs (Master Out) are strictly input-only sinks (never emit beams back into software). */
+export function isInputOnlyNode(node: Pick<LoopNode, 'kind'>): boolean {
+  return node.kind === 'masterOut';
+}
+
+export function getNodeIoChannels(node: Pick<LoopNode, 'kind' | 'ioChannels' | 'masterOut'>): NodeIoChannels {
+  if (node.ioChannels === 'stereo' || node.ioChannels === 'mono') return node.ioChannels;
+  if (node.kind === 'masterOut') {
+    return (node.masterOut?.channelCount ?? 2) >= 2 ? 'stereo' : 'mono';
+  }
+  return 'mono';
+}
+
+export function isStereoNode(node: Pick<LoopNode, 'kind' | 'ioChannels' | 'masterOut'>): boolean {
+  return getNodeIoChannels(node) === 'stereo';
+}
+
+export const STEREO_CENTRE_SNAP_THRESHOLD = 0.22;
+
+/**
+ * Computes spatial stereo channel selection and 2x2 routing matrix [L->L, L->R, R->L, R->R].
+ * - Upper positioning (dy < -threshold) selects upper channel (Ch 1 / Left).
+ * - Lower positioning (dy > +threshold) selects lower channel (Ch 2 / Right).
+ * - Horizontal centre-axis snapping (|dy| <= threshold) duplicates mono into both L+R (or maps stereo L->L, R->R).
+ */
+export function computeSpatialStereoRouting(
+  src: Pick<LoopNode, 'x' | 'y' | 'radius' | 'kind' | 'ioChannels' | 'masterOut'>,
+  dst: Pick<LoopNode, 'x' | 'y' | 'radius' | 'kind' | 'ioChannels' | 'masterOut'>,
+): StereoRoutingInfo {
+  const sourceChannels = getNodeIoChannels(src);
+  const targetChannels = getNodeIoChannels(dst);
+
+  // Relative vertical offset of src vs dst normalized by target radius (for target input zone)
+  const dstRefR = Math.max(24, dst.radius);
+  const srcRelToDst = (src.y - dst.y) / dstRefR;
+  // Relative vertical offset of dst vs src normalized by source radius (for source output zone)
+  const srcRefR = Math.max(24, src.radius);
+  const dstRelToSrc = (dst.y - src.y) / srcRefR;
+
+  let targetSelection: StereoChannelSelection = 'both';
+  let sourceSelection: StereoChannelSelection = 'both';
+  let snappedToCentre = false;
+
+  if (targetChannels === 'stereo') {
+    if (Math.abs(srcRelToDst) <= STEREO_CENTRE_SNAP_THRESHOLD) {
+      targetSelection = 'both';
+      snappedToCentre = true;
+    } else if (srcRelToDst < 0) {
+      targetSelection = 'ch1';
+    } else {
+      targetSelection = 'ch2';
+    }
+  }
+
+  if (sourceChannels === 'stereo') {
+    if (Math.abs(dstRelToSrc) <= STEREO_CENTRE_SNAP_THRESHOLD) {
+      sourceSelection = 'both';
+      snappedToCentre = true;
+    } else if (dstRelToSrc < 0) {
+      sourceSelection = 'ch1';
+    } else {
+      sourceSelection = 'ch2';
+    }
+  }
+
+  // Build deterministic 2x2 matrix: [L->L, L->R, R->L, R->R]
+  let matrix: [number, number, number, number] = [1, 0, 0, 1];
+  if (sourceChannels === 'mono' && targetChannels === 'mono') {
+    matrix = [1, 0, 0, 1];
+  } else if (sourceChannels === 'mono' && targetChannels === 'stereo') {
+    if (targetSelection === 'ch1') {
+      matrix = [1, 0, 0, 0];
+    } else if (targetSelection === 'ch2') {
+      matrix = [0, 1, 0, 0];
+    } else {
+      // Centre-axis snap duplicates mono into both L and R
+      matrix = [1, 1, 0, 0];
+    }
+  } else if (sourceChannels === 'stereo' && targetChannels === 'mono') {
+    if (sourceSelection === 'ch1') {
+      matrix = [1, 0, 0, 0];
+    } else if (sourceSelection === 'ch2') {
+      matrix = [0, 0, 1, 0];
+    } else {
+      matrix = [0.5, 0, 0.5, 0];
+    }
+  } else {
+    // Stereo -> Stereo
+    if (sourceSelection === 'both' && targetSelection === 'both') {
+      matrix = [1, 0, 0, 1];
+    } else if (sourceSelection === 'ch1' && targetSelection === 'ch1') {
+      matrix = [1, 0, 0, 0];
+    } else if (sourceSelection === 'ch1' && targetSelection === 'ch2') {
+      matrix = [0, 1, 0, 0];
+    } else if (sourceSelection === 'ch1' && targetSelection === 'both') {
+      matrix = [1, 1, 0, 0];
+    } else if (sourceSelection === 'ch2' && targetSelection === 'ch1') {
+      matrix = [0, 0, 1, 0];
+    } else if (sourceSelection === 'ch2' && targetSelection === 'ch2') {
+      matrix = [0, 0, 0, 1];
+    } else if (sourceSelection === 'ch2' && targetSelection === 'both') {
+      matrix = [0, 0, 1, 1];
+    } else if (sourceSelection === 'both' && targetSelection === 'ch1') {
+      matrix = [0.5, 0, 0.5, 0];
+    } else {
+      // both -> ch2
+      matrix = [0, 0.5, 0, 0.5];
+    }
+  }
+
+  return {
+    sourceChannels,
+    targetChannels,
+    sourceSelection,
+    targetSelection,
+    snappedToCentre,
+    matrix,
+  };
+}
+
+export function computeChannelMatrixGains(
+  routing: StereoRoutingInfo | undefined,
+  gain: number,
+): [number, number, number, number] {
+  const g = clamp01(gain);
+  if (!routing) return [g, 0, 0, g];
+  const [m0, m1, m2, m3] = routing.matrix;
+  return [m0 * g, m1 * g, m2 * g, m3 * g];
 }
 
 export function getNodeCategory(kind: LoopKind): NodeCategory {
   return isNonLoopKind(kind) ? 'non-loop' : 'loop';
 }
 
-function getInputSignalCode(node: Pick<LoopNode, 'kind' | 'fx'>): number {
+const MASK_NONE = 0;
+const MASK_AUDIO = 1;
+const MASK_MIDI = 2;
+const MASK_CURVE = 4;
+
+function getInputSignalMask(node: Pick<LoopNode, 'kind' | 'fx'>): number {
   switch (node.kind) {
     case 'audio':
     case 'masterOut':
-      return SIG_AUDIO;
+      return MASK_AUDIO;
     case 'midi':
-      return SIG_MIDI;
+      return MASK_MIDI;
     case 'curve':
-      return SIG_CURVE;
+      return MASK_CURVE;
     case 'fx':
-      return node.fx?.signalType === 'midi' ? SIG_MIDI : SIG_AUDIO;
+      return node.fx?.signalType === 'midi' ? MASK_MIDI : MASK_AUDIO;
+    case 'signalToTrigger':
+      return MASK_AUDIO | MASK_MIDI;
     default:
-      return SIG_NONE;
+      return MASK_NONE;
   }
 }
 
-function getOutputSignalCode(node: Pick<LoopNode, 'kind' | 'fx'>): number {
+function getOutputSignalMask(node: Pick<LoopNode, 'kind' | 'fx'>): number {
   switch (node.kind) {
     case 'audio':
     case 'audioInput':
-      return SIG_AUDIO;
+      return MASK_AUDIO;
     case 'midi':
     case 'midiInput':
-      return SIG_MIDI;
+      return MASK_MIDI;
     case 'curve':
-      return SIG_CURVE;
+      return MASK_CURVE;
     case 'fx':
-      return node.fx?.signalType === 'midi' ? SIG_MIDI : SIG_AUDIO;
+      return node.fx?.signalType === 'midi' ? MASK_MIDI : MASK_AUDIO;
+    case 'signalToTrigger':
+      return MASK_AUDIO | MASK_MIDI;
     default:
-      return SIG_NONE;
+      return MASK_NONE;
   }
+}
+
+function maskToSignalList(mask: number): DataSignalType[] {
+  const out: DataSignalType[] = [];
+  if (mask & MASK_AUDIO) out.push('audio');
+  if (mask & MASK_MIDI) out.push('midi');
+  if (mask & MASK_CURVE) out.push('curve');
+  return out;
+}
+
+function getInputSignalCode(node: Pick<LoopNode, 'kind' | 'fx'>): number {
+  const mask = getInputSignalMask(node);
+  if (mask & MASK_AUDIO) return SIG_AUDIO;
+  if (mask & MASK_MIDI) return SIG_MIDI;
+  if (mask & MASK_CURVE) return SIG_CURVE;
+  return SIG_NONE;
+}
+
+function getOutputSignalCode(node: Pick<LoopNode, 'kind' | 'fx'>): number {
+  const mask = getOutputSignalMask(node);
+  if (mask & MASK_AUDIO) return SIG_AUDIO;
+  if (mask & MASK_MIDI) return SIG_MIDI;
+  if (mask & MASK_CURVE) return SIG_CURVE;
+  return SIG_NONE;
+}
+
+/**
+ * Authoritative directionality & signal-compatibility check used by UI, YAML persistence,
+ * transport, and Web Audio engine.
+ */
+export function canConnectSignalNodes(
+  src: Pick<LoopNode, 'id' | 'kind' | 'fx'>,
+  dst: Pick<LoopNode, 'id' | 'kind' | 'fx'>,
+): { allowed: boolean; dataTypes: DataSignalType[] } {
+  if (src.id === dst.id) return { allowed: false, dataTypes: [] };
+  if (isInputOnlyNode(src)) return { allowed: false, dataTypes: [] };
+  if (isOutputOnlyNode(dst)) return { allowed: false, dataTypes: [] };
+  const shared = getOutputSignalMask(src) & getInputSignalMask(dst);
+  if (shared === 0) return { allowed: false, dataTypes: [] };
+  return { allowed: true, dataTypes: maskToSignalList(shared) };
 }
 
 export function getNodeInputSignal(node: Pick<LoopNode, 'kind' | 'fx'>): DataSignalType | null {
@@ -117,6 +311,7 @@ export function getNodeSignalRank(node: Pick<LoopNode, 'kind'>): number {
     case 'midiInput':
       return 0;
     case 'fx':
+    case 'signalToTrigger':
       return 2;
     case 'masterOut':
       return 3;
@@ -129,11 +324,8 @@ export function getNodeSignalRank(node: Pick<LoopNode, 'kind'>): number {
  * Determines if `src` can emit a proximity beam directly into `dst`.
  */
 export function canProximityBeam(src: LoopNode, dst: LoopNode): DataSignalType | null {
-  if (src.id === dst.id) return null;
-  const outCode = getOutputSignalCode(src);
-  if (outCode === SIG_NONE) return null;
-  const inCode = getInputSignalCode(dst);
-  if (outCode !== inCode) return null;
+  const compat = canConnectSignalNodes(src, dst);
+  if (!compat.allowed || compat.dataTypes.length === 0) return null;
 
   const srcRank = getNodeSignalRank(src);
   const dstRank = getNodeSignalRank(dst);
@@ -144,7 +336,7 @@ export function canProximityBeam(src: LoopNode, dst: LoopNode): DataSignalType |
     if (src.x === dst.x && src.id >= dst.id) return null;
   }
 
-  return SIG_NAMES[outCode];
+  return compat.dataTypes[0];
 }
 
 export function clamp01(value: number): number {
@@ -203,16 +395,17 @@ export function computeProximityBeams(
     rs[i] = r;
     if (r > maxRadius) maxRadius = r;
     vols[i] = clamp01(node.volume);
-    outSigs[i] = getOutputSignalCode(node);
-    inSigs[i] = getInputSignalCode(node);
+    outSigs[i] = getOutputSignalMask(node);
+    inSigs[i] = getInputSignalMask(node);
     ranks[i] = getNodeSignalRank(node);
   }
 
   const beams: ProximityBeam[] = [];
 
   const evaluatePair = (i: number, j: number) => {
-    const outCode = outSigs[i];
-    if (outCode !== inSigs[j]) return;
+    const sharedMask = outSigs[i] & inSigs[j];
+    if (sharedMask === 0) return;
+    if (isInputOnlyNode(nodes[i]) || isOutputOnlyNode(nodes[j])) return;
     const srcRank = ranks[i];
     const dstRank = ranks[j];
     if (srcRank > dstRank) return;
@@ -238,15 +431,21 @@ export function computeProximityBeams(
     const srcId = nodes[i].id;
     const dstId = nodes[j].id;
 
+    const dataType: DataSignalType =
+      (sharedMask & MASK_AUDIO) ? 'audio' : (sharedMask & MASK_MIDI) ? 'midi' : 'curve';
+
     beams.push({
       id: `beam:${srcId}->${dstId}`,
       fromId: srcId,
       toId: dstId,
-      dataType: SIG_NAMES[outCode] as DataSignalType,
+      dataType,
       distance: round2(distance),
       maxRange: safeRange,
       proximity: round4(proximity),
       effectiveGain: round4(effectiveGain),
+      ...(dataType === 'audio'
+        ? { stereoRouting: computeSpatialStereoRouting(nodes[i], nodes[j]) }
+        : {}),
     });
   };
 

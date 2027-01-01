@@ -40,7 +40,14 @@ import type {
   LoopNode,
   SpeakerConfig,
   TimeSignature,
+  TriggerConnection,
+  SignalEqBand,
+  TriggerCrossingMode,
+  MidiNoteFilterMode,
+  NodeIoChannels,
 } from '../types/loop';
+import { normalizeSignalToTriggerData } from '../engine/signalToTrigger';
+import { mergeTriggerConnections } from '../utils/loopMath';
 import type { LibraryClipKind } from '../types/hardware';
 import {
   MAX_DIVISIONS,
@@ -74,7 +81,7 @@ import {
   getSpeakerChannelCount,
   isNonLoopKind,
 } from '../utils/proximityMath';
-import { getBeatsPerBar, isSoloSafeNode } from '../utils/dawMath';
+import { getBeatsPerBar } from '../utils/dawMath';
 import { hardwareIoEngine } from '../audio/hardwareIoEngine';
 import { synthEngine } from '../audio/synthEngine';
 import { AudioLoopEditor } from './AudioLoopEditor';
@@ -101,13 +108,15 @@ interface InspectorPanelProps {
   onTogglePoint: (loopId: string, pointIndex: number) => void;
   onAddChild: (parentId: string, mode?: LoopMode, kind?: LoopKind) => void;
   onDuplicateNode?: (loopId: string) => void;
-  onPunchInRecord?: (loopId: string) => void;
   onFocusLoop: (loopId: string) => void;
   onDeleteBranch: (loopId: string) => void;
   onToggleRootPlay: (rootId: string) => void;
   onToggleAudition: (loopId: string) => void;
   onOpenLibrary?: (kind: LibraryClipKind) => void;
+  onOpenAssetBrowser?: (loopId: string) => void;
   onOpenHardwareIo?: () => void;
+  triggerConnections?: TriggerConnection[];
+  onRemoveTriggerConnection?: (connectionId: string) => void;
 }
 
 const FX_TYPES: ReadonlyArray<{ id: FxType; label: string; group: 'audio' | 'midi' }> = [
@@ -155,17 +164,18 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   onTogglePoint,
   onAddChild,
   onDuplicateNode,
-  onPunchInRecord,
   onFocusLoop,
   onDeleteBranch,
   onToggleRootPlay,
   onToggleAudition,
   onOpenLibrary,
+  onOpenAssetBrowser,
   onOpenHardwareIo,
+  triggerConnections = [],
+  onRemoveTriggerConnection,
 }) => {
   const { bindHover } = useHoverLabel();
   const nonLoop = isNonLoopKind(selectedLoop.kind);
-  const soloSafe = isSoloSafeNode(selectedLoop);
   const beatsPerBar = getBeatsPerBar(timeSignature);
   const isRoot = selectedLoop.parentId === null;
   const depth = getLoopDepth(loops, selectedLoop.id);
@@ -861,6 +871,287 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               );
             })()}
 
+            {selectedLoop.kind === 'signalToTrigger' && (() => {
+              const cfg = normalizeSignalToTriggerData(selectedLoop.signalToTrigger);
+              const updateCfg = (patch: Partial<typeof cfg>) => {
+                onUpdateLoop(selectedLoop.id, {
+                  signalToTrigger: { ...cfg, ...patch },
+                });
+              };
+              const bands: Array<{ id: SignalEqBand; label: string }> = [
+                { id: 'full', label: 'Full' },
+                { id: 'low', label: 'Low' },
+                { id: 'mid', label: 'Mid' },
+                { id: 'high', label: 'High' },
+                { id: 'bandpass', label: 'Band' },
+              ];
+              const dirs: Array<{ id: TriggerCrossingMode; label: string }> = [
+                { id: 'rising', label: 'Rising' },
+                { id: 'falling', label: 'Falling' },
+                { id: 'both', label: 'Both' },
+              ];
+              const midiModes: Array<{ id: MidiNoteFilterMode; label: string }> = [
+                { id: 'all', label: 'All Notes' },
+                { id: 'note', label: 'Single Note' },
+                { id: 'range', label: 'Note Range' },
+              ];
+              return (
+                <div
+                  data-testid="inspector-signal-to-trigger"
+                  className="p-3.5 border-b border-[#262e24] space-y-3"
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="font-mono text-[10px] text-[#f97316] uppercase tracking-wider font-semibold">
+                      Signal to Trigger
+                    </span>
+                    <span className="font-mono text-[9px] text-[#8d9a87]">
+                      Audio / MIDI pass-through
+                    </span>
+                  </div>
+
+                  {/* Audio Detection */}
+                  <div className="space-y-2 p-2.5 rounded-lg bg-[#161b15] border border-[#283127]">
+                    <span className="block font-mono text-[9.5px] text-[#c7d3c1] uppercase tracking-wider">
+                      Audio Detection
+                    </span>
+
+                    <div>
+                      <div className="flex justify-between font-mono text-[10px] text-[#8d9a87] mb-1">
+                        <span>Threshold</span>
+                        <span data-testid="s2t-threshold-value" className="tabular-nums text-[#e6ede0]">
+                          {cfg.thresholdDb} dB
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        data-testid="s2t-threshold-slider"
+                        min={-60}
+                        max={0}
+                        step={1}
+                        value={cfg.thresholdDb}
+                        onChange={(e) => updateCfg({ thresholdDb: Number(e.target.value) })}
+                        className="loop-slider w-full"
+                      />
+                    </div>
+
+                    <div>
+                      <span className="block font-mono text-[10px] text-[#8d9a87] mb-1">Crossing</span>
+                      <div className="grid grid-cols-3 gap-1 bg-[#121611] p-0.5 rounded border border-[#2a3328]">
+                        {dirs.map((d) => (
+                          <button
+                            key={d.id}
+                            type="button"
+                            data-testid={`s2t-direction-${d.id}`}
+                            aria-pressed={cfg.crossingMode === d.id}
+                            onClick={() => updateCfg({ crossingMode: d.id })}
+                            className={`py-1 rounded font-mono text-[9.5px] cursor-pointer transition-colors ${
+                              cfg.crossingMode === d.id
+                                ? 'bg-[#3b2414] text-[#fb923c] font-semibold'
+                                : 'text-[#879481] hover:text-white'
+                            }`}
+                          >
+                            {d.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div>
+                      <span className="block font-mono text-[10px] text-[#8d9a87] mb-1">Sidechain EQ Band</span>
+                      <div className="grid grid-cols-5 gap-1 bg-[#121611] p-0.5 rounded border border-[#2a3328]">
+                        {bands.map((b) => (
+                          <button
+                            key={b.id}
+                            type="button"
+                            data-testid={`s2t-eq-${b.id}`}
+                            aria-pressed={cfg.eqBand === b.id}
+                            onClick={() => updateCfg({ eqBand: b.id })}
+                            className={`py-1 rounded font-mono text-[9px] cursor-pointer transition-colors ${
+                              cfg.eqBand === b.id
+                                ? 'bg-[#3b2414] text-[#fb923c] font-semibold'
+                                : 'text-[#879481] hover:text-white'
+                            }`}
+                          >
+                            {b.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    {cfg.eqBand !== 'full' && (
+                      <div className="grid grid-cols-2 gap-2">
+                        <div>
+                          <div className="flex justify-between font-mono text-[9.5px] text-[#8d9a87] mb-0.5">
+                            <span>Freq</span>
+                            <span className="tabular-nums text-[#e6ede0]">{Math.round(cfg.eqFrequencyHz)} Hz</span>
+                          </div>
+                          <input
+                            type="range"
+                            data-testid="s2t-eq-freq-slider"
+                            min={40}
+                            max={12000}
+                            step={10}
+                            value={cfg.eqFrequencyHz}
+                            onChange={(e) => updateCfg({ eqFrequencyHz: Number(e.target.value) })}
+                            className="loop-slider w-full"
+                          />
+                        </div>
+                        <div>
+                          <div className="flex justify-between font-mono text-[9.5px] text-[#8d9a87] mb-0.5">
+                            <span>Q</span>
+                            <span className="tabular-nums text-[#e6ede0]">{cfg.eqQ.toFixed(1)}</span>
+                          </div>
+                          <input
+                            type="range"
+                            data-testid="s2t-eq-q-slider"
+                            min={0.3}
+                            max={8}
+                            step={0.1}
+                            value={cfg.eqQ}
+                            onChange={(e) => updateCfg({ eqQ: Number(e.target.value) })}
+                            className="loop-slider w-full"
+                          />
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="grid grid-cols-2 gap-2">
+                      <div>
+                        <div className="flex justify-between font-mono text-[9.5px] text-[#8d9a87] mb-0.5">
+                          <span>Hysteresis</span>
+                          <span className="tabular-nums text-[#e6ede0]">{cfg.hysteresisDb} dB</span>
+                        </div>
+                        <input
+                          type="range"
+                          min={0.5}
+                          max={12}
+                          step={0.5}
+                          value={cfg.hysteresisDb}
+                          onChange={(e) => updateCfg({ hysteresisDb: Number(e.target.value) })}
+                          className="loop-slider w-full"
+                        />
+                      </div>
+                      <div>
+                        <div className="flex justify-between font-mono text-[9.5px] text-[#8d9a87] mb-0.5">
+                          <span>Debounce</span>
+                          <span className="tabular-nums text-[#e6ede0]">{cfg.debounceMs} ms</span>
+                        </div>
+                        <input
+                          type="range"
+                          min={10}
+                          max={500}
+                          step={10}
+                          value={cfg.debounceMs}
+                          onChange={(e) => updateCfg({ debounceMs: Number(e.target.value) })}
+                          className="loop-slider w-full"
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* MIDI Detection */}
+                  <div className="space-y-2 p-2.5 rounded-lg bg-[#161b15] border border-[#283127]">
+                    <span className="block font-mono text-[9.5px] text-[#c7d3c1] uppercase tracking-wider">
+                      MIDI Detection
+                    </span>
+                    <div className="grid grid-cols-3 gap-1 bg-[#121611] p-0.5 rounded border border-[#2a3328]">
+                      {midiModes.map((m) => (
+                        <button
+                          key={m.id}
+                          type="button"
+                          data-testid={`s2t-midi-mode-${m.id}`}
+                          aria-pressed={cfg.midiNoteMode === m.id}
+                          onClick={() => updateCfg({ midiNoteMode: m.id })}
+                          className={`py-1 rounded font-mono text-[9px] cursor-pointer transition-colors ${
+                            cfg.midiNoteMode === m.id
+                              ? 'bg-[#2e243b] text-[#c9a6f7] font-semibold'
+                              : 'text-[#879481] hover:text-white'
+                          }`}
+                        >
+                          {m.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    {cfg.midiNoteMode === 'note' && (
+                      <div className="flex items-center justify-between font-mono text-[10px] text-[#8d9a87]">
+                        <span>Note (0-127)</span>
+                        <input
+                          type="number"
+                          data-testid="s2t-midi-note-input"
+                          min={0}
+                          max={127}
+                          value={cfg.midiNote}
+                          onChange={(e) => updateCfg({ midiNote: Math.max(0, Math.min(127, Number(e.target.value) || 0)) })}
+                          className="w-16 px-2 py-0.5 rounded bg-[#121611] border border-[#2f392d] text-[#e6ede0] text-right"
+                        />
+                      </div>
+                    )}
+
+                    {cfg.midiNoteMode === 'range' && (
+                      <div className="grid grid-cols-2 gap-2 font-mono text-[10px] text-[#8d9a87]">
+                        <label className="flex items-center justify-between gap-1">
+                          <span>Min</span>
+                          <input
+                            type="number"
+                            data-testid="s2t-midi-min-input"
+                            min={0}
+                            max={127}
+                            value={cfg.midiNoteMin}
+                            onChange={(e) => updateCfg({ midiNoteMin: Math.max(0, Math.min(127, Number(e.target.value) || 0)) })}
+                            className="w-14 px-1.5 py-0.5 rounded bg-[#121611] border border-[#2f392d] text-[#e6ede0] text-right"
+                          />
+                        </label>
+                        <label className="flex items-center justify-between gap-1">
+                          <span>Max</span>
+                          <input
+                            type="number"
+                            data-testid="s2t-midi-max-input"
+                            min={0}
+                            max={127}
+                            value={cfg.midiNoteMax}
+                            onChange={(e) => updateCfg({ midiNoteMax: Math.max(0, Math.min(127, Number(e.target.value) || 0)) })}
+                            className="w-14 px-1.5 py-0.5 rounded bg-[#121611] border border-[#2f392d] text-[#e6ede0] text-right"
+                          />
+                        </label>
+                      </div>
+                    )}
+
+                    <div className="grid grid-cols-2 gap-2 font-mono text-[10px] text-[#8d9a87]">
+                      <label className="flex items-center justify-between gap-1">
+                        <span>Vel Min</span>
+                        <input
+                          type="number"
+                          data-testid="s2t-vel-min-input"
+                          min={0}
+                          max={127}
+                          value={cfg.midiVelocityMin}
+                          onChange={(e) => updateCfg({ midiVelocityMin: Math.max(0, Math.min(127, Number(e.target.value) || 0)) })}
+                          className="w-14 px-1.5 py-0.5 rounded bg-[#121611] border border-[#2f392d] text-[#e6ede0] text-right"
+                        />
+                      </label>
+                      <label className="flex items-center justify-between gap-1">
+                        <span>Vel Max</span>
+                        <input
+                          type="number"
+                          data-testid="s2t-vel-max-input"
+                          min={0}
+                          max={127}
+                          value={cfg.midiVelocityMax}
+                          onChange={(e) => updateCfg({ midiVelocityMax: Math.max(0, Math.min(127, Number(e.target.value) || 0)) })}
+                          className="w-14 px-1.5 py-0.5 rounded bg-[#121611] border border-[#2f392d] text-[#e6ede0] text-right"
+                        />
+                      </label>
+                    </div>
+                  </div>
+
+                  <p className="font-mono text-[9.5px] text-[#758270]">
+                    Drag the bottom trigger handle onto empty space to spawn a loop, or onto any existing loop to connect.
+                  </p>
+                </div>
+              );
+            })()}
+
             {renderProximityBeamsList()}
           </>
         ) : (
@@ -983,87 +1274,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   <span>{retriggerOn ? 'Retrigger' : 'No retrig'}</span>
                 </button>
 
-                <button
-                  type="button"
-                  data-testid="inspector-mute-btn"
-                  aria-label={selectedLoop.muteSound ? 'Unmute node' : 'Mute node'}
-                  aria-pressed={selectedLoop.muteSound}
-                  onClick={() => onUpdateLoop(selectedLoop.id, { muteSound: !selectedLoop.muteSound })}
-                  {...bindHover(selectedLoop.muteSound ? 'Unmute' : 'Mute')}
-                  className={`w-9 h-9 rounded-lg border flex items-center justify-center cursor-pointer transition-colors shrink-0 ${
-                    selectedLoop.muteSound
-                      ? 'border-[#5a4337] bg-[#291e1a] text-[#e09d88]'
-                      : 'border-[#2f392d] bg-[#1c221b] text-[#9aa894] hover:text-[#b7ef70]'
-                  }`}
-                >
-                  {selectedLoop.muteSound ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
-                </button>
-
-                <button
-                  type="button"
-                  data-testid="inspector-solo-btn"
-                  aria-label={selectedLoop.solo ? 'Unsolo node' : 'Solo node'}
-                  aria-pressed={Boolean(selectedLoop.solo)}
-                  onClick={() => onUpdateLoop(selectedLoop.id, { solo: !selectedLoop.solo })}
-                  {...bindHover(selectedLoop.solo ? 'Solo ON' : 'Solo node')}
-                  className={`w-9 h-9 rounded-lg border font-mono text-xs font-bold flex items-center justify-center cursor-pointer transition-colors shrink-0 ${
-                    selectedLoop.solo
-                      ? 'border-[#d4ab48] bg-[#362c14] text-[#f0c96d]'
-                      : 'border-[#2f392d] bg-[#1c221b] text-[#9aa894] hover:text-[#f0c96d]'
-                  }`}
-                >
-                  S
-                </button>
               </div>
-
-              {/* Record-Arm, Input Monitor & Quantized Punch-In for audio/MIDI loops */}
-              {(selectedLoop.kind === 'audio' || selectedLoop.kind === 'midi') && (
-                <div className="flex items-center gap-1.5 pt-1">
-                  <button
-                    type="button"
-                    data-testid="inspector-record-arm-btn"
-                    aria-pressed={Boolean(selectedLoop.recordArm)}
-                    onClick={() => onUpdateLoop(selectedLoop.id, { recordArm: !selectedLoop.recordArm })}
-                    {...bindHover('Arm loop for recording')}
-                    className={`flex-1 h-7 rounded border font-mono text-[10px] flex items-center justify-center gap-1 cursor-pointer transition-colors ${
-                      selectedLoop.recordArm
-                        ? 'border-[#a64447] bg-[#361618] text-[#ff8e92] font-semibold'
-                        : 'border-[#2f392d] bg-[#1a2019] text-[#98a492] hover:text-white'
-                    }`}
-                  >
-                    <Disc className="w-3 h-3" />
-                    <span>{selectedLoop.recordArm ? 'Armed' : 'Arm'}</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    data-testid="inspector-input-monitor-btn"
-                    aria-pressed={Boolean(selectedLoop.inputMonitor)}
-                    onClick={() => onUpdateLoop(selectedLoop.id, { inputMonitor: !selectedLoop.inputMonitor })}
-                    {...bindHover('Input monitoring')}
-                    className={`flex-1 h-7 rounded border font-mono text-[10px] flex items-center justify-center gap-1 cursor-pointer transition-colors ${
-                      selectedLoop.inputMonitor
-                        ? 'border-[#58d1b5] bg-[#17302c] text-[#9ef2de]'
-                        : 'border-[#2f392d] bg-[#1a2019] text-[#98a492] hover:text-white'
-                    }`}
-                  >
-                    <Headphones className="w-3 h-3" />
-                    <span>Monitor</span>
-                  </button>
-
-                  {onPunchInRecord && (
-                    <button
-                      type="button"
-                      data-testid="inspector-punch-in-btn"
-                      onClick={() => onPunchInRecord(selectedLoop.id)}
-                      {...bindHover('Quantized punch-in record')}
-                      className="h-7 px-2 rounded border border-[#5d3738] bg-[#261616] text-[#f2a291] hover:border-[#ff5a5f] font-mono text-[10px] cursor-pointer"
-                    >
-                      Punch
-                    </button>
-                  )}
-                </div>
-              )}
             </div>
 
             {/* Duration (also serves as the retrospective recording buffer length for data loops) */}
@@ -1165,6 +1376,21 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 <span>{formatTimeClock(effectiveSec)}</span>
               </div>
             </div>
+
+            {/* Universal Asset Library Browser Button for Audio, MIDI & Curve */}
+            {isDataLoop && onOpenAssetBrowser && (
+              <div className="px-3.5 py-2.5 border-b border-[#262e24]">
+                <button
+                  type="button"
+                  data-testid="inspector-browse-library-btn"
+                  onClick={() => onOpenAssetBrowser(selectedLoop.id)}
+                  className="w-full h-8 rounded-lg border border-[#3e5038] bg-[#1d271b] hover:bg-[#253322] hover:border-[#628554] text-[#d6f5b0] font-mono text-[11px] flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                >
+                  <Library className="w-3.5 h-3.5" />
+                  <span>Browse Library</span>
+                </button>
+              </div>
+            )}
 
             {/* Node-specific Data Editors */}
             {selectedLoop.kind === 'audio' && (
@@ -1354,12 +1580,101 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             </div>
           </div>
 
-          {soloSafe && (
-            <div className="flex items-center justify-between font-mono text-[10px] text-[#7da365]">
-              <span>Solo routing</span>
-              <span>Solo-safe</span>
+          {/* Spatial Stereo / Mono I/O Configuration (no pan knobs) */}
+          {(selectedLoop.kind === 'audio' ||
+            selectedLoop.kind === 'audioInput' ||
+            selectedLoop.kind === 'masterOut' ||
+            selectedLoop.kind === 'signalToTrigger' ||
+            (selectedLoop.kind === 'fx' && selectedLoop.fx?.signalType === 'audio')) && (
+            <div className="flex items-center justify-between gap-2 pt-1 border-t border-[#222a21]">
+              <span className="font-mono text-[10px] text-[#8d9a87]">Spatial I/O</span>
+              <div className="flex items-center gap-1 bg-[#1a2019] p-0.5 rounded border border-[#2a3328]">
+                {(['mono', 'stereo'] as NodeIoChannels[]).map((mode) => {
+                  const activeMode: NodeIoChannels =
+                    selectedLoop.ioChannels ?? (selectedLoop.kind === 'masterOut' ? 'stereo' : 'mono');
+                  return (
+                    <button
+                      key={mode}
+                      type="button"
+                      data-testid={`inspector-io-${mode}-btn`}
+                      aria-pressed={activeMode === mode}
+                      onClick={() => onUpdateLoop(selectedLoop.id, { ioChannels: mode })}
+                      className={`px-2 py-0.5 rounded font-mono text-[9.5px] uppercase cursor-pointer ${
+                        activeMode === mode
+                          ? 'bg-[#1d343a] text-[#7bd3e8] font-semibold'
+                          : 'text-[#879481] hover:text-white'
+                      }`}
+                    >
+                      {mode}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
           )}
+
+          {/* Universal Trigger Connections (outgoing & incoming) */}
+          {(() => {
+            const allWires = mergeTriggerConnections(loops, triggerConnections);
+            const outgoing = allWires.filter((w) => w.fromLoopId === selectedLoop.id);
+            const incoming = allWires.filter((w) => w.toLoopId === selectedLoop.id);
+            if (outgoing.length === 0 && incoming.length === 0) return null;
+            return (
+              <div
+                data-testid="inspector-trigger-connections"
+                className="space-y-1.5 pt-2 border-t border-[#222a21]"
+              >
+                <span className="block font-mono text-[10px] text-[#f0c96d]">
+                  Trigger Wires ({outgoing.length} out · {incoming.length} in)
+                </span>
+                {outgoing.map((w) => {
+                  const target = loops.find((l) => l.id === w.toLoopId);
+                  return (
+                    <div
+                      key={w.id}
+                      data-testid={`trigger-wire-out-${w.toLoopId}`}
+                      className="flex items-center justify-between gap-1.5 px-2 py-1 rounded bg-[#181e17] border border-[#2a3328] font-mono text-[9.5px]"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => onFocusLoop(w.toLoopId)}
+                        className="truncate text-[#d9e5d3] hover:text-[#b7ef70] text-left cursor-pointer"
+                      >
+                        {w.fromPointIndex === null ? 'S2T' : `P${w.fromPointIndex + 1}`} → {target?.name ?? w.toLoopId}
+                      </button>
+                      {onRemoveTriggerConnection && !w.id.startsWith('legacy-') && (
+                        <button
+                          type="button"
+                          onClick={() => onRemoveTriggerConnection(w.id)}
+                          className="text-[#8e9b88] hover:text-[#ff8e92] cursor-pointer px-1"
+                          title="Remove trigger wire"
+                        >
+                          ×
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+                {incoming.map((w) => {
+                  const src = loops.find((l) => l.id === w.fromLoopId);
+                  return (
+                    <div
+                      key={`in-${w.id}`}
+                      className="flex items-center justify-between gap-1.5 px-2 py-1 rounded bg-[#141914] border border-[#232b22] font-mono text-[9.5px] text-[#8d9a87]"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => onFocusLoop(w.fromLoopId)}
+                        className="truncate hover:text-white text-left cursor-pointer"
+                      >
+                        ← {src?.name ?? w.fromLoopId} ({w.fromPointIndex === null ? 'S2T' : `P${w.fromPointIndex + 1}`})
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            );
+          })()}
 
           {!nonLoop && isRoot && (
             <div className="space-y-1.5 pt-1 border-t border-[#222a21]">

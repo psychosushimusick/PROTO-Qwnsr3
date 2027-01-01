@@ -1,3 +1,4 @@
+import { canConnectSignalNodes } from './proximityMath';
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml';
 import type {
   AudioLoopData,
@@ -17,8 +18,11 @@ import type {
   MidiNoteEvent,
   MidiWaveType,
   SceneSnapshot,
+  NodeIoChannels,
+  SignalToTriggerData,
   StudioCanvas,
   TimeSignature,
+  TriggerConnection,
 } from '../types/loop';
 import {
   clampDivisions,
@@ -113,6 +117,8 @@ export interface YamlLoopNode {
     param1: number;
     param2: number;
   };
+  ioChannels?: 'mono' | 'stereo';
+  signalToTrigger?: import('../types/loop').SignalToTriggerData;
   children?: YamlLoopNode[];
 }
 
@@ -132,6 +138,7 @@ export interface YamlCanvasFile {
   midiMappings?: MidiMapping[];
   loops: YamlLoopNode[];
   dataConnections?: DataConnection[];
+  triggerConnections?: TriggerConnection[];
 }
 
 function buildTreeNode(loop: LoopNode, childrenMap: Map<string, LoopNode[]>): YamlLoopNode {
@@ -244,6 +251,14 @@ function buildTreeNode(loop: LoopNode, childrenMap: Map<string, LoopNode[]>): Ya
     };
   }
 
+  if (loop.ioChannels === 'mono' || loop.ioChannels === 'stereo') {
+    node.ioChannels = loop.ioChannels;
+  }
+
+  if (loop.kind === 'signalToTrigger' && loop.signalToTrigger) {
+    node.signalToTrigger = { ...loop.signalToTrigger };
+  }
+
   const children = childrenMap.get(loop.id) ?? [];
   if (children.length > 0) {
     node.children = children
@@ -275,9 +290,34 @@ export function canvasToYamlObject(canvas: StudioCanvas): YamlCanvasFile {
     }
   }
 
-  const validConnections = (canvas.dataConnections ?? []).filter(
-    (conn) => validIds.has(conn.fromLoopId) && validIds.has(conn.toLoopId) && conn.fromLoopId !== conn.toLoopId,
-  );
+  const nodeById = new Map<string, LoopNode>(canvas.loops.map((l) => [l.id, l]));
+  const validConnections = (canvas.dataConnections ?? []).filter((conn) => {
+    if (!validIds.has(conn.fromLoopId) || !validIds.has(conn.toLoopId) || conn.fromLoopId === conn.toLoopId) {
+      return false;
+    }
+    const src = nodeById.get(conn.fromLoopId);
+    const dst = nodeById.get(conn.toLoopId);
+    return Boolean(src && dst && canConnectSignalNodes(src, dst).allowed);
+  });
+
+  const validTriggerConnections = (canvas.triggerConnections ?? []).filter((conn) => {
+    if (!validIds.has(conn.fromLoopId) || !validIds.has(conn.toLoopId) || conn.fromLoopId === conn.toLoopId) {
+      return false;
+    }
+    const src = nodeById.get(conn.fromLoopId);
+    const dst = nodeById.get(conn.toLoopId);
+    if (!src || !dst) return false;
+    if (
+      dst.kind === 'masterOut' ||
+      dst.kind === 'audioInput' ||
+      dst.kind === 'midiInput' ||
+      dst.kind === 'fx' ||
+      dst.kind === 'signalToTrigger'
+    ) {
+      return false;
+    }
+    return true;
+  });
 
   return {
     schema: 'qwnsr/1',
@@ -290,7 +330,7 @@ export function canvasToYamlObject(canvas: StudioCanvas): YamlCanvasFile {
     ...(typeof canvas.swing === 'number' && canvas.swing > 0 ? { swing: clampSwing(canvas.swing) } : {}),
     ...(canvas.launchQuantization ? { launchQuantization: normalizeLaunchQuantization(canvas.launchQuantization) } : {}),
     ...(typeof canvas.crossfader === 'number' && Math.abs(canvas.crossfader - 0.5) > 0.001
-      ? { crossfader: clampCrossfader(canvas.crossfader) }
+      ? { crossfader: Math.round(clampCrossfader(canvas.crossfader) * 10000) / 10000 }
       : {}),
     ...(canvas.metronome
       ? {
@@ -306,6 +346,7 @@ export function canvasToYamlObject(canvas: StudioCanvas): YamlCanvasFile {
     ...(Array.isArray(canvas.midiMappings) && canvas.midiMappings.length > 0 ? { midiMappings: canvas.midiMappings } : {}),
     loops: roots.map((r) => buildTreeNode(r, childrenMap)),
     ...(validConnections.length > 0 ? { dataConnections: validConnections } : {}),
+    ...(validTriggerConnections.length > 0 ? { triggerConnections: validTriggerConnections } : {}),
   };
 }
 
@@ -496,6 +537,42 @@ function flattenYamlNode(
     loop.color = getNodeVisualColor(mode, kind, signalType);
   }
 
+  if (node.ioChannels === 'mono' || node.ioChannels === 'stereo') {
+    loop.ioChannels = node.ioChannels;
+  }
+
+  if (kind === 'signalToTrigger') {
+    const rawS2t = node.signalToTrigger;
+    loop.signalToTrigger = {
+      thresholdDb: typeof rawS2t?.thresholdDb === 'number' ? rawS2t.thresholdDb : -18,
+      crossingMode:
+        rawS2t?.crossingMode === 'rising' || rawS2t?.crossingMode === 'falling' || rawS2t?.crossingMode === 'both'
+          ? rawS2t.crossingMode
+          : 'rising',
+      eqBand:
+        rawS2t?.eqBand === 'full' ||
+        rawS2t?.eqBand === 'low' ||
+        rawS2t?.eqBand === 'mid' ||
+        rawS2t?.eqBand === 'high' ||
+        rawS2t?.eqBand === 'bandpass'
+          ? rawS2t.eqBand
+          : 'full',
+      eqFrequencyHz: typeof rawS2t?.eqFrequencyHz === 'number' ? rawS2t.eqFrequencyHz : 1000,
+      eqQ: typeof rawS2t?.eqQ === 'number' ? rawS2t.eqQ : 1.4,
+      hysteresisDb: typeof rawS2t?.hysteresisDb === 'number' ? rawS2t.hysteresisDb : 3,
+      debounceMs: typeof rawS2t?.debounceMs === 'number' ? rawS2t.debounceMs : 60,
+      midiNoteMode:
+        rawS2t?.midiNoteMode === 'all' || rawS2t?.midiNoteMode === 'note' || rawS2t?.midiNoteMode === 'range'
+          ? rawS2t.midiNoteMode
+          : 'all',
+      midiNote: typeof rawS2t?.midiNote === 'number' ? rawS2t.midiNote : 60,
+      midiNoteMin: typeof rawS2t?.midiNoteMin === 'number' ? rawS2t.midiNoteMin : 0,
+      midiNoteMax: typeof rawS2t?.midiNoteMax === 'number' ? rawS2t.midiNoteMax : 127,
+      midiVelocityMin: typeof rawS2t?.midiVelocityMin === 'number' ? rawS2t.midiVelocityMin : 1,
+      midiVelocityMax: typeof rawS2t?.midiVelocityMax === 'number' ? rawS2t.midiVelocityMax : 127,
+    };
+  }
+
   out.push(loop);
 
   if (Array.isArray(node.children)) {
@@ -531,6 +608,7 @@ export function deserializeCanvasFromYaml(yamlText: string, folderName: string):
   }
 
   const validIds = new Set(loops.map((l) => l.id));
+  const nodeById = new Map<string, LoopNode>(loops.map((l) => [l.id, l]));
   const dataConnections: DataConnection[] = [];
   if (Array.isArray(doc.dataConnections)) {
     for (let i = 0; i < doc.dataConnections.length; i++) {
@@ -544,12 +622,58 @@ export function deserializeCanvasFromYaml(yamlText: string, folderName: string):
         validIds.has(c.toLoopId) &&
         isDataSignalType(c.dataType)
       ) {
-        dataConnections.push({
-          id: typeof c.id === 'string' && c.id.trim() ? c.id : `dc-${i}`,
-          fromLoopId: c.fromLoopId,
-          toLoopId: c.toLoopId,
-          dataType: c.dataType,
-        });
+        const src = nodeById.get(c.fromLoopId);
+        const dst = nodeById.get(c.toLoopId);
+        if (src && dst && canConnectSignalNodes(src, dst).allowed) {
+          dataConnections.push({
+            id: typeof c.id === 'string' && c.id.trim() ? c.id : `dc-${i}`,
+            fromLoopId: c.fromLoopId,
+            toLoopId: c.toLoopId,
+            dataType: c.dataType,
+          });
+        }
+      }
+    }
+  }
+
+  const triggerConnections: TriggerConnection[] = [];
+  if (Array.isArray(doc.triggerConnections)) {
+    for (let i = 0; i < doc.triggerConnections.length; i++) {
+      const tc = doc.triggerConnections[i];
+      if (
+        tc &&
+        typeof tc.fromLoopId === 'string' &&
+        typeof tc.toLoopId === 'string' &&
+        tc.fromLoopId !== tc.toLoopId &&
+        validIds.has(tc.fromLoopId) &&
+        validIds.has(tc.toLoopId)
+      ) {
+        const src = nodeById.get(tc.fromLoopId);
+        const dst = nodeById.get(tc.toLoopId);
+        if (
+          src &&
+          dst &&
+          dst.kind !== 'masterOut' &&
+          dst.kind !== 'audioInput' &&
+          dst.kind !== 'midiInput' &&
+          dst.kind !== 'fx' &&
+          dst.kind !== 'signalToTrigger'
+        ) {
+          const fromPointIndex =
+            src.kind === 'signalToTrigger'
+              ? null
+              : typeof tc.fromPointIndex === 'number' && Number.isInteger(tc.fromPointIndex)
+                ? tc.fromPointIndex
+                : null;
+          if (src.kind === 'signalToTrigger' || (fromPointIndex !== null && fromPointIndex >= 0 && fromPointIndex < src.numPoints)) {
+            triggerConnections.push({
+              id: typeof tc.id === 'string' && tc.id.trim() ? tc.id : `tc-${i}`,
+              fromLoopId: tc.fromLoopId,
+              fromPointIndex,
+              toLoopId: tc.toLoopId,
+            });
+          }
+        }
       }
     }
   }
@@ -615,11 +739,12 @@ export function deserializeCanvasFromYaml(yamlText: string, folderName: string):
     timeSignature: normalizeTimeSignature(doc.timeSignature),
     swing: clampSwing(doc.swing),
     launchQuantization: normalizeLaunchQuantization(doc.launchQuantization),
-    crossfader: clampCrossfader(doc.crossfader ?? 0.5),
+    crossfader: Math.round(clampCrossfader(doc.crossfader ?? 0.5) * 10000) / 10000,
     metronome,
     scenes,
     midiMappings,
     loops,
     dataConnections,
+    ...(triggerConnections.length > 0 ? { triggerConnections } : {}),
   };
 }

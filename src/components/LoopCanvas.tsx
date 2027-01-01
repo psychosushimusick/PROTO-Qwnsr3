@@ -22,6 +22,7 @@ import {
   Mic,
   Keyboard,
   SlidersHorizontal,
+  Zap,
 } from 'lucide-react';
 import type {
   CameraState,
@@ -32,7 +33,17 @@ import type {
   LoopNode,
   NonLoopKind,
   PointHandleHit,
+  TriggerConnection,
 } from '../types/loop';
+import { mergeTriggerConnections } from '../utils/loopMath';
+import {
+  createTouchGestureState,
+  onTouchPointerDown,
+  onTouchPointerMove,
+  onTouchPointerUpOrCancel,
+  type TouchGestureState,
+} from '../utils/touchGestures';
+import { normalizeSignalToTriggerData } from '../engine/signalToTrigger';
 import {
   CHILD_SCALE_RATIO,
   CURVE_COLOR,
@@ -77,6 +88,7 @@ interface LoopCanvasProps {
   canvasId: string;
   bpm: number;
   loops: LoopNode[];
+  triggerConnections?: TriggerConnection[];
   selectedLoopIds: string[];
   playingRootIds: string[];
   auditioningIds: string[];
@@ -90,7 +102,8 @@ interface LoopCanvasProps {
   onToggleRootPlay: (rootId: string) => void;
   onToggleAudition: (loopId: string) => void;
   onTogglePoint: (loopId: string, pointIndex: number) => void;
-  onSpawnChildLoop: (parentId: string, pointIndex: number, worldX: number, worldY: number, mode?: LoopMode, kind?: LoopKind) => void;
+  onSpawnChildLoop: (parentId: string, pointIndex: number | null, worldX: number, worldY: number, mode?: LoopMode, kind?: LoopKind) => void;
+  onAddTriggerConnection?: (fromLoopId: string, fromPointIndex: number | null, toLoopId: string) => void;
   onSpawnRootLoopAtCoords: (worldX: number, worldY: number, mode: LoopMode, kind?: LoopKind) => void;
   onSpawnNonLoopAtCoords: (kind: NonLoopKind, worldX: number, worldY: number, options?: { fxType?: FxType }) => void;
   onResizeNode: (loopId: string, nextRadius: number) => void;
@@ -374,6 +387,7 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
   canvasId,
   bpm,
   loops,
+  triggerConnections = [],
   selectedLoopIds,
   playingRootIds,
   auditioningIds,
@@ -388,6 +402,7 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
   onToggleAudition,
   onTogglePoint,
   onSpawnChildLoop,
+  onAddTriggerConnection,
   onSpawnRootLoopAtCoords,
   onSpawnNonLoopAtCoords,
   onResizeNode,
@@ -411,6 +426,9 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
   const lastFittedCanvasIdRef = useRef<string | null>(null);
 
   const loopsRef = useRef<LoopNode[]>(loops);
+  const triggerConnectionsRef = useRef<TriggerConnection[]>(triggerConnections);
+  const onAddTriggerConnectionRef = useRef(onAddTriggerConnection);
+  const touchGestureRef = useRef<TouchGestureState>(createTouchGestureState());
   const selectedIdsRef = useRef<string[]>(selectedLoopIds);
   const onSelectRef = useRef(onSelectLoops);
   const onTogglePointRef = useRef(onTogglePoint);
@@ -428,6 +446,8 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
   recentlyAddedRef.current = recentlyAddedId;
 
   loopsRef.current = loops;
+  triggerConnectionsRef.current = triggerConnections;
+  onAddTriggerConnectionRef.current = onAddTriggerConnection;
   selectedIdsRef.current = selectedLoopIds;
   onSelectRef.current = onSelectLoops;
   onTogglePointRef.current = onTogglePoint;
@@ -601,6 +621,29 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
   }, []);
 
   /**
+   * Hit-testing for the dedicated bottom trigger handle on Signal-to-Trigger nodes.
+   */
+  const hitTestSignalToTriggerHandle = useCallback((sx: number, sy: number): { loopId: string; screenX: number; screenY: number } | null => {
+    const cam = cameraRef.current;
+    const { width, height } = sizeRef.current;
+    const list = loopsRef.current;
+    const hitRadius = 22;
+    let best: { loopId: string; screenX: number; screenY: number; dist: number } | null = null;
+    for (let idx = list.length - 1; idx >= 0; idx--) {
+      const node = list[idx];
+      if (node.kind !== 'signalToTrigger') continue;
+      const sR = node.radius * cam.zoom;
+      if (sR < 10) continue;
+      const handleScreen = worldToScreen(node.x, node.y + node.radius, cam, width, height);
+      const dist = Math.hypot(sx - handleScreen.x, sy - handleScreen.y);
+      if (dist <= hitRadius && (!best || dist < best.dist)) {
+        best = { loopId: node.id, screenX: handleScreen.x, screenY: handleScreen.y, dist };
+      }
+    }
+    return best ? { loopId: best.loopId, screenX: best.screenX, screenY: best.screenY } : null;
+  }, []);
+
+  /**
    * Hit-testing for the SE resize grip on ANY node (loop or non-loop).
    * Dragging this grip resizes the node and directly adjusts its outgoing signal gain.
    */
@@ -690,6 +733,57 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
 
     if (e.button === 2) return;
 
+    // Dedicated touch gesture arbitration (mouse controls remain 100% unchanged)
+    if (e.pointerType === 'touch') {
+      const s2tHandleTouch = hitTestSignalToTriggerHandle(x, y);
+      const ptHandleTouch = s2tHandleTouch ? null : hitTestPointHandle(x, y);
+      const startedOnEmpty = !s2tHandleTouch && !ptHandleTouch;
+      const action = onTouchPointerDown(touchGestureRef.current, e.pointerId, x, y, performance.now(), startedOnEmpty);
+      if (action.type === 'box-cancel' || touchGestureRef.current.mode === 'two-finger-nav') {
+        dragSpawnRef.current = null;
+        panDragRef.current = null;
+        moveLoopRef.current = null;
+        setSelectionBoxState(null);
+        return;
+      }
+      if (s2tHandleTouch) {
+        e.preventDefault();
+        if (!selectedIdsRef.current.includes(s2tHandleTouch.loopId)) {
+          onSelectRef.current([s2tHandleTouch.loopId]);
+        }
+        dragSpawnRef.current = {
+          parentId: s2tHandleTouch.loopId,
+          pointIndex: null,
+          startScreenX: s2tHandleTouch.screenX,
+          startScreenY: s2tHandleTouch.screenY,
+          currentScreenX: x,
+          currentScreenY: y,
+          movedEnough: false,
+        };
+        return;
+      }
+      if (ptHandleTouch) {
+        e.preventDefault();
+        if (!selectedIdsRef.current.includes(ptHandleTouch.loopId)) {
+          onSelectRef.current([ptHandleTouch.loopId]);
+        }
+        dragSpawnRef.current = {
+          parentId: ptHandleTouch.loopId,
+          pointIndex: ptHandleTouch.pointIndex,
+          startScreenX: ptHandleTouch.screenX,
+          startScreenY: ptHandleTouch.screenY,
+          currentScreenX: x,
+          currentScreenY: y,
+          movedEnough: false,
+        };
+        return;
+      }
+      if (action.type === 'box-start') {
+        setSelectionBoxState({ startX: action.x, startY: action.y, currentX: action.x, currentY: action.y });
+      }
+      return;
+    }
+
     if (activePointersRef.current.size === 2) {
       const pts = [...activePointersRef.current.values()];
       pinchRef.current = {
@@ -720,6 +814,26 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
         startDist,
       };
       setCursorStyle('nwse-resize');
+      return;
+    }
+
+    // 1b. Signal-to-Trigger dedicated bottom trigger handle -> drag to spawn or wire
+    const s2tHandle = hitTestSignalToTriggerHandle(x, y);
+    if (s2tHandle) {
+      e.preventDefault();
+      if (!selectedIdsRef.current.includes(s2tHandle.loopId)) {
+        onSelectRef.current([s2tHandle.loopId]);
+      }
+      dragSpawnRef.current = {
+        parentId: s2tHandle.loopId,
+        pointIndex: null,
+        startScreenX: s2tHandle.screenX,
+        startScreenY: s2tHandle.screenY,
+        currentScreenX: x,
+        currentScreenY: y,
+        movedEnough: false,
+      };
+      setCursorStyle('crosshair');
       return;
     }
 
@@ -817,6 +931,41 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
       const { x, y } = getLocalCoords(e.clientX, e.clientY);
       if (activePointersRef.current.has(e.pointerId)) {
         activePointersRef.current.set(e.pointerId, { x, y });
+      }
+
+      if (e.pointerType === 'touch' && touchGestureRef.current.pointers.has(e.pointerId)) {
+        const action = onTouchPointerMove(touchGestureRef.current, e.pointerId, x, y);
+        if (action.type === 'pan-zoom') {
+          const { width, height } = sizeRef.current;
+          if (Math.abs(action.dx) > 0.01 || Math.abs(action.dy) > 0.01) {
+            cameraRef.current = {
+              ...cameraRef.current,
+              x: cameraRef.current.x - action.dx / cameraRef.current.zoom,
+              y: cameraRef.current.y - action.dy / cameraRef.current.zoom,
+            };
+          }
+          if (Math.abs(action.scaleFactor - 1) > 0.001) {
+            cameraRef.current = zoomAtScreenPoint(
+              cameraRef.current,
+              action.midX,
+              action.midY,
+              action.scaleFactor,
+              width,
+              height,
+            );
+            syncZoomReadout(cameraRef.current.zoom);
+          }
+          return;
+        }
+        if (action.type === 'box-update') {
+          setSelectionBoxState({
+            startX: action.startX,
+            startY: action.startY,
+            currentX: action.currentX,
+            currentY: action.currentY,
+          });
+          return;
+        }
       }
 
       if (activePointersRef.current.size === 2 && pinchRef.current) {
@@ -966,6 +1115,22 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
       activePointersRef.current.delete(e.pointerId);
       if (activePointersRef.current.size < 2) pinchRef.current = null;
 
+      if (e.pointerType === 'touch' && touchGestureRef.current.pointers.has(e.pointerId)) {
+        const end = onTouchPointerUpOrCancel(touchGestureRef.current, e.pointerId, performance.now(), false);
+        if (end.type === 'two-finger-tap') {
+          const { width, height } = sizeRef.current;
+          const worldPt = screenToWorld(end.clientX, end.clientY, cameraRef.current, width, height);
+          const hit = hitTestLoopBody(end.clientX, end.clientY);
+          setContextMenu(
+            hit
+              ? { type: 'node', x: end.clientX, y: end.clientY, worldX: worldPt.x, worldY: worldPt.y, loopId: hit.id }
+              : { type: 'canvas', x: end.clientX, y: end.clientY, worldX: worldPt.x, worldY: worldPt.y },
+          );
+          setSelectionBoxState(null);
+          return;
+        }
+      }
+
       if (resizeDragRef.current) {
         resizeDragRef.current = null;
         setCursorStyle('grab');
@@ -977,10 +1142,15 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
         const { x, y } = getLocalCoords(e.clientX, e.clientY);
         dragSpawnRef.current = null;
         if (ds.movedEnough) {
-          const { width, height } = sizeRef.current;
-          const worldDrop = screenToWorld(x, y, cameraRef.current, width, height);
-          onSpawnRef.current(ds.parentId, ds.pointIndex, worldDrop.x, worldDrop.y, 'continuous', 'empty');
-        } else {
+          const targetHit = hitTestLoopBody(x, y);
+          if (targetHit && targetHit.id !== ds.parentId && !isNonLoopKind(targetHit.kind)) {
+            onAddTriggerConnectionRef.current?.(ds.parentId, ds.pointIndex, targetHit.id);
+          } else {
+            const { width, height } = sizeRef.current;
+            const worldDrop = screenToWorld(x, y, cameraRef.current, width, height);
+            onSpawnRef.current(ds.parentId, ds.pointIndex, worldDrop.x, worldDrop.y, 'continuous', 'empty');
+          }
+        } else if (ds.pointIndex !== null) {
           onTogglePointRef.current(ds.parentId, ds.pointIndex);
         }
         setCursorStyle('grab');
@@ -1211,18 +1381,21 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
           }
         }
 
-        // Parent-child trigger tethers (loop hierarchy only)
-        for (const loop of list) {
-          if (isNonLoopKind(loop.kind)) continue;
-          if (!loop.parentId || loop.parentPointIndex === null) continue;
-          const parent = loopMap.get(loop.parentId);
-          if (!parent || isNonLoopKind(parent.kind)) continue;
+        // Universal trigger wires (parent-child legacy + arbitrary triggerConnections + Signal-to-Trigger)
+        const allTriggerWires = mergeTriggerConnections(list, triggerConnectionsRef.current);
+        for (const wire of allTriggerWires) {
+          const parent = loopMap.get(wire.fromLoopId);
+          const loop = loopMap.get(wire.toLoopId);
+          if (!parent || !loop) continue;
 
           const pRadius = parent.radius * cam.zoom;
           const cRadius = loop.radius * cam.zoom;
           if (pRadius < 4 && cRadius < 4) continue;
 
-          const wp = getPointWorldPosition(parent, loop.parentPointIndex);
+          const isS2T = wire.fromPointIndex === null || parent.kind === 'signalToTrigger';
+          const wp = isS2T
+            ? { x: parent.x, y: parent.y + parent.radius }
+            : getPointWorldPosition(parent, wire.fromPointIndex!);
           const pScreen = worldToScreen(wp.x, wp.y, cam, width, height);
           const cScreen = worldToScreen(loop.x, loop.y, cam, width, height);
 
@@ -1232,23 +1405,25 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
           const maxY = Math.max(pScreen.y, cScreen.y);
           if (maxX < -100 || minX > width + 100 || maxY < -100 || minY > height + 100) continue;
 
-          const angle = getPointAngle(loop.parentPointIndex, parent.numPoints);
+          const angle = isS2T ? Math.PI / 2 : getPointAngle(wire.fromPointIndex!, parent.numPoints);
           const [c1x, c1y, c2x, c2y] = getBezierControlPoints(pScreen.x, pScreen.y, cScreen.x, cScreen.y, angle);
 
           const parentRt = transportEngine.getRuntime(parent.id);
-          const isAwaited = parentRt.isWaiting && parentRt.waitingForChildIds.includes(loop.id);
+          const isAwaited = !isS2T && parentRt.isWaiting && parentRt.waitingForChildIds.includes(loop.id);
           const isHighlighted = isAwaited || selIds.includes(loop.id) || selIds.includes(parent.id);
           const rt = transportEngine.getRuntime(loop.id);
 
-          const tetherColor = getNodeVisualColor(parent.mode, parent.kind);
+          const tetherColor = isS2T ? '#f97316' : getNodeVisualColor(parent.mode, parent.kind);
           ctx.save();
           ctx.beginPath();
           ctx.moveTo(pScreen.x, pScreen.y);
           ctx.bezierCurveTo(c1x, c1y, c2x, c2y, cScreen.x, cScreen.y);
           ctx.strokeStyle = isAwaited ? WAITING_COLOR : tetherColor;
-          ctx.globalAlpha = Math.min(0.95, (isAwaited ? 0.88 : isHighlighted ? 0.48 : 0.28) + rt.ringPulse * 0.4);
-          ctx.lineWidth = isAwaited ? 2.4 : isHighlighted ? 1.8 : 1.3;
-          if (parent.mode === 'waiting') {
+          ctx.globalAlpha = Math.min(0.95, (isAwaited ? 0.88 : isHighlighted ? 0.62 : 0.36) + rt.ringPulse * 0.4);
+          ctx.lineWidth = isAwaited ? 2.4 : isS2T ? 2.0 : isHighlighted ? 1.8 : 1.3;
+          if (isS2T) {
+            ctx.setLineDash([7, 4]);
+          } else if (parent.mode === 'waiting') {
             ctx.setLineDash([6, 4]);
           }
           ctx.stroke();
@@ -1398,10 +1573,13 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
           const parent = loopMap.get(pulse.fromLoopId);
           const child = loopMap.get(pulse.toLoopId);
           if (!parent || !child) continue;
-          const wp = getPointWorldPosition(parent, pulse.fromPointIndex);
+          const isS2T = pulse.fromPointIndex < 0 || parent.kind === 'signalToTrigger';
+          const wp = isS2T
+            ? { x: parent.x, y: parent.y + parent.radius }
+            : getPointWorldPosition(parent, pulse.fromPointIndex);
           const pScreen = worldToScreen(wp.x, wp.y, cam, width, height);
           const cScreen = worldToScreen(child.x, child.y, cam, width, height);
-          const angle = getPointAngle(pulse.fromPointIndex, parent.numPoints);
+          const angle = isS2T ? Math.PI / 2 : getPointAngle(pulse.fromPointIndex, parent.numPoints);
           const [c1x, c1y, c2x, c2y] = getBezierControlPoints(pScreen.x, pScreen.y, cScreen.x, cScreen.y, angle);
           const pt = sampleCubicBezier(pulse.progress, pScreen.x, pScreen.y, c1x, c1y, c2x, c2y, cScreen.x, cScreen.y);
           const pulseColor = getNodeVisualColor(parent.mode, parent.kind);
@@ -1747,7 +1925,34 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
                 ctx.font = `600 ${Math.max(8, Math.min(11, sR * 0.14)).toFixed(1)}px "DM Mono", monospace`;
                 ctx.textAlign = 'center';
                 ctx.textBaseline = 'middle';
-                ctx.fillText(loop.kind === 'audioInput' ? 'AUDIO IN' : 'MIDI IN', center.x, center.y + sR * 0.5);
+                ctx.fillText(
+                  loop.kind === 'signalToTrigger'
+                    ? 'SIG → TRG'
+                    : loop.kind === 'audioInput'
+                      ? 'AUDIO IN'
+                      : 'MIDI IN',
+                  center.x,
+                  center.y + sR * 0.5,
+                );
+              }
+              if (loop.kind === 'signalToTrigger' && sR >= 14) {
+                const cfg = normalizeSignalToTriggerData(loop.signalToTrigger);
+                if (sR >= 34) {
+                  ctx.globalAlpha = 0.82;
+                  ctx.font = `500 ${Math.max(8, Math.min(10, sR * 0.13)).toFixed(1)}px "DM Mono", monospace`;
+                  ctx.fillStyle = '#fdba74';
+                  ctx.fillText(`${cfg.thresholdDb} dB · ${cfg.eqBand.toUpperCase()}`, center.x, center.y - sR * 0.08);
+                }
+                const hx = center.x;
+                const hy = center.y + sR;
+                ctx.globalAlpha = 1;
+                ctx.beginPath();
+                ctx.arc(hx, hy, Math.max(5.5, Math.min(9, sR * 0.13)), 0, TWO_PI);
+                ctx.fillStyle = '#f97316';
+                ctx.fill();
+                ctx.strokeStyle = '#fff7ed';
+                ctx.lineWidth = 1.8;
+                ctx.stroke();
               }
             }
 
@@ -2155,34 +2360,38 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
           }
         }
 
-        // Drag spawn preview
+        // Drag spawn / universal trigger wire preview
         if (dragSpawnRef.current && dragSpawnRef.current.movedEnough) {
           const ds = dragSpawnRef.current;
           const parent = loopMap.get(ds.parentId);
           if (parent) {
-            const wp = getPointWorldPosition(parent, ds.pointIndex);
+            const isS2T = ds.pointIndex === null || parent.kind === 'signalToTrigger';
+            const wp = isS2T
+              ? { x: parent.x, y: parent.y + parent.radius }
+              : getPointWorldPosition(parent, ds.pointIndex!);
             const pScreen = worldToScreen(wp.x, wp.y, cam, width, height);
             const ex = ds.currentScreenX;
             const ey = ds.currentScreenY;
-            const angle = getPointAngle(ds.pointIndex, parent.numPoints);
+            const angle = isS2T ? Math.PI / 2 : getPointAngle(ds.pointIndex!, parent.numPoints);
             const [c1x, c1y, c2x, c2y] = getBezierControlPoints(pScreen.x, pScreen.y, ex, ey, angle);
             const ghostR = Math.max(20, parent.radius * CHILD_SCALE_RATIO * cam.zoom);
+            const wireColor = isS2T ? '#f97316' : '#b7ef70';
 
             ctx.save();
             ctx.beginPath();
             ctx.moveTo(pScreen.x, pScreen.y);
             ctx.bezierCurveTo(c1x, c1y, c2x, c2y, ex, ey);
-            ctx.strokeStyle = '#b7ef70';
-            ctx.lineWidth = 2;
+            ctx.strokeStyle = wireColor;
+            ctx.lineWidth = 2.2;
             ctx.setLineDash([6, 5]);
             ctx.stroke();
             ctx.setLineDash([]);
 
             ctx.beginPath();
             ctx.arc(ex, ey, ghostR, 0, TWO_PI);
-            ctx.fillStyle = 'rgba(183, 239, 112, 0.1)';
+            ctx.fillStyle = isS2T ? 'rgba(249, 115, 22, 0.12)' : 'rgba(183, 239, 112, 0.1)';
             ctx.fill();
-            ctx.strokeStyle = '#b7ef70';
+            ctx.strokeStyle = wireColor;
             ctx.lineWidth = 1.8;
             ctx.setLineDash([5, 4]);
             ctx.stroke();
@@ -2190,8 +2399,12 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
 
             ctx.font = '500 11px "DM Mono", monospace';
             ctx.textAlign = 'center';
-            ctx.fillStyle = '#e6f4d4';
-            ctx.fillText(`Branch at div ${ds.pointIndex + 1}/${parent.numPoints}`, ex, ey + ghostR + 18);
+            ctx.fillStyle = isS2T ? '#ffedd5' : '#e6f4d4';
+            ctx.fillText(
+              isS2T ? 'Connect or spawn triggered loop' : `Wire / branch div ${ds.pointIndex! + 1}/${parent.numPoints}`,
+              ex,
+              ey + ghostR + 18,
+            );
             ctx.restore();
           }
         }
@@ -2676,6 +2889,18 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
               >
                 <Keyboard className="w-3.5 h-3.5 text-[#b08ef7]" />
                 Hardware MIDI In
+              </button>
+              <button
+                type="button"
+                data-testid="ctx-add-signal-to-trigger"
+                onClick={() => {
+                  onSpawnNonLoopRef.current('signalToTrigger', contextMenu.worldX, contextMenu.worldY);
+                  setContextMenu(null);
+                }}
+                className="w-full flex items-center gap-2 px-3 py-1.5 hover:bg-[#332012] text-[#fdba74] transition-colors cursor-pointer"
+              >
+                <Zap className="w-3.5 h-3.5 text-[#f97316]" />
+                Signal to Trigger
               </button>
               <button
                 type="button"

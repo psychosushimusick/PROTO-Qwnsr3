@@ -68,7 +68,10 @@ import {
 import { transportEngine, type BufferCommitEvent } from './engine/transportEngine';
 import { synthEngine } from './audio/synthEngine';
 import { hardwareIoEngine } from './audio/hardwareIoEngine';
-import type { LibraryClipKind } from './types/hardware';
+import type { LibraryClipEntry, LibraryClipKind } from './types/hardware';
+import { parseMidiFile } from './utils/midiCodec';
+import { fetchCurveClip, getCanvasAssetUrl } from './utils/workspaceApi';
+import { AssetLibraryModal } from './components/AssetLibraryModal';
 import { encodeWavPcm16, extractWaveformPeaks } from './utils/wavCodec';
 import { HoverLabelProvider } from './components/HoverLabelContext';
 import { CanvasLobby } from './components/CanvasLobby';
@@ -125,6 +128,7 @@ function QwnsrApp() {
 
   const [autoInspectorOnNodeClick, setAutoInspectorOnNodeClick] = useState(true);
   const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [assetBrowserLoopId, setAssetBrowserLoopId] = useState<string | null>(null);
   const [focusRequest, setFocusRequest] = useState<{ loopId: string; nonce: number } | null>(null);
   const [resetViewNonce, setResetViewNonce] = useState(0);
   const [zoomCommand, setZoomCommand] = useState<{
@@ -341,6 +345,7 @@ function QwnsrApp() {
     if (!activeCanvas) return;
     transportEngine.folderName = activeCanvas.folderName;
     transportEngine.setLoops(activeCanvas.loops);
+    transportEngine.setTriggerConnections(activeCanvas.triggerConnections ?? []);
     transportEngine.setDataConnections(activeCanvas.dataConnections ?? []);
     transportEngine.bpm = clampBpm(activeCanvas.bpm);
     transportEngine.setDawSettings({
@@ -994,10 +999,48 @@ function QwnsrApp() {
   }, [stopAllAudio, flushPendingSave]);
 
   // Node editing actions
+  const handleAddTriggerConnection = useCallback(
+    (fromLoopId: string, fromPointIndex: number | null, toLoopId: string) => {
+      if (!activeCanvas || fromLoopId === toLoopId) return;
+      const existing = activeCanvas.triggerConnections ?? [];
+      if (
+        existing.some(
+          (w) =>
+            w.fromLoopId === fromLoopId &&
+            w.fromPointIndex === fromPointIndex &&
+            w.toLoopId === toLoopId,
+        )
+      ) {
+        return;
+      }
+      const wire = {
+        id: `trig-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+        fromLoopId,
+        fromPointIndex,
+        toLoopId,
+      };
+      const nextConns = [...existing, wire];
+      updateActiveCanvas((c) => ({ ...c, triggerConnections: nextConns }), { immediate: true });
+      transportEngine.setTriggerConnections(nextConns);
+      pushToast('Connected trigger wire', 'success');
+    },
+    [activeCanvas, updateActiveCanvas, pushToast],
+  );
+
+  const handleRemoveTriggerConnection = useCallback(
+    (connectionId: string) => {
+      if (!activeCanvas) return;
+      const nextConns = (activeCanvas.triggerConnections ?? []).filter((w) => w.id !== connectionId);
+      updateActiveCanvas((c) => ({ ...c, triggerConnections: nextConns }), { immediate: true });
+      transportEngine.setTriggerConnections(nextConns);
+    },
+    [activeCanvas, updateActiveCanvas],
+  );
+
   const handleSpawnChildLoop = useCallback(
     (
       parentId: string,
-      pointIndex: number,
+      pointIndex: number | null,
       worldX: number,
       worldY: number,
       mode: LoopMode = 'continuous',
@@ -1006,23 +1049,44 @@ function QwnsrApp() {
       if (!activeCanvas) return;
       const parent = activeCanvas.loops.find((l) => l.id === parentId);
       if (!parent) return;
-      const draft = createChildLoop(
-        parent,
-        pointIndex,
-        worldX,
-        worldY,
-        activeCanvas.loops.length,
-        mode,
-        kind,
-        activeCanvas.loops,
-      );
+
+      const isFromS2T = pointIndex === null || parent.kind === 'signalToTrigger';
+      const draft = isFromS2T
+        ? createRootLoop(
+            worldX,
+            worldY,
+            getRootLoops(activeCanvas.loops).length,
+            mode,
+            kind,
+            undefined,
+            false,
+            activeCanvas.loops,
+          )
+        : createChildLoop(
+            parent,
+            pointIndex,
+            worldX,
+            worldY,
+            activeCanvas.loops.length,
+            mode,
+            kind,
+            activeCanvas.loops,
+          );
       const safePos = findNonOverlappingPosition(activeCanvas.loops, worldX, worldY, draft.radius, mode, 28);
       const nextChild: LoopNode = { ...draft, x: safePos.x, y: safePos.y };
       const nextLoops = resolveNodeCollisions([...activeCanvas.loops, nextChild], new Set([parentId]));
-      updateActiveCanvas((c) => ({ ...c, loops: nextLoops }), { immediate: true });
+      const wire = {
+        id: `trig-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+        fromLoopId: parentId,
+        fromPointIndex: isFromS2T ? null : pointIndex,
+        toLoopId: nextChild.id,
+      };
+      const nextConns = [...(activeCanvas.triggerConnections ?? []), wire];
+      updateActiveCanvas((c) => ({ ...c, loops: nextLoops, triggerConnections: nextConns }), { immediate: true });
       setSelectedLoopIds([nextChild.id]);
       markRecentlyAdded(nextChild.id);
       transportEngine.setLoops(nextLoops);
+      transportEngine.setTriggerConnections(nextConns);
       transportEngine.pulsePointPreview(nextChild, 0);
       pushToast(`Added ${nextChild.name}`, 'success');
     },
@@ -1733,6 +1797,70 @@ function QwnsrApp() {
     [activeCanvas, updateActiveCanvas],
   );
 
+  const handleSelectAssetFromBrowser = useCallback(
+    async (entry: LibraryClipEntry) => {
+      if (!activeCanvas || !assetBrowserLoopId) return;
+      const target = activeCanvas.loops.find((l) => l.id === assetBrowserLoopId);
+      if (!target) return;
+
+      if (entry.kind === 'audio') {
+        const buffer = await synthEngine.fetchFreshAudioBuffer(activeCanvas.folderName, entry.assetPath);
+        if (!buffer) throw new Error(`Could not decode audio file ${entry.fileName}`);
+        const channel = buffer.getChannelData(0);
+        const peaks = extractWaveformPeaks(channel, 96);
+        handleLoadClipIntoLoop(target.id, {
+          kind: 'audio',
+          audio: {
+            assetPath: entry.assetPath,
+            fileName: entry.fileName,
+            originalDurationSec: buffer.duration,
+            trimStart: 0,
+            trimEnd: 1,
+            reverse: false,
+            stretchRatio: 1,
+            pitchSemitones: 0,
+            fadeInSec: 0,
+            fadeOutSec: 0,
+            waveformPeaks: peaks,
+          },
+        });
+        pushToast(`Loaded ${entry.fileName}`, 'success');
+        return;
+      }
+
+      if (entry.kind === 'midi') {
+        const res = await fetch(getCanvasAssetUrl(activeCanvas.folderName, entry.assetPath), { cache: 'no-store' });
+        if (!res.ok) throw new Error(`Failed to fetch MIDI file ${entry.fileName}`);
+        const bytes = new Uint8Array(await res.arrayBuffer());
+        const parsed = parseMidiFile(bytes);
+        handleLoadClipIntoLoop(target.id, {
+          kind: 'midi',
+          midi: {
+            assetPath: entry.assetPath,
+            fileName: entry.fileName,
+            notes: parsed.notes,
+            wave: target.midi?.wave ?? 'triangle',
+            transpose: target.midi?.transpose ?? 0,
+            stretchRatio: 1,
+            lengthBeats: parsed.lengthBeats || target.durationBeats || 4,
+          },
+        });
+        pushToast(`Loaded ${entry.fileName}`, 'success');
+        return;
+      }
+
+      if (entry.kind === 'curve') {
+        const clip = await fetchCurveClip(activeCanvas.folderName, entry.assetPath);
+        handleLoadClipIntoLoop(target.id, {
+          kind: 'curve',
+          points: Array.isArray(clip.points) ? clip.points : [],
+        });
+        pushToast(`Loaded ${entry.fileName}`, 'success');
+      }
+    },
+    [activeCanvas, assetBrowserLoopId, handleLoadClipIntoLoop, pushToast],
+  );
+
   const confirmDeleteNode =
     confirmDeleteNodeId && activeCanvas
       ? activeCanvas.loops.find((l) => l.id === confirmDeleteNodeId) ?? null
@@ -1813,6 +1941,7 @@ function QwnsrApp() {
               canvasId={activeCanvas.id}
               bpm={activeCanvas.bpm}
               loops={activeCanvas.loops}
+              triggerConnections={activeCanvas.triggerConnections ?? []}
               selectedLoopIds={selectedLoopIds}
               playingRootIds={playingRootIds}
               auditioningIds={auditioningIds}
@@ -1829,6 +1958,7 @@ function QwnsrApp() {
               onToggleAudition={handleToggleAudition}
               onTogglePoint={handleTogglePoint}
               onSpawnChildLoop={handleSpawnChildLoop}
+              onAddTriggerConnection={handleAddTriggerConnection}
               onSpawnRootLoopAtCoords={handleSpawnRootLoopAtCoords}
               onSpawnNonLoopAtCoords={handleSpawnNonLoopAtCoords}
               onResizeNode={handleResizeNode}
@@ -1864,8 +1994,10 @@ function QwnsrApp() {
                     onTogglePoint={handleTogglePoint}
                     onAddChild={handleAddChildByButton}
                     onDuplicateNode={(id) => handleDuplicateNodes([id])}
-                    onPunchInRecord={handlePunchInRecord}
                     onFocusLoop={handleFocusLoop}
+                    triggerConnections={activeCanvas.triggerConnections ?? []}
+                    onRemoveTriggerConnection={handleRemoveTriggerConnection}
+                    onOpenAssetBrowser={(id) => setAssetBrowserLoopId(id)}
                     onDeleteBranch={handleRequestDeleteBranch}
                     onToggleRootPlay={handleToggleRootPlay}
                     onToggleAudition={handleToggleAudition}
@@ -2041,6 +2173,21 @@ function QwnsrApp() {
       />
 
       <HardwareIoPanel open={hardwareIoOpen} onClose={() => setHardwareIoOpen(false)} />
+
+      {activeCanvas && assetBrowserLoopId && (() => {
+        const target = activeCanvas.loops.find((l) => l.id === assetBrowserLoopId);
+        if (!target || (target.kind !== 'audio' && target.kind !== 'midi' && target.kind !== 'curve')) return null;
+        return (
+          <AssetLibraryModal
+            isOpen={true}
+            folderName={activeCanvas.folderName}
+            targetLoopName={target.name}
+            targetKind={target.kind}
+            onClose={() => setAssetBrowserLoopId(null)}
+            onSelectAsset={handleSelectAssetFromBrowser}
+          />
+        );
+      })()}
 
       {activeCanvas && (
         <LibrariesPanel

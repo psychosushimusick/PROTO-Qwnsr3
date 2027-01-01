@@ -6,7 +6,7 @@
 export type NodeCategory = 'loop' | 'non-loop';
 
 export type LoopOnlyKind = 'empty' | 'trigger' | 'audio' | 'midi' | 'curve';
-export type NonLoopKind = 'masterOut' | 'audioInput' | 'midiInput' | 'fx';
+export type NonLoopKind = 'masterOut' | 'audioInput' | 'midiInput' | 'fx' | 'signalToTrigger';
 
 /**
  * Node content kind:
@@ -30,6 +30,65 @@ export type DataSignalType = 'audio' | 'midi' | 'curve';
 export type FxType = 'reverb' | 'delay' | 'filter' | 'distortion' | 'midiEcho' | 'midiTranspose';
 
 export type SpeakerConfig = 'mono' | 'stereo' | 'quad' | '5.1' | '7.1' | 'custom';
+
+
+/** Channel layout for spatial I/O zones on audio-capable nodes. */
+export type NodeIoChannels = 'mono' | 'stereo';
+
+/** Selected channel(s) on a node edge ('ch1' = upper/left, 'ch2' = lower/right, 'both' = centre-axis mono->L+R). */
+export type StereoChannelSelection = 'ch1' | 'ch2' | 'both';
+
+export interface StereoRoutingInfo {
+  sourceChannels: NodeIoChannels;
+  targetChannels: NodeIoChannels;
+  sourceSelection: StereoChannelSelection;
+  targetSelection: StereoChannelSelection;
+  snappedToCentre: boolean;
+  /** 2x2 gain matrix: [L->L, L->R, R->L, R->R] */
+  matrix: [number, number, number, number];
+}
+
+export type TriggerCrossingMode = 'rising' | 'falling' | 'both';
+
+export type SignalEqBand = 'full' | 'low' | 'mid' | 'high' | 'bandpass';
+
+export type MidiNoteFilterMode = 'all' | 'note' | 'range';
+
+export interface SignalToTriggerData {
+  /** Audio detection threshold in dBFS (typically -60..0) */
+  thresholdDb: number;
+  /** Trigger on rising crossing, falling crossing, or both */
+  crossingMode: TriggerCrossingMode;
+  /** Frequency-selective sidechain EQ band */
+  eqBand: SignalEqBand;
+  /** Center/cutoff frequency in Hz for EQ band */
+  eqFrequencyHz: number;
+  /** Q factor for mid/bandpass EQ */
+  eqQ: number;
+  /** Hysteresis margin in dB to prevent trigger chatter */
+  hysteresisDb: number;
+  /** Minimum ms between consecutive audio triggers */
+  debounceMs: number;
+  /** MIDI note filter mode ('all' triggers on every note-on by default) */
+  midiNoteMode: MidiNoteFilterMode;
+  /** Single MIDI note (0..127) when midiNoteMode === 'note' */
+  midiNote: number;
+  /** Inclusive MIDI note range when midiNoteMode === 'range' */
+  midiNoteMin: number;
+  midiNoteMax: number;
+  /** Inclusive MIDI velocity filter (1..127) */
+  midiVelocityMin: number;
+  midiVelocityMax: number;
+}
+
+/** Explicit universal trigger wire independent of structural parentId/parentPointIndex. */
+export interface TriggerConnection {
+  id: string;
+  fromLoopId: string;
+  /** Circumference division index for loop sources, or null for Signal-to-Trigger nodes */
+  fromPointIndex: number | null;
+  toLoopId: string;
+}
 
 export interface MasterOutData {
   channelCount: number;
@@ -70,6 +129,8 @@ export interface ProximityBeam {
   proximity: number;
   /** Combined output intensity: source node gain * proximity */
   effectiveGain: number;
+  /** Stereo/mono spatial channel routing metadata */
+  stereoRouting?: StereoRoutingInfo;
 }
 
 /**
@@ -197,7 +258,11 @@ export interface SceneSnapshot {
   createdAt: number;
   crossfader: number; // 0 = A, 0.5 = center, 1 = B
   nodes: SceneNodeState[];
+  color?: string;
+  states?: Record<string, { muteSound?: boolean; muted?: boolean; solo?: boolean; volume?: number; activePoints?: boolean[] }>;
 }
+
+export type PerformanceScene = SceneSnapshot;
 
 export type MidiMappingTarget =
   | { type: 'transportPlayStop' }
@@ -277,6 +342,10 @@ export interface LoopNode {
   hardwareInput?: HardwareInputData;
   /** Unique properties for FX non-loop nodes */
   fx?: FxNodeData;
+  /** Spatial I/O channel layout ('mono' = 2 zones, 'stereo' = 4 quadrants) */
+  ioChannels?: NodeIoChannels;
+  /** Unique properties for Signal-to-Trigger non-loop nodes */
+  signalToTrigger?: SignalToTriggerData;
 }
 
 export interface StudioCanvas {
@@ -290,6 +359,8 @@ export interface StudioCanvas {
   loops: LoopNode[];
   /** Legacy wire connections (superseded by spatial proximity beams) */
   dataConnections: DataConnection[];
+  /** Universal trigger connections persisted independently of parentId/parentPointIndex */
+  triggerConnections?: TriggerConnection[];
   /** Optional DAW performance settings (backward-compatible with older YAML) */
   timeSignature?: TimeSignature;
   swing?: number; // 0..0.75
@@ -372,6 +443,8 @@ export interface LoopRuntimeState {
   outgoingPulse: number;
   /** Live audio level [0, 1] for metering on FX / Master Out / Audio Input nodes */
   meterLevel?: number;
+  /** Live sidechain detector level in dBFS for Signal-to-Trigger nodes */
+  detectorDb?: number;
 }
 
 export interface PointHandleHit {
@@ -395,12 +468,15 @@ export interface DataHandleHit {
 
 export interface DragSpawnState {
   parentId: string;
-  pointIndex: number;
+  /** Circumference division index for loop trigger points, or null for Signal-to-Trigger handle */
+  pointIndex: number | null;
   startScreenX: number;
   startScreenY: number;
   currentScreenX: number;
   currentScreenY: number;
   movedEnough: boolean;
+  /** Existing loop currently hovered as a direct trigger-wire target */
+  hoverTargetLoopId?: string | null;
 }
 
 export interface DataCableDragState {

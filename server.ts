@@ -207,9 +207,11 @@ async function startServer() {
     }
   });
 
-  app.delete('/api/workspace/canvases/:folderName/assets/:category/:fileName', async (req: Request, res: Response) => {
+  app.delete('/api/workspace/canvases/:folderName/assets/:category/*filePath', async (req: Request, res: Response) => {
     try {
-      await cache.deleteAsset(req.params.folderName, req.params.category, req.params.fileName);
+      const rawParam = req.params.filePath as string | string[];
+      const relFile = Array.isArray(rawParam) ? rawParam.join('/') : String(rawParam ?? '');
+      await cache.deleteAsset(req.params.folderName, req.params.category, relFile);
       res.json({ ok: true });
     } catch (err) {
       const status = (err as { statusCode?: number }).statusCode || 500;
@@ -242,12 +244,14 @@ async function startServer() {
     }
   });
 
-  app.get('/api/workspace/canvases/:folderName/assets/:category/:fileName', async (req: Request, res: Response) => {
+  app.get('/api/workspace/canvases/:folderName/assets/:category/*filePath', async (req: Request, res: Response) => {
     if (!ALLOWED_ASSET_CATEGORIES.has(req.params.category)) {
       res.status(400).json({ error: 'Invalid asset category' });
       return;
     }
-    const asset = await cache.getAsset(req.params.folderName, req.params.category, req.params.fileName);
+    const rawParam = req.params.filePath as string | string[];
+    const relFile = Array.isArray(rawParam) ? rawParam.join('/') : String(rawParam ?? '');
+    const asset = await cache.getAsset(req.params.folderName, req.params.category, relFile);
     if (!asset) {
       res.status(404).json({ error: 'Asset not found' });
       return;
@@ -268,7 +272,7 @@ async function startServer() {
   if (process.env.NODE_ENV === 'production') {
     const distDir = path.resolve(process.cwd(), 'dist');
     app.use(express.static(distDir, { maxAge: '1h', etag: true }));
-    app.get('*', (_req, res) => {
+    app.get('/{*splat}', (_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));
     });
   } else {
