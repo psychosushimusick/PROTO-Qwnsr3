@@ -1381,18 +1381,21 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
           }
         }
 
-        // Parent-child trigger tethers (loop hierarchy only)
-        for (const loop of list) {
-          if (isNonLoopKind(loop.kind)) continue;
-          if (!loop.parentId || loop.parentPointIndex === null) continue;
-          const parent = loopMap.get(loop.parentId);
-          if (!parent || isNonLoopKind(parent.kind)) continue;
+        // Universal trigger wires (parent-child legacy + arbitrary triggerConnections + Signal-to-Trigger)
+        const allTriggerWires = mergeTriggerConnections(list, triggerConnectionsRef.current);
+        for (const wire of allTriggerWires) {
+          const parent = loopMap.get(wire.fromLoopId);
+          const loop = loopMap.get(wire.toLoopId);
+          if (!parent || !loop) continue;
 
           const pRadius = parent.radius * cam.zoom;
           const cRadius = loop.radius * cam.zoom;
           if (pRadius < 4 && cRadius < 4) continue;
 
-          const wp = getPointWorldPosition(parent, loop.parentPointIndex);
+          const isS2T = wire.fromPointIndex === null || parent.kind === 'signalToTrigger';
+          const wp = isS2T
+            ? { x: parent.x, y: parent.y + parent.radius }
+            : getPointWorldPosition(parent, wire.fromPointIndex!);
           const pScreen = worldToScreen(wp.x, wp.y, cam, width, height);
           const cScreen = worldToScreen(loop.x, loop.y, cam, width, height);
 
@@ -1402,23 +1405,25 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
           const maxY = Math.max(pScreen.y, cScreen.y);
           if (maxX < -100 || minX > width + 100 || maxY < -100 || minY > height + 100) continue;
 
-          const angle = getPointAngle(loop.parentPointIndex, parent.numPoints);
+          const angle = isS2T ? Math.PI / 2 : getPointAngle(wire.fromPointIndex!, parent.numPoints);
           const [c1x, c1y, c2x, c2y] = getBezierControlPoints(pScreen.x, pScreen.y, cScreen.x, cScreen.y, angle);
 
           const parentRt = transportEngine.getRuntime(parent.id);
-          const isAwaited = parentRt.isWaiting && parentRt.waitingForChildIds.includes(loop.id);
+          const isAwaited = !isS2T && parentRt.isWaiting && parentRt.waitingForChildIds.includes(loop.id);
           const isHighlighted = isAwaited || selIds.includes(loop.id) || selIds.includes(parent.id);
           const rt = transportEngine.getRuntime(loop.id);
 
-          const tetherColor = getNodeVisualColor(parent.mode, parent.kind);
+          const tetherColor = isS2T ? '#f97316' : getNodeVisualColor(parent.mode, parent.kind);
           ctx.save();
           ctx.beginPath();
           ctx.moveTo(pScreen.x, pScreen.y);
           ctx.bezierCurveTo(c1x, c1y, c2x, c2y, cScreen.x, cScreen.y);
           ctx.strokeStyle = isAwaited ? WAITING_COLOR : tetherColor;
-          ctx.globalAlpha = Math.min(0.95, (isAwaited ? 0.88 : isHighlighted ? 0.48 : 0.28) + rt.ringPulse * 0.4);
-          ctx.lineWidth = isAwaited ? 2.4 : isHighlighted ? 1.8 : 1.3;
-          if (parent.mode === 'waiting') {
+          ctx.globalAlpha = Math.min(0.95, (isAwaited ? 0.88 : isHighlighted ? 0.62 : 0.36) + rt.ringPulse * 0.4);
+          ctx.lineWidth = isAwaited ? 2.4 : isS2T ? 2.0 : isHighlighted ? 1.8 : 1.3;
+          if (isS2T) {
+            ctx.setLineDash([7, 4]);
+          } else if (parent.mode === 'waiting') {
             ctx.setLineDash([6, 4]);
           }
           ctx.stroke();
@@ -1568,10 +1573,13 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
           const parent = loopMap.get(pulse.fromLoopId);
           const child = loopMap.get(pulse.toLoopId);
           if (!parent || !child) continue;
-          const wp = getPointWorldPosition(parent, pulse.fromPointIndex);
+          const isS2T = pulse.fromPointIndex < 0 || parent.kind === 'signalToTrigger';
+          const wp = isS2T
+            ? { x: parent.x, y: parent.y + parent.radius }
+            : getPointWorldPosition(parent, pulse.fromPointIndex);
           const pScreen = worldToScreen(wp.x, wp.y, cam, width, height);
           const cScreen = worldToScreen(child.x, child.y, cam, width, height);
-          const angle = getPointAngle(pulse.fromPointIndex, parent.numPoints);
+          const angle = isS2T ? Math.PI / 2 : getPointAngle(pulse.fromPointIndex, parent.numPoints);
           const [c1x, c1y, c2x, c2y] = getBezierControlPoints(pScreen.x, pScreen.y, cScreen.x, cScreen.y, angle);
           const pt = sampleCubicBezier(pulse.progress, pScreen.x, pScreen.y, c1x, c1y, c2x, c2y, cScreen.x, cScreen.y);
           const pulseColor = getNodeVisualColor(parent.mode, parent.kind);
