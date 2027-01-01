@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Upload,
   Save,
@@ -19,7 +19,7 @@ import { uploadCanvasAssetBytes } from '../utils/workspaceApi';
 import { transportEngine } from '../engine/transportEngine';
 import { synthEngine } from '../audio/synthEngine';
 import { beatsToSeconds } from '../utils/loopMath';
-import { useHoverLabel } from './HoverLabelContext';
+import { useHoverLabelActions } from './HoverLabelContext';
 
 interface MidiLoopEditorProps {
   folderName: string;
@@ -31,14 +31,16 @@ interface MidiLoopEditorProps {
 const WAVE_OPTIONS: MidiWaveType[] = ['sine', 'triangle', 'sawtooth', 'square'];
 const GRID_STEPS = 16;
 const VISIBLE_ROWS = 12;
+const STEP_INDICES = Array.from({ length: GRID_STEPS }, (_, i) => i);
+const SHARP_MASK = 0x54a;
 
-export const MidiLoopEditor: React.FC<MidiLoopEditorProps> = ({
+export const MidiLoopEditor: React.FC<MidiLoopEditorProps> = React.memo(({
   folderName,
   loop,
   bpm,
   onUpdateLoop,
 }) => {
-  const { bindHover } = useHoverLabel();
+  const { bindHover } = useHoverLabelActions();
   const fileInputRef = useRef<HTMLInputElement>(null);
   const playheadRef = useRef<HTMLDivElement>(null);
 
@@ -386,4 +388,5 @@ export const MidiLoopEditor: React.FC<MidiLoopEditorProps> = ({
       )}
     </div>
   );
-};
+});
+MidiLoopEditor.displayName = 'MidiLoopEditor';
