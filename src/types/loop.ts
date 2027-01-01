@@ -129,6 +129,8 @@ export interface ProximityBeam {
   proximity: number;
   /** Combined output intensity: source node gain * proximity */
   effectiveGain: number;
+  /** Stereo/mono spatial channel routing metadata */
+  stereoRouting?: StereoRoutingInfo;
 }
 
 /**
@@ -256,7 +258,11 @@ export interface SceneSnapshot {
   createdAt: number;
   crossfader: number; // 0 = A, 0.5 = center, 1 = B
   nodes: SceneNodeState[];
+  color?: string;
+  states?: Record<string, { muteSound?: boolean; muted?: boolean; solo?: boolean; volume?: number; activePoints?: boolean[] }>;
 }
+
+export type PerformanceScene = SceneSnapshot;
 
 export type MidiMappingTarget =
   | { type: 'transportPlayStop' }
@@ -336,6 +342,10 @@ export interface LoopNode {
   hardwareInput?: HardwareInputData;
   /** Unique properties for FX non-loop nodes */
   fx?: FxNodeData;
+  /** Spatial I/O channel layout ('mono' = 2 zones, 'stereo' = 4 quadrants) */
+  ioChannels?: NodeIoChannels;
+  /** Unique properties for Signal-to-Trigger non-loop nodes */
+  signalToTrigger?: SignalToTriggerData;
 }
 
 export interface StudioCanvas {
@@ -349,6 +359,8 @@ export interface StudioCanvas {
   loops: LoopNode[];
   /** Legacy wire connections (superseded by spatial proximity beams) */
   dataConnections: DataConnection[];
+  /** Universal trigger connections persisted independently of parentId/parentPointIndex */
+  triggerConnections?: TriggerConnection[];
   /** Optional DAW performance settings (backward-compatible with older YAML) */
   timeSignature?: TimeSignature;
   swing?: number; // 0..0.75
@@ -431,6 +443,8 @@ export interface LoopRuntimeState {
   outgoingPulse: number;
   /** Live audio level [0, 1] for metering on FX / Master Out / Audio Input nodes */
   meterLevel?: number;
+  /** Live sidechain detector level in dBFS for Signal-to-Trigger nodes */
+  detectorDb?: number;
 }
 
 export interface PointHandleHit {
@@ -454,12 +468,15 @@ export interface DataHandleHit {
 
 export interface DragSpawnState {
   parentId: string;
-  pointIndex: number;
+  /** Circumference division index for loop trigger points, or null for Signal-to-Trigger handle */
+  pointIndex: number | null;
   startScreenX: number;
   startScreenY: number;
   currentScreenX: number;
   currentScreenY: number;
   movedEnough: boolean;
+  /** Existing loop currently hovered as a direct trigger-wire target */
+  hoverTargetLoopId?: string | null;
 }
 
 export interface DataCableDragState {
