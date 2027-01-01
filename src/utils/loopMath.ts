@@ -1,4 +1,5 @@
 import { createDefaultSignalToTriggerData, normalizeSignalToTriggerData } from '../engine/signalToTrigger';
+import { createDefaultButtonData } from '../engine/buttonNode';
 import type {
   AudioLoopData,
   CameraState,
@@ -20,7 +21,9 @@ import {
   AUDIO_IN_COLOR,
   FX_AUDIO_COLOR,
   FX_MIDI_COLOR,
+  BUTTON_NODE_COLOR,
   SIGNAL_TO_TRIGGER_COLOR,
+  isTriggerEmitterNonLoop,
   MASTER_OUT_COLOR,
   MASTER_OUT_DEFAULT_RADIUS,
   MIDI_IN_COLOR,
@@ -113,7 +116,8 @@ export function normalizeLoopKind(raw: unknown): LoopKind {
     raw === 'audioInput' ||
     raw === 'midiInput' ||
     raw === 'fx' ||
-    raw === 'signalToTrigger'
+    raw === 'signalToTrigger' ||
+    raw === 'button'
   ) {
     return raw;
   }
@@ -130,6 +134,7 @@ export function getNodeVisualColor(mode: LoopMode, kind: LoopKind = 'empty', fxS
   if (kind === 'midiInput') return MIDI_IN_COLOR;
   if (kind === 'fx') return fxSignalType === 'midi' ? FX_MIDI_COLOR : FX_AUDIO_COLOR;
   if (kind === 'signalToTrigger') return SIGNAL_TO_TRIGGER_COLOR;
+  if (kind === 'button') return BUTTON_NODE_COLOR;
   if (kind === 'audio') return AUDIO_COLOR;
   if (kind === 'midi') return MIDI_COLOR;
   if (kind === 'curve') return CURVE_COLOR;
@@ -147,6 +152,7 @@ export function getNodeKindLabel(kind: LoopKind, mode: LoopMode, node?: Pick<Loo
   if (kind === 'midiInput') return 'midi in';
   if (kind === 'fx') return node?.fx ? getFxLabel(node.fx.fxType).toLowerCase() : 'fx';
   if (kind === 'signalToTrigger') return 'signal to trigger';
+  if (kind === 'button') return 'trigger button';
   if (kind === 'audio') return mode === 'waiting' ? 'audio · waiting' : 'audio';
   if (kind === 'midi') return mode === 'waiting' ? 'midi · waiting' : 'midi';
   if (kind === 'curve') return mode === 'waiting' ? 'curve · waiting' : 'curve';
@@ -186,18 +192,10 @@ export function mergeTriggerConnections(
       const src = byId.get(conn.fromLoopId);
       const dst = byId.get(conn.toLoopId);
       if (!src || !dst) continue;
-      // Trigger targets must be loop nodes (not non-loop hardware/FX/signalToTrigger)
-      if (
-        dst.kind === 'masterOut' ||
-        dst.kind === 'audioInput' ||
-        dst.kind === 'midiInput' ||
-        dst.kind === 'fx' ||
-        dst.kind === 'signalToTrigger'
-      ) {
-        continue;
-      }
-      const pt = src.kind === 'signalToTrigger' ? null : conn.fromPointIndex;
-      if (src.kind !== 'signalToTrigger') {
+      // Both loop nodes and non-loop nodes (via their central round trigger-receiving handle) can receive triggers.
+      const isTriggerEmitter = isTriggerEmitterNonLoop(src.kind);
+      const pt = isTriggerEmitter ? null : conn.fromPointIndex;
+      if (!isTriggerEmitter) {
         if (typeof pt !== 'number' || !Number.isInteger(pt) || pt < 0 || pt >= src.numPoints) continue;
       }
       const key = `${conn.fromLoopId}:${pt ?? 'sig'}->${conn.toLoopId}`;
@@ -829,7 +827,7 @@ export function normalizeLoopNode(loop: Partial<LoopNode>, index = 0): LoopNode 
   const defaultR =
     kind === 'masterOut'
       ? MASTER_OUT_DEFAULT_RADIUS
-      : kind === 'audioInput' || kind === 'midiInput' || kind === 'fx' || kind === 'signalToTrigger'
+      : kind === 'audioInput' || kind === 'midiInput' || kind === 'fx' || kind === 'signalToTrigger' || kind === 'button'
         ? NON_LOOP_DEFAULT_RADIUS
         : ROOT_RADIUS;
   const radius =
@@ -930,6 +928,8 @@ function getKindLabelPrefix(kind: LoopKind, fxType?: FxType): string {
       return fxType ? getFxLabel(fxType) : 'FX';
     case 'signalToTrigger':
       return 'Signal to Trigger';
+    case 'button':
+      return 'Button';
     case 'empty':
     default:
       return 'Loop';
@@ -973,6 +973,7 @@ export function createNonLoopNode(
   const radius = kind === 'masterOut' ? MASTER_OUT_DEFAULT_RADIUS : NON_LOOP_DEFAULT_RADIUS;
   const fx = kind === 'fx' ? createDefaultFxData(options?.fxType ?? 'reverb') : undefined;
   const signalToTrigger = kind === 'signalToTrigger' ? createDefaultSignalToTriggerData() : undefined;
+  const button = kind === 'button' ? createDefaultButtonData() : undefined;
   const masterOut = kind === 'masterOut' ? createDefaultMasterOutData(options?.channelCount ?? 2) : undefined;
   const hardwareInput =
     kind === 'audioInput' || kind === 'midiInput'
@@ -1015,6 +1016,8 @@ export function createNonLoopNode(
     ...(hardwareInput ? { hardwareInput } : {}),
     ...(fx ? { fx } : {}),
     ...(signalToTrigger ? { signalToTrigger } : {}),
+    ...(button ? { button } : {}),
+    enabled: true,
   };
 }
 
