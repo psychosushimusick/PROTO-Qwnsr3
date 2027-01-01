@@ -621,6 +621,29 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
   }, []);
 
   /**
+   * Hit-testing for the dedicated bottom trigger handle on Signal-to-Trigger nodes.
+   */
+  const hitTestSignalToTriggerHandle = useCallback((sx: number, sy: number): { loopId: string; screenX: number; screenY: number } | null => {
+    const cam = cameraRef.current;
+    const { width, height } = sizeRef.current;
+    const list = loopsRef.current;
+    const hitRadius = 22;
+    let best: { loopId: string; screenX: number; screenY: number; dist: number } | null = null;
+    for (let idx = list.length - 1; idx >= 0; idx--) {
+      const node = list[idx];
+      if (node.kind !== 'signalToTrigger') continue;
+      const sR = node.radius * cam.zoom;
+      if (sR < 10) continue;
+      const handleScreen = worldToScreen(node.x, node.y + node.radius, cam, width, height);
+      const dist = Math.hypot(sx - handleScreen.x, sy - handleScreen.y);
+      if (dist <= hitRadius && (!best || dist < best.dist)) {
+        best = { loopId: node.id, screenX: handleScreen.x, screenY: handleScreen.y, dist };
+      }
+    }
+    return best ? { loopId: best.loopId, screenX: best.screenX, screenY: best.screenY } : null;
+  }, []);
+
+  /**
    * Hit-testing for the SE resize grip on ANY node (loop or non-loop).
    * Dragging this grip resizes the node and directly adjusts its outgoing signal gain.
    */
@@ -710,6 +733,57 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
 
     if (e.button === 2) return;
 
+    // Dedicated touch gesture arbitration (mouse controls remain 100% unchanged)
+    if (e.pointerType === 'touch') {
+      const s2tHandleTouch = hitTestSignalToTriggerHandle(x, y);
+      const ptHandleTouch = s2tHandleTouch ? null : hitTestPointHandle(x, y);
+      const startedOnEmpty = !s2tHandleTouch && !ptHandleTouch;
+      const action = onTouchPointerDown(touchGestureRef.current, e.pointerId, x, y, performance.now(), startedOnEmpty);
+      if (action.type === 'box-cancel' || touchGestureRef.current.mode === 'two-finger-nav') {
+        dragSpawnRef.current = null;
+        panDragRef.current = null;
+        moveLoopRef.current = null;
+        setSelectionBoxState(null);
+        return;
+      }
+      if (s2tHandleTouch) {
+        e.preventDefault();
+        if (!selectedIdsRef.current.includes(s2tHandleTouch.loopId)) {
+          onSelectRef.current([s2tHandleTouch.loopId]);
+        }
+        dragSpawnRef.current = {
+          parentId: s2tHandleTouch.loopId,
+          pointIndex: null,
+          startScreenX: s2tHandleTouch.screenX,
+          startScreenY: s2tHandleTouch.screenY,
+          currentScreenX: x,
+          currentScreenY: y,
+          movedEnough: false,
+        };
+        return;
+      }
+      if (ptHandleTouch) {
+        e.preventDefault();
+        if (!selectedIdsRef.current.includes(ptHandleTouch.loopId)) {
+          onSelectRef.current([ptHandleTouch.loopId]);
+        }
+        dragSpawnRef.current = {
+          parentId: ptHandleTouch.loopId,
+          pointIndex: ptHandleTouch.pointIndex,
+          startScreenX: ptHandleTouch.screenX,
+          startScreenY: ptHandleTouch.screenY,
+          currentScreenX: x,
+          currentScreenY: y,
+          movedEnough: false,
+        };
+        return;
+      }
+      if (action.type === 'box-start') {
+        setSelectionBoxState({ startX: action.x, startY: action.y, currentX: action.x, currentY: action.y });
+      }
+      return;
+    }
+
     if (activePointersRef.current.size === 2) {
       const pts = [...activePointersRef.current.values()];
       pinchRef.current = {
@@ -740,6 +814,26 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
         startDist,
       };
       setCursorStyle('nwse-resize');
+      return;
+    }
+
+    // 1b. Signal-to-Trigger dedicated bottom trigger handle -> drag to spawn or wire
+    const s2tHandle = hitTestSignalToTriggerHandle(x, y);
+    if (s2tHandle) {
+      e.preventDefault();
+      if (!selectedIdsRef.current.includes(s2tHandle.loopId)) {
+        onSelectRef.current([s2tHandle.loopId]);
+      }
+      dragSpawnRef.current = {
+        parentId: s2tHandle.loopId,
+        pointIndex: null,
+        startScreenX: s2tHandle.screenX,
+        startScreenY: s2tHandle.screenY,
+        currentScreenX: x,
+        currentScreenY: y,
+        movedEnough: false,
+      };
+      setCursorStyle('crosshair');
       return;
     }
 
