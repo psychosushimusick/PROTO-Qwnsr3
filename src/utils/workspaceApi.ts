@@ -99,10 +99,11 @@ export async function deleteWorkspaceCanvas(folderName: string): Promise<void> {
 
 export function getCanvasAssetUrl(folderName: string, assetPath: string): string {
   const parts = assetPath.split('/').filter(Boolean);
-  // Expect ['assets', category, fileName]
+  // Expect ['assets', category, ...nestedSegments, fileName]
   const category = parts[1] ?? 'audio';
-  const fileName = parts[2] ?? parts[parts.length - 1] ?? '';
-  return `/api/workspace/canvases/${encodeURIComponent(folderName)}/assets/${encodeURIComponent(category)}/${encodeURIComponent(fileName)}`;
+  const relSegments = parts.length > 2 ? parts.slice(2) : [parts[parts.length - 1] ?? ''];
+  const encodedRelPath = relSegments.map((seg) => encodeURIComponent(seg)).join('/');
+  return `/api/workspace/canvases/${encodeURIComponent(folderName)}/assets/${encodeURIComponent(category)}/${encodedRelPath}`;
 }
 
 export async function uploadCanvasAssetBytes(
@@ -138,8 +139,9 @@ export async function deleteCanvasAsset(
   category: 'audio' | 'midi' | 'curves' | 'recordings',
   fileName: string,
 ): Promise<void> {
+  const encodedRel = fileName.split('/').filter(Boolean).map((s) => encodeURIComponent(s)).join('/');
   const res = await fetch(
-    `/api/workspace/canvases/${encodeURIComponent(folderName)}/assets/${encodeURIComponent(category)}/${encodeURIComponent(fileName)}`,
+    `/api/workspace/canvases/${encodeURIComponent(folderName)}/assets/${encodeURIComponent(category)}/${encodedRel}`,
     { method: 'DELETE' },
   );
   if (!res.ok) throw new Error('Failed to delete library file');
