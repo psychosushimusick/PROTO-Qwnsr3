@@ -153,5 +153,125 @@ export const AssetLibraryModal: React.FC<AssetLibraryModalProps> = ({
     }
   };
 
-  return null;
+  return (
+    <div
+      data-testid="asset-library-modal"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <div className="w-full max-w-2xl max-h-[82vh] flex flex-col rounded-2xl border border-white/15 bg-zinc-950/95 shadow-2xl overflow-hidden text-zinc-100">
+        {/* Header */}
+        <div className="flex items-center justify-between px-5 py-4 border-b border-white/10 bg-zinc-900/70">
+          <div className="flex items-center gap-3 min-w-0">
+            <div
+              className="w-9 h-9 rounded-xl flex items-center justify-center shrink-0"
+              style={{ backgroundColor: `${accentColor}20`, color: accentColor }}
+            >
+              <KindIcon className="w-5 h-5" />
+            </div>
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <h2 className="text-sm font-semibold tracking-tight text-white">
+                  Browse Asset Library
+                </h2>
+                <span
+                  data-testid="asset-library-filter-badge"
+                  className="px-2 py-0.5 rounded-full text-[10px] font-semibold uppercase tracking-wider"
+                  style={{ backgroundColor: `${accentColor}25`, color: accentColor }}
+                >
+                  {kindLabel}
+                </span>
+              </div>
+              <p className="text-xs text-zinc-400 truncate">
+                Loading into <span className="text-zinc-200 font-medium">{targetLoopName}</span> · Canvas:{' '}
+                <span className="font-mono text-zinc-300">{folderName}</span>
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            {onImportFromDisk && (
+              <button
+                type="button"
+                data-testid="asset-library-import-disk-btn"
+                onClick={() => {
+                  onClose();
+                  onImportFromDisk();
+                }}
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-white/10 hover:bg-white/15 text-zinc-100 transition-colors"
+              >
+                <Upload className="w-3.5 h-3.5" />
+                Import File…
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => void loadLibrary()}
+              title="Refresh library"
+              className="p-1.5 rounded-lg text-zinc-400 hover:text-white hover:bg-white/10 transition-colors"
+            >
+              <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
+            </button>
+            <button
+              type="button"
+              data-testid="asset-library-close-btn"
+              onClick={onClose}
+              title="Close"
+              className="p-1.5 rounded-lg text-zinc-400 hover:text-white hover:bg-white/10 transition-colors"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+
+        {/* Search + Breadcrumbs */}
+        <div className="px-5 py-3 border-b border-white/10 bg-zinc-900/40 space-y-2.5">
+          <div className="relative">
+            <Search className="w-4 h-4 text-zinc-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="text"
+              data-testid="asset-library-search-input"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder={`Search ${kindLabel.toLowerCase()} in ${folderName}…`}
+              className="w-full pl-9 pr-3 py-2 rounded-lg bg-zinc-950 border border-white/10 text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-white/30"
+            />
+          </div>
+
+          <div
+            data-testid="asset-library-breadcrumbs"
+            className="flex items-center flex-wrap gap-1 text-xs text-zinc-400"
+          >
+            <button
+              type="button"
+              onClick={() => setCurrentFolder('')}
+              className={`px-2 py-0.5 rounded hover:bg-white/10 transition-colors ${
+                !currentFolder ? 'text-white font-medium bg-white/10' : 'text-zinc-400'
+              }`}
+            >
+              assets
+            </button>
+            {breadcrumbs.map((crumb) => (
+              <React.Fragment key={crumb.path}>
+                <ChevronRight className="w-3.5 h-3.5 text-zinc-600" />
+                <button
+                  type="button"
+                  onClick={() => setCurrentFolder(crumb.path)}
+                  className={`px-2 py-0.5 rounded hover:bg-white/10 transition-colors ${
+                    currentFolder === crumb.path ? 'text-white font-medium bg-white/10' : 'text-zinc-400'
+                  }`}
+                >
+                  {crumb.label}
+                </button>
+              </React.Fragment>
+            ))}
+          </div>
+        </div>
+
+        {/* BODY_PLACEHOLDER */}
+      </div>
+    </div>
+  );
 };
