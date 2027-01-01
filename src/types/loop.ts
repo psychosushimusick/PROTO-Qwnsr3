@@ -6,7 +6,7 @@
 export type NodeCategory = 'loop' | 'non-loop';
 
 export type LoopOnlyKind = 'empty' | 'trigger' | 'audio' | 'midi' | 'curve';
-export type NonLoopKind = 'masterOut' | 'audioInput' | 'midiInput' | 'fx' | 'signalToTrigger';
+export type NonLoopKind = 'masterOut' | 'audioInput' | 'midiInput' | 'fx' | 'signalToTrigger' | 'button';
 
 /**
  * Node content kind:
@@ -79,6 +79,17 @@ export interface SignalToTriggerData {
   /** Inclusive MIDI velocity filter (1..127) */
   midiVelocityMin: number;
   midiVelocityMax: number;
+}
+
+export interface ButtonNodeData {
+  /** Linked MIDI input device ID, or null/'any' for any MIDI input device */
+  midiDeviceId: string | null;
+  /** Optional display name of the linked MIDI device */
+  midiDeviceName?: string | null;
+  /** Linked MIDI note number (0..127, e.g. 60 = C4) */
+  midiNote: number;
+  /** Optional MIDI channel filter (0 = Any/Omni, 1..16 = specific channel) */
+  midiChannel: number;
 }
 
 /** Explicit universal trigger wire independent of structural parentId/parentPointIndex. */
@@ -346,6 +357,10 @@ export interface LoopNode {
   ioChannels?: NodeIoChannels;
   /** Unique properties for Signal-to-Trigger non-loop nodes */
   signalToTrigger?: SignalToTriggerData;
+  /** Unique properties for MIDI-linked Trigger Button non-loop nodes */
+  button?: ButtonNodeData;
+  /** Whether a non-loop node is enabled (defaults to true; toggled by incoming triggers on its central handle) */
+  enabled?: boolean;
 }
 
 export interface StudioCanvas {
