@@ -1,5 +1,7 @@
 import type { AudioLoopData, FxNodeData, LoopNode, MidiWaveType, ProximityBeam, TimeSignature } from '../types/loop';
 import { getBeatsPerBar, getEffectiveNodeGain, isNodeEffectivelyMuted } from '../utils/dawMath';
+import { canConnectSignalNodes, computeChannelMatrixGains } from '../utils/proximityMath';
+import { getEqBandFilterSpec, normalizeSignalToTriggerData } from '../engine/signalToTrigger';
 import { getEffectiveDurationSeconds } from '../utils/loopMath';
 import { midiPitchToFrequency } from '../utils/midiCodec';
 import {
@@ -148,6 +150,28 @@ function makeDistortionCurve(drive01: number): Float32Array<ArrayBuffer> {
   return curve;
 }
 
+interface SignalToTriggerAudioBus {
+  inputSum: GainNode;
+  passThroughGain: GainNode;
+  eqFilter: BiquadFilterNode;
+  analyser: AnalyserNode;
+  lastBand: string;
+  lastFreq: number;
+  lastQ: number;
+}
+
+interface StereoBeamEdge {
+  splitter: ChannelSplitterNode;
+  g11: GainNode;
+  g12: GainNode;
+  g21: GainNode;
+  g22: GainNode;
+  merger: ChannelMergerNode;
+  fromId: string;
+  toId: string;
+  lastMatrix: [number, number, number, number];
+}
+
 class SynthEngine {
   private ctx: AudioContext | null = null;
   private masterGain: GainNode | null = null;
@@ -163,7 +187,10 @@ class SynthEngine {
   private sourceBusGains = new Map<string, number>();
   private fxBuses = new Map<string, FxBusNodes>();
   private masterBuses = new Map<string, MasterBusNodes>();
-  private beamGains = new Map<string, { gain: GainNode; fromId: string; toId: string; lastValue: number }>();
+  private s2tBuses = new Map<string, SignalToTriggerAudioBus>();
+  private s2tTimeDomainScratch = new Float32Array(512);
+  private scratchValidS2tIds = new Set<string>();
+  private beamGains = new Map<string, StereoBeamEdge>();
   private hasMasterOutNodes = false;
 
   // Reusable scratch collections for zero-GC syncProximityGraph calls
@@ -486,6 +513,59 @@ class SynthEngine {
    * Synchronizes the live Web Audio graph with the current spatial proximity beams.
    * Multiple audio loops beaming into a single FX node literally sum into that FX's inputSum node.
    */
+  private getOrCreateSignalToTriggerBus(node: LoopNode): SignalToTriggerAudioBus | null {
+    if (!this.ctx) return null;
+    const cfg = normalizeSignalToTriggerData(node.signalToTrigger);
+    const spec = getEqBandFilterSpec(cfg);
+    let bus = this.s2tBuses.get(node.id);
+    if (!bus) {
+      const inputSum = this.ctx.createGain();
+      inputSum.gain.value = 1;
+      const passThroughGain = this.ctx.createGain();
+      passThroughGain.gain.value = 1;
+      const eqFilter = this.ctx.createBiquadFilter();
+      eqFilter.type = spec.type;
+      eqFilter.frequency.value = spec.frequency;
+      eqFilter.Q.value = spec.Q;
+      const analyser = this.ctx.createAnalyser();
+      analyser.fftSize = 512;
+      analyser.smoothingTimeConstant = 0.2;
+      inputSum.connect(passThroughGain);
+      inputSum.connect(eqFilter);
+      eqFilter.connect(analyser);
+      bus = { inputSum, passThroughGain, eqFilter, analyser, lastBand: cfg.eqBand, lastFreq: spec.frequency, lastQ: spec.Q };
+      this.s2tBuses.set(node.id, bus);
+    } else if (
+      bus.lastBand !== cfg.eqBand ||
+      Math.abs(bus.lastFreq - spec.frequency) > 0.5 ||
+      Math.abs(bus.lastQ - spec.Q) > 0.01
+    ) {
+      const now = this.ctx.currentTime;
+      bus.eqFilter.type = spec.type;
+      bus.eqFilter.frequency.setTargetAtTime(spec.frequency, now, 0.015);
+      bus.eqFilter.Q.setTargetAtTime(spec.Q, now, 0.015);
+      bus.lastBand = cfg.eqBand;
+      bus.lastFreq = spec.frequency;
+      bus.lastQ = spec.Q;
+    }
+    return bus;
+  }
+
+  public getSignalToTriggerDb(nodeId: string): number | null {
+    const bus = this.s2tBuses.get(nodeId);
+    if (!bus) return null;
+    bus.analyser.getFloatTimeDomainData(this.s2tTimeDomainScratch);
+    let sumSq = 0;
+    const arr = this.s2tTimeDomainScratch;
+    for (let i = 0; i < arr.length; i++) {
+      const s = arr[i];
+      sumSq += s * s;
+    }
+    const rms = Math.sqrt(sumSq / arr.length);
+    if (rms <= 1e-6) return -100;
+    return Math.max(-100, 20 * Math.log10(rms));
+  }
+
   public syncProximityGraph(loops: LoopNode[], beams: ProximityBeam[], crossfader = 0.5) {
     if (!this.ctx || !this.masterGain) return;
     const now = this.ctx.currentTime;
@@ -503,7 +583,7 @@ class SynthEngine {
     // Update source bus gains for mute/solo/crossfader responsiveness (delta-gated)
     for (let i = 0; i < loops.length; i++) {
       const loop = loops[i];
-      if (loop.kind === 'masterOut' || loop.kind === 'fx') continue;
+      if (loop.kind === 'masterOut' || loop.kind === 'fx' || loop.kind === 'signalToTrigger') continue;
       const bus = this.sourceBuses.get(loop.id);
       if (bus) {
         const eff = isNodeEffectivelyMuted(loop, loops)
@@ -532,8 +612,10 @@ class SynthEngine {
     // Ensure / update Master Out and FX buses
     const validMasterIds = this.scratchValidMasterIds;
     const validFxIds = this.scratchValidFxIds;
+    const validS2tIds = this.scratchValidS2tIds;
     validMasterIds.clear();
     validFxIds.clear();
+    validS2tIds.clear();
     for (let i = 0; i < loops.length; i++) {
       const loop = loops[i];
       if (loop.kind === 'masterOut') {
@@ -542,6 +624,9 @@ class SynthEngine {
       } else if (loop.kind === 'fx' && loop.fx?.signalType === 'audio') {
         validFxIds.add(loop.id);
         this.getOrCreateFxBus(loop);
+      } else if (loop.kind === 'signalToTrigger') {
+        validS2tIds.add(loop.id);
+        this.getOrCreateSignalToTriggerBus(loop);
       }
     }
 
@@ -574,6 +659,19 @@ class SynthEngine {
         this.fxBuses.delete(id);
       }
     }
+    for (const [id, bus] of this.s2tBuses.entries()) {
+      if (!validS2tIds.has(id)) {
+        try {
+          bus.inputSum.disconnect();
+          bus.passThroughGain.disconnect();
+          bus.eqFilter.disconnect();
+          bus.analyser.disconnect();
+        } catch {
+          // Ignore
+        }
+        this.s2tBuses.delete(id);
+      }
+    }
 
     // Reconcile audio beam GainNodes
     const activeBeamIds = this.scratchActiveBeamIds;
@@ -586,31 +684,56 @@ class SynthEngine {
         const dst = nodeMap.get(beam.toId);
         if (!src || !dst) continue;
 
+        if (!canConnectSignalNodes(src, dst).allowed) continue;
+
         const srcNode: AudioNode | null =
           src.kind === 'fx'
             ? this.fxBuses.get(src.id)?.outputGain ?? null
-            : this.getOrCreateSourceBus(src.id);
+            : src.kind === 'signalToTrigger'
+              ? this.s2tBuses.get(src.id)?.passThroughGain ?? null
+              : this.getOrCreateSourceBus(src.id);
         const dstNode: AudioNode | null =
           dst.kind === 'masterOut'
             ? this.masterBuses.get(dst.id)?.inputSum ?? null
             : dst.kind === 'fx'
               ? this.fxBuses.get(dst.id)?.inputSum ?? null
-              : null;
+              : dst.kind === 'signalToTrigger'
+                ? this.s2tBuses.get(dst.id)?.inputSum ?? null
+                : null;
 
         if (!srcNode || !dstNode) continue;
 
+        const matrix = computeChannelMatrixGains(beam.stereoRouting, beam.proximity);
         activeBeamIds.add(beam.id);
         let edge = this.beamGains.get(beam.id);
         if (!edge) {
-          const g = this.ctx.createGain();
-          g.gain.value = beam.proximity;
-          srcNode.connect(g);
-          g.connect(dstNode);
-          edge = { gain: g, fromId: beam.fromId, toId: beam.toId, lastValue: beam.proximity };
+          const splitter = this.ctx.createChannelSplitter(2);
+          const g11 = this.ctx.createGain();
+          const g12 = this.ctx.createGain();
+          const g21 = this.ctx.createGain();
+          const g22 = this.ctx.createGain();
+          const merger = this.ctx.createChannelMerger(2);
+          g11.gain.value = matrix[0];
+          g12.gain.value = matrix[1];
+          g21.gain.value = matrix[2];
+          g22.gain.value = matrix[3];
+          srcNode.connect(splitter);
+          splitter.connect(g11, 0);
+          splitter.connect(g12, 0);
+          splitter.connect(g21, 1);
+          splitter.connect(g22, 1);
+          g11.connect(merger, 0, 0);
+          g12.connect(merger, 0, 1);
+          g21.connect(merger, 0, 0);
+          g22.connect(merger, 0, 1);
+          merger.connect(dstNode);
+          edge = { splitter, g11, g12, g21, g22, merger, fromId: beam.fromId, toId: beam.toId, lastMatrix: [matrix[0], matrix[1], matrix[2], matrix[3]] };
           this.beamGains.set(beam.id, edge);
-        } else if (Math.abs(beam.proximity - edge.lastValue) > PARAM_EPSILON) {
-          edge.gain.gain.setTargetAtTime(beam.proximity, now, 0.025);
-          edge.lastValue = beam.proximity;
+        } else {
+          if (Math.abs(edge.lastMatrix[0] - matrix[0]) > PARAM_EPSILON) { edge.g11.gain.setTargetAtTime(matrix[0], now, 0.025); edge.lastMatrix[0] = matrix[0]; }
+          if (Math.abs(edge.lastMatrix[1] - matrix[1]) > PARAM_EPSILON) { edge.g12.gain.setTargetAtTime(matrix[1], now, 0.025); edge.lastMatrix[1] = matrix[1]; }
+          if (Math.abs(edge.lastMatrix[2] - matrix[2]) > PARAM_EPSILON) { edge.g21.gain.setTargetAtTime(matrix[2], now, 0.025); edge.lastMatrix[2] = matrix[2]; }
+          if (Math.abs(edge.lastMatrix[3] - matrix[3]) > PARAM_EPSILON) { edge.g22.gain.setTargetAtTime(matrix[3], now, 0.025); edge.lastMatrix[3] = matrix[3]; }
         }
       }
     }
@@ -618,7 +741,12 @@ class SynthEngine {
     for (const [id, edge] of this.beamGains.entries()) {
       if (!activeBeamIds.has(id)) {
         try {
-          edge.gain.disconnect();
+          edge.splitter.disconnect();
+          edge.g11.disconnect();
+          edge.g12.disconnect();
+          edge.g21.disconnect();
+          edge.g22.disconnect();
+          edge.merger.disconnect();
         } catch {
           // Ignore
         }
