@@ -70,6 +70,15 @@ input[type='number'] {
   -moz-appearance: textfield;
 }
 
+/* Lossless layout/style containment: keeps 100% identical visuals, blurs,
+ * shadows, and animations while scoping browser reflow/restyle work. */
+header,
+footer,
+aside,
+[role='dialog'] {
+  contain: layout style;
+}
+
 /* =====================================================================
  * Eco / Low-Memory Visual Mode (targets 2 GB RAM & legacy tablets)
  * Preserves identical layout, colors, and UI controls while eliminating
