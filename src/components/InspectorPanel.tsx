@@ -47,6 +47,7 @@ import type {
   NodeIoChannels,
 } from '../types/loop';
 import { normalizeSignalToTriggerData } from '../engine/signalToTrigger';
+import { formatMidiNoteName, normalizeButtonData } from '../engine/buttonNode';
 import { mergeTriggerConnections } from '../utils/loopMath';
 import type { LibraryClipKind } from '../types/hardware';
 import {
@@ -117,6 +118,9 @@ interface InspectorPanelProps {
   onOpenHardwareIo?: () => void;
   triggerConnections?: TriggerConnection[];
   onRemoveTriggerConnection?: (connectionId: string) => void;
+  midiLearnButtonNodeId?: string | null;
+  onToggleButtonMidiLearn?: (loopId: string) => void;
+  onFireButtonTrigger?: (loopId: string) => void;
 }
 
 const FX_TYPES: ReadonlyArray<{ id: FxType; label: string; group: 'audio' | 'midi' }> = [
@@ -173,6 +177,9 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   onOpenHardwareIo,
   triggerConnections = [],
   onRemoveTriggerConnection,
+  midiLearnButtonNodeId = null,
+  onToggleButtonMidiLearn,
+  onFireButtonTrigger,
 }) => {
   const { bindHover } = useHoverLabel();
   const nonLoop = isNonLoopKind(selectedLoop.kind);
@@ -528,6 +535,34 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
 
         {nonLoop ? (
           <>
+            {/* NON-LOOP ENABLE / DISABLE STATE (toggled via central round trigger-receiving handle) */}
+            <div
+              data-testid="inspector-nonloop-enabled"
+              className="p-3.5 border-b border-[#262e24] flex items-center justify-between gap-2"
+            >
+              <div>
+                <span className="block font-mono text-[10px] text-[#c7d3c1] uppercase tracking-wider">
+                  Node State
+                </span>
+                <span className="block font-mono text-[9px] text-[#758270]">
+                  Central round handle receives triggers to toggle
+                </span>
+              </div>
+              <button
+                type="button"
+                data-testid="inspector-nonloop-enabled-toggle"
+                aria-pressed={selectedLoop.enabled !== false}
+                onClick={() => onUpdateLoop(selectedLoop.id, { enabled: selectedLoop.enabled === false })}
+                className={`px-2.5 py-1 rounded-md border font-mono text-[10px] font-semibold cursor-pointer transition-colors ${
+                  selectedLoop.enabled !== false
+                    ? 'bg-[#1e331c] border-[#5f9c4e] text-[#b7ef70]'
+                    : 'bg-[#2a1b1b] border-[#5c3636] text-[#e09d88]'
+                }`}
+              >
+                {selectedLoop.enabled !== false ? 'ENABLED' : 'DISABLED'}
+              </button>
+            </div>
+
             {/* MASTER OUT CONTROLS */}
             {selectedLoop.kind === 'masterOut' && (() => {
               const mo = selectedLoop.masterOut ?? { channelCount: 2, config: 'stereo' as SpeakerConfig, hardwareOutputId: null };
@@ -1146,7 +1181,130 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   </div>
 
                   <p className="font-mono text-[9.5px] text-[#758270]">
-                    Drag the bottom trigger handle onto empty space to spawn a loop, or onto any existing loop to connect.
+                    Drag the bottom trigger handle onto empty space to spawn a loop, or onto any loop or non-loop node to connect.
+                  </p>
+                </div>
+              );
+            })()}
+
+            {selectedLoop.kind === 'button' && (() => {
+              const cfg = normalizeButtonData(selectedLoop.button);
+              const isLearningThis = midiLearnButtonNodeId === selectedLoop.id;
+              const midiInputPorts = hardwareIoEngine.getMidiPorts().filter((p) => p.direction === 'input' || (p.direction as string) === 'in');
+              const updateBtn = (patch: Partial<typeof cfg>) => {
+                onUpdateLoop(selectedLoop.id, {
+                  button: { ...cfg, ...patch },
+                });
+              };
+              return (
+                <div
+                  data-testid="inspector-button-node"
+                  className="p-3.5 border-b border-[#262e24] space-y-3"
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="font-mono text-[10px] text-[#f43f5e] uppercase tracking-wider font-semibold">
+                      MIDI Trigger Button
+                    </span>
+                    <span className="font-mono text-[9.5px] text-[#fda4af] tabular-nums">
+                      {formatMidiNoteName(cfg.midiNote)} (#{cfg.midiNote})
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <button
+                      type="button"
+                      data-testid="button-fire-trigger"
+                      disabled={selectedLoop.enabled === false}
+                      onClick={() => onFireButtonTrigger?.(selectedLoop.id)}
+                      className="py-1.5 px-2 rounded-lg border border-[#f43f5e] bg-[#3b1520] hover:bg-[#4c1b29] disabled:opacity-45 font-mono text-[10px] font-semibold text-[#ffe4e6] cursor-pointer transition-colors"
+                    >
+                      Trigger Now
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="button-midi-learn"
+                      aria-pressed={isLearningThis}
+                      onClick={() => onToggleButtonMidiLearn?.(selectedLoop.id)}
+                      className={`py-1.5 px-2 rounded-lg border font-mono text-[10px] font-semibold cursor-pointer transition-colors ${
+                        isLearningThis
+                          ? 'border-[#facc15] bg-[#3b3010] text-[#fef08a] animate-pulse'
+                          : 'border-[#3a2835] bg-[#1e1820] text-[#d9c8fc] hover:border-[#b08ef7]'
+                      }`}
+                    >
+                      {isLearningThis ? 'Listening…' : 'MIDI Learn'}
+                    </button>
+                  </div>
+
+                  <div className="space-y-2 p-2.5 rounded-lg bg-[#161b15] border border-[#283127]">
+                    <div>
+                      <label className="block font-mono text-[10px] text-[#8d9a87] mb-1">
+                        MIDI Device
+                      </label>
+                      <select
+                        data-testid="button-midi-device-select"
+                        aria-label="Linked MIDI device"
+                        value={cfg.midiDeviceId ?? ''}
+                        onChange={(e) => {
+                          const id = e.target.value || null;
+                          const port = midiInputPorts.find((p) => p.id === id);
+                          updateBtn({
+                            midiDeviceId: id,
+                            midiDeviceName: port?.name ?? null,
+                          });
+                        }}
+                        className="w-full bg-[#121611] border border-[#2f392d] rounded-md px-2 py-1.5 text-[10.5px] font-mono text-[#e2eadb] focus:outline-none focus:border-[#f43f5e] cursor-pointer"
+                      >
+                        <option value="">Any MIDI Device</option>
+                        {cfg.midiDeviceId && !midiInputPorts.some((p) => p.id === cfg.midiDeviceId) && (
+                          <option value={cfg.midiDeviceId}>
+                            {cfg.midiDeviceName || cfg.midiDeviceId} (offline)
+                          </option>
+                        )}
+                        {midiInputPorts.map((port) => (
+                          <option key={port.id} value={port.id}>
+                            {port.name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2 font-mono text-[10px] text-[#8d9a87]">
+                      <label className="flex flex-col gap-1">
+                        <span>MIDI Note ({formatMidiNoteName(cfg.midiNote)})</span>
+                        <input
+                          type="number"
+                          data-testid="button-midi-note-input"
+                          min={0}
+                          max={127}
+                          value={cfg.midiNote}
+                          onChange={(e) =>
+                            updateBtn({ midiNote: Math.max(0, Math.min(127, Number(e.target.value) || 0)) })
+                          }
+                          className="w-full px-2 py-1 rounded bg-[#121611] border border-[#2f392d] text-[#e6ede0] text-right"
+                        />
+                      </label>
+                      <label className="flex flex-col gap-1">
+                        <span>Channel</span>
+                        <select
+                          data-testid="button-midi-channel-select"
+                          aria-label="MIDI channel"
+                          value={cfg.midiChannel}
+                          onChange={(e) => updateBtn({ midiChannel: Math.max(0, Math.min(16, Number(e.target.value) || 0)) })}
+                          className="w-full bg-[#121611] border border-[#2f392d] rounded px-2 py-1 text-[10.5px] font-mono text-[#e2eadb] cursor-pointer"
+                        >
+                          <option value={0}>Any (Omni)</option>
+                          {Array.from({ length: 16 }, (_, idx) => idx + 1).map((ch) => (
+                            <option key={ch} value={ch}>
+                              Ch {ch}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    </div>
+                  </div>
+
+                  <p className="font-mono text-[9.5px] text-[#758270]">
+                    Fires its trigger wire immediately when the linked MIDI note is triggered (or when clicked). Drag the bottom handle to connect to any loop or non-loop node.
                   </p>
                 </div>
               );
@@ -1640,7 +1798,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                         onClick={() => onFocusLoop(w.toLoopId)}
                         className="truncate text-[#d9e5d3] hover:text-[#b7ef70] text-left cursor-pointer"
                       >
-                        {w.fromPointIndex === null ? 'S2T' : `P${w.fromPointIndex + 1}`} → {target?.name ?? w.toLoopId}
+                        {w.fromPointIndex === null ? (selectedLoop.kind === 'button' ? 'BTN' : 'S2T') : `P${w.fromPointIndex + 1}`} → {target?.name ?? w.toLoopId}
                       </button>
                       {onRemoveTriggerConnection && !w.id.startsWith('legacy-') && (
                         <button
