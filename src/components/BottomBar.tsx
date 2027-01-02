@@ -10,6 +10,7 @@ import {
   formatBarBeatSub,
 } from '../utils/dawMath';
 import { useHoverLabelActions, useHoverLabelValue } from './HoverLabelContext';
+import type { ViewportLayoutMode } from '../utils/useViewportLayout';
 
 const HoverLabelReadout: React.FC = React.memo(() => {
   const label = useHoverLabelValue();
@@ -27,7 +28,7 @@ const HoverLabelReadout: React.FC = React.memo(() => {
 
   return (
     <div
-      className="flex items-center justify-center min-w-[140px] max-w-[38vw] px-2 pointer-events-none select-none"
+      className="hidden lg:flex items-center justify-center min-w-[140px] max-w-[38vw] px-2 pointer-events-none select-none"
       aria-live="polite"
     >
       <span
@@ -45,6 +46,7 @@ HoverLabelReadout.displayName = 'HoverLabelReadout';
 
 interface BottomBarProps {
   mode: 'lobby' | 'canvas';
+  layoutMode?: ViewportLayoutMode;
   // Lobby info
   workspaceName?: string;
   canvasCount?: number;
@@ -74,6 +76,7 @@ function formatSavedClock(ts: number): string {
 
 export const BottomBar: React.FC<BottomBarProps> = React.memo(({
   mode,
+  layoutMode = 'desktop',
   workspaceName,
   canvasCount = 0,
   lastSavedAt = null,
@@ -97,6 +100,10 @@ export const BottomBar: React.FC<BottomBarProps> = React.memo(({
   const [bpmDraft, setBpmDraft] = useState<string>(String(bpm));
   const [bpmFocused, setBpmFocused] = useState(false);
   const tapTimesRef = useRef<number[]>([]);
+
+  const isPhoneLandscape = layoutMode === 'phone-landscape';
+  const isPhonePortrait = layoutMode === 'phone-portrait';
+  const transportBtnSize = isPhoneLandscape ? 'w-7 h-7' : 'w-8 h-8';
 
   useEffect(() => {
     if (!bpmFocused) {
@@ -133,10 +140,12 @@ export const BottomBar: React.FC<BottomBarProps> = React.memo(({
   return (
     <footer
       data-testid="bottom-bar"
-      className="relative h-12 shrink-0 border-t border-[#272f26] bg-[#121611] px-4 sm:px-5 grid grid-cols-[1fr_auto_1fr] items-center gap-3 z-40"
+      className={`relative shrink-0 border-t border-[#272f26] bg-[#121611] safe-x safe-bottom flex items-center justify-between lg:grid lg:grid-cols-[1fr_auto_1fr] gap-2 sm:gap-3 z-40 ${
+        isPhoneLandscape ? 'min-h-10 py-1' : 'min-h-12 py-1.5'
+      }`}
     >
       {/* Left zone */}
-      <div className="flex items-center gap-2 min-w-0">
+      <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
         {mode === 'canvas' ? (
           <>
             <div className="flex items-center gap-1 shrink-0">
@@ -147,7 +156,7 @@ export const BottomBar: React.FC<BottomBarProps> = React.memo(({
                 aria-pressed={transportStatus === 'playing'}
                 onClick={onPlay}
                 {...bindHover('Play (Space)')}
-                className={`w-8 h-8 rounded-md border flex items-center justify-center transition-colors cursor-pointer ${
+                className={`${transportBtnSize} rounded-md border flex items-center justify-center transition-colors cursor-pointer ${
                   transportStatus === 'playing'
                     ? 'bg-[#b7ef70] border-[#b7ef70] text-[#141c10]'
                     : 'bg-[#1c231a] border-[#313d2e] text-[#b7ef70] hover:bg-[#263122]'
@@ -163,7 +172,7 @@ export const BottomBar: React.FC<BottomBarProps> = React.memo(({
                 aria-pressed={transportStatus === 'paused'}
                 onClick={onPause}
                 {...bindHover('Pause')}
-                className={`w-8 h-8 rounded-md border flex items-center justify-center transition-colors cursor-pointer ${
+                className={`${transportBtnSize} rounded-md border flex items-center justify-center transition-colors cursor-pointer ${
                   transportStatus === 'paused'
                     ? 'bg-[#f0c96d] border-[#f0c96d] text-[#1a160c]'
                     : 'bg-[#1c231a] border-[#313d2e] text-[#cdd7c6] hover:text-[#f0c96d] hover:border-[#6a5b32]'
@@ -178,7 +187,7 @@ export const BottomBar: React.FC<BottomBarProps> = React.memo(({
                 aria-label="Stop"
                 onClick={onStop}
                 {...bindHover('Stop')}
-                className="w-8 h-8 rounded-md border border-[#313d2e] bg-[#1c231a] text-[#cdd7c6] hover:text-[#f0a594] hover:border-[#5b3d35] flex items-center justify-center transition-colors cursor-pointer"
+                className={`${transportBtnSize} rounded-md border border-[#313d2e] bg-[#1c231a] text-[#cdd7c6] hover:text-[#f0a594] hover:border-[#5b3d35] flex items-center justify-center transition-colors cursor-pointer`}
               >
                 <Square className="w-3 h-3 fill-current" />
               </button>
@@ -197,8 +206,8 @@ export const BottomBar: React.FC<BottomBarProps> = React.memo(({
               <span className="text-[#788573] text-[10px]" data-testid="transport-timesig-readout">
                 {timeSignature}
               </span>
-              <span className="text-[#5d6958]" aria-hidden="true">/</span>
-              <span data-testid="transport-time-readout" className="text-[#95a28f]">
+              <span className="text-[#5d6958] hidden md:inline" aria-hidden="true">/</span>
+              <span data-testid="transport-time-readout" className="text-[#95a28f] hidden md:inline">
                 {formatTimeClock(elapsedSeconds)}
               </span>
             </div>
@@ -218,11 +227,11 @@ export const BottomBar: React.FC<BottomBarProps> = React.memo(({
         )}
       </div>
 
-      {/* Center zone: Isolated fading hover label (never re-renders BottomBar) */}
+      {/* Center zone: Isolated fading hover label (desktop only so phones never get crushed) */}
       <HoverLabelReadout />
 
       {/* Right zone */}
-      <div className="flex items-center justify-end gap-2 min-w-0">
+      <div className="flex items-center justify-end gap-1.5 sm:gap-2 min-w-0">
         {mode === 'canvas' ? (
           <>
             {onToggleMetronome && (
@@ -252,7 +261,7 @@ export const BottomBar: React.FC<BottomBarProps> = React.memo(({
                   }`}
                   aria-hidden="true"
                 />
-                <span>Click</span>
+                <span className={isPhonePortrait ? 'hidden min-[380px]:inline' : 'inline'}>Click</span>
               </button>
             )}
 
@@ -282,6 +291,7 @@ export const BottomBar: React.FC<BottomBarProps> = React.memo(({
                 return (
                   <input
                     type="number"
+                    inputMode="numeric"
                     data-testid="bpm-input"
                     aria-label="Tempo BPM"
                     min={MIN_BPM}
