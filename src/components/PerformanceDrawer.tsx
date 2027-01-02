@@ -133,10 +133,16 @@ export const PerformanceDrawer: React.FC<PerformanceDrawerProps> = React.memo(({
   };
 
   return (
-    <aside
-      data-testid="performance-drawer"
-      className="fixed top-12 left-0 bottom-12 z-40 w-[308px] max-w-[92vw] flex flex-col bg-[#131813]/96 border-r border-[#2a3428] shadow-[12px_0_32px_rgba(0,0,0,0.45)] overflow-y-auto"
-    >
+    <>
+      <div
+        aria-hidden="true"
+        onClick={onClose}
+        className="fixed inset-0 z-30 bg-black/40 lg:hidden"
+      />
+      <aside
+        data-testid="performance-drawer"
+        className="fixed top-[calc(2.75rem+env(safe-area-inset-top))] sm:top-[calc(3.25rem+env(safe-area-inset-top))] left-0 bottom-[calc(2.75rem+env(safe-area-inset-bottom))] sm:bottom-[calc(3rem+env(safe-area-inset-bottom))] z-40 w-[308px] max-w-[90vw] pl-[env(safe-area-inset-left)] flex flex-col bg-[#131813]/96 border-r border-[#2a3428] shadow-[12px_0_32px_rgba(0,0,0,0.45)] overflow-y-auto overscroll-contain-panel"
+      >
       <div className="sticky top-0 z-10 flex items-center justify-between px-3.5 py-2.5 bg-[#131813] border-b border-[#252e23]">
         <div className="flex items-center gap-2">
           <Sliders className="w-3.5 h-3.5 text-[#b7ef70]" />
@@ -525,7 +531,8 @@ export const PerformanceDrawer: React.FC<PerformanceDrawerProps> = React.memo(({
           </button>
         </section>
       </div>
-    </aside>
+      </aside>
+    </>
   );
 });
 PerformanceDrawer.displayName = 'PerformanceDrawer';
