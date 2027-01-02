@@ -425,7 +425,7 @@ export const HardwareIoPanel: React.FC<HardwareIoPanelProps> = React.memo(({ ope
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4"
+      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/55 p-0 sm:p-4"
       role="dialog"
       aria-modal="true"
       aria-label="Hardware Audio and MIDI I/O Settings"
@@ -433,7 +433,7 @@ export const HardwareIoPanel: React.FC<HardwareIoPanelProps> = React.memo(({ ope
       onClick={onClose}
     >
       <div
-        className="w-full max-w-4xl max-h-[84vh] bg-[#181c18] border border-[#323932] rounded-lg flex flex-col overflow-hidden shadow-2xl"
+        className="w-full max-w-4xl max-h-[90dvh] sm:max-h-[84dvh] bg-[#181c18] border border-[#323932] rounded-t-2xl sm:rounded-lg flex flex-col overflow-hidden shadow-2xl overscroll-contain-panel safe-bottom"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header styled after Bitwig Settings window */}
