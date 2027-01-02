@@ -1663,10 +1663,15 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
             continue;
           }
 
-          // --- NON-LOOP NODE RENDERING (Master Out, Audio In, MIDI In, FX) ---
+          // --- NON-LOOP NODE RENDERING (Master Out, Audio In, MIDI In, FX, Signal to Trigger, Button) ---
           if (nonLoop) {
             ctx.save();
-            const meter = Math.max(0, Math.min(1, rt.meterLevel ?? 0));
+            const isEnabled = loop.enabled !== false;
+            const isTriggerHoverTarget = dragSpawnRef.current?.hoverTargetLoopId === loop.id;
+            const meter = isEnabled ? Math.max(0, Math.min(1, rt.meterLevel ?? 0)) : 0;
+            if (!isEnabled) {
+              ctx.globalAlpha = 0.45;
+            }
 
             // Resize bounds hint while actively resizing
             if (isResizingThis) {
@@ -1910,15 +1915,15 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
                 // Real low-resolution live waveform from the hardware input analyser (flat baseline when standby/silent)
                 const busId = loop.hardwareInput?.busId || 'bus-in-stereo-1';
                 const liveBins = isArmed ? hardwareIoEngine.getInputWaveformBins(busId, 16) : [];
-                drawLowResWaveform(ctx, center.x, center.y - sR * 0.06, sR * 1.12, sR * 0.36, liveBins, nodeColor, 16, isArmed ? 0.95 : 0.7);
-              } else {
+                drawLowResWaveform(ctx, center.x, center.y - sR * 0.36, sR * 1.05, sR * 0.28, liveBins, nodeColor, 16, isArmed ? 0.95 : 0.7);
+              } else if (loop.kind === 'midiInput') {
                 // 5-pin DIN MIDI connector arc motif illuminated by real incoming MIDI activity only
                 const activeNotes = rt.activeMidiNotes;
                 ctx.strokeStyle = nodeColor;
                 ctx.lineWidth = Math.max(1.5, sR * 0.032);
                 ctx.globalAlpha = activeNotes.length > 0 ? 1 : 0.78;
                 ctx.beginPath();
-                ctx.arc(center.x, center.y - sR * 0.06, sR * 0.38, 0, TWO_PI);
+                ctx.arc(center.x, center.y - sR * 0.06, sR * 0.56, 0, TWO_PI);
                 ctx.stroke();
                 for (let pi = 0; pi < 5; pi++) {
                   const ang = Math.PI * 0.12 + (pi / 4) * Math.PI * 0.76;
@@ -1927,8 +1932,8 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
                   ctx.globalAlpha = pinActive ? 1 : activeNotes.length > 0 ? 0.45 : 0.65;
                   ctx.beginPath();
                   ctx.arc(
-                    center.x + Math.cos(ang) * sR * 0.21,
-                    center.y - sR * 0.06 + Math.sin(ang) * sR * 0.21,
+                    center.x + Math.cos(ang) * sR * 0.42,
+                    center.y - sR * 0.06 + Math.sin(ang) * sR * 0.42,
                     Math.max(2, sR * (pinActive ? 0.058 : 0.045)),
                     0,
                     TWO_PI,
@@ -1938,31 +1943,34 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
               }
 
               if (sR >= 36) {
-                ctx.globalAlpha = 0.88;
+                ctx.globalAlpha = isEnabled ? 0.88 : 0.55;
+                ctx.fillStyle = nodeColor;
                 ctx.font = `600 ${Math.max(8, Math.min(11, sR * 0.14)).toFixed(1)}px "DM Mono", monospace`;
                 ctx.textAlign = 'center';
                 ctx.textBaseline = 'middle';
                 ctx.fillText(
                   loop.kind === 'signalToTrigger'
                     ? 'SIG → TRG'
-                    : loop.kind === 'audioInput'
-                      ? 'AUDIO IN'
-                      : 'MIDI IN',
+                    : loop.kind === 'button'
+                      ? 'MIDI BTN'
+                      : loop.kind === 'audioInput'
+                        ? 'AUDIO IN'
+                        : 'MIDI IN',
                   center.x,
-                  center.y + sR * 0.5,
+                  center.y + sR * 0.56,
                 );
               }
               if (loop.kind === 'signalToTrigger' && sR >= 14) {
                 const cfg = normalizeSignalToTriggerData(loop.signalToTrigger);
                 if (sR >= 34) {
-                  ctx.globalAlpha = 0.82;
+                  ctx.globalAlpha = isEnabled ? 0.86 : 0.48;
                   ctx.font = `500 ${Math.max(8, Math.min(10, sR * 0.13)).toFixed(1)}px "DM Mono", monospace`;
                   ctx.fillStyle = '#fdba74';
-                  ctx.fillText(`${cfg.thresholdDb} dB · ${cfg.eqBand.toUpperCase()}`, center.x, center.y - sR * 0.08);
+                  ctx.fillText(`${cfg.thresholdDb} dB · ${cfg.eqBand.toUpperCase()}`, center.x, center.y - sR * 0.5);
                 }
                 const hx = center.x;
                 const hy = center.y + sR;
-                ctx.globalAlpha = 1;
+                ctx.globalAlpha = isEnabled ? 1 : 0.45;
                 ctx.beginPath();
                 ctx.arc(hx, hy, Math.max(5.5, Math.min(9, sR * 0.13)), 0, TWO_PI);
                 ctx.fillStyle = '#f97316';
@@ -1971,6 +1979,47 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
                 ctx.lineWidth = 1.8;
                 ctx.stroke();
               }
+              if (loop.kind === 'button' && sR >= 14) {
+                const btnCfg = normalizeButtonData(loop.button);
+                if (sR >= 32) {
+                  ctx.globalAlpha = isEnabled ? 0.92 : 0.5;
+                  ctx.font = `600 ${Math.max(8, Math.min(10.5, sR * 0.14)).toFixed(1)}px "DM Mono", monospace`;
+                  ctx.fillStyle = '#fda4af';
+                  const noteBadge = `${formatMidiNoteName(btnCfg.midiNote)} · #${btnCfg.midiNote}`;
+                  ctx.fillText(noteBadge, center.x, center.y - sR * 0.54);
+                }
+                if (rt.ringPulse > 0.05) {
+                  ctx.beginPath();
+                  ctx.arc(center.x, center.y, sR * (0.48 + (1 - rt.ringPulse) * 0.42), 0, TWO_PI);
+                  ctx.strokeStyle = '#fb7185';
+                  ctx.globalAlpha = rt.ringPulse * 0.75;
+                  ctx.lineWidth = 2.4;
+                  ctx.stroke();
+                }
+                const hx = center.x;
+                const hy = center.y + sR;
+                ctx.globalAlpha = isEnabled ? 1 : 0.45;
+                ctx.beginPath();
+                ctx.arc(hx, hy, Math.max(5.5, Math.min(9, sR * 0.13)), 0, TWO_PI);
+                ctx.fillStyle = '#f43f5e';
+                ctx.fill();
+                ctx.strokeStyle = '#fff1f2';
+                ctx.lineWidth = 1.8;
+                ctx.stroke();
+              }
+            }
+
+            // Trigger-receiving central ring glow when hovered by a dragged trigger wire or pulsed
+            if (isTriggerHoverTarget || rt.incomingPulse > 0.05) {
+              ctx.save();
+              ctx.globalAlpha = isTriggerHoverTarget ? 0.92 : Math.min(0.85, rt.incomingPulse);
+              ctx.beginPath();
+              ctx.arc(center.x, center.y, Math.max(15, Math.min(26, sR * 0.34)), 0, TWO_PI);
+              ctx.strokeStyle = isTriggerHoverTarget ? '#b7ef70' : nodeColor;
+              ctx.lineWidth = isTriggerHoverTarget ? 2.6 : 2;
+              if (isTriggerHoverTarget) ctx.setLineDash([4, 3]);
+              ctx.stroke();
+              ctx.restore();
             }
 
             // SE resize-for-gain grip (shown on hover, selection, or resize drag)
@@ -2002,7 +2051,19 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
             ctx.restore();
 
             const btn = buttonRefs.current.get(loop.id);
-            if (btn) btn.style.display = 'none';
+            if (btn) {
+              if (sR >= 24 && center.x > -40 && center.x < width + 40 && center.y > -40 && center.y < height + 40) {
+                const btnSize = loop.kind === 'button'
+                  ? Math.max(24, Math.min(44, sR * 0.46))
+                  : Math.max(18, Math.min(34, sR * 0.34));
+                btn.style.display = 'flex';
+                btn.style.width = `${btnSize}px`;
+                btn.style.height = `${btnSize}px`;
+                btn.style.transform = `translate(${(center.x - btnSize / 2).toFixed(1)}px, ${(center.y - btnSize / 2).toFixed(1)}px)`;
+              } else {
+                btn.style.display = 'none';
+              }
+            }
 
             const lbl = labelRefs.current.get(loop.id);
             if (lbl) {
@@ -2382,17 +2443,19 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
           const ds = dragSpawnRef.current;
           const parent = loopMap.get(ds.parentId);
           if (parent) {
-            const isS2T = ds.pointIndex === null || parent.kind === 'signalToTrigger';
+            const isS2T = ds.pointIndex === null || isTriggerEmitterNonLoop(parent.kind);
             const wp = isS2T
               ? { x: parent.x, y: parent.y + parent.radius }
               : getPointWorldPosition(parent, ds.pointIndex!);
             const pScreen = worldToScreen(wp.x, wp.y, cam, width, height);
-            const ex = ds.currentScreenX;
-            const ey = ds.currentScreenY;
+            const hoverTarget = ds.hoverTargetLoopId ? loopMap.get(ds.hoverTargetLoopId) : undefined;
+            const targetScreen = hoverTarget ? worldToScreen(hoverTarget.x, hoverTarget.y, cam, width, height) : null;
+            const ex = targetScreen ? targetScreen.x : ds.currentScreenX;
+            const ey = targetScreen ? targetScreen.y : ds.currentScreenY;
             const angle = isS2T ? Math.PI / 2 : getPointAngle(ds.pointIndex!, parent.numPoints);
             const [c1x, c1y, c2x, c2y] = getBezierControlPoints(pScreen.x, pScreen.y, ex, ey, angle);
             const ghostR = Math.max(20, parent.radius * CHILD_SCALE_RATIO * cam.zoom);
-            const wireColor = isS2T ? '#f97316' : '#b7ef70';
+            const wireColor = parent.kind === 'button' ? '#f43f5e' : isS2T ? '#f97316' : '#b7ef70';
 
             ctx.save();
             ctx.beginPath();
@@ -2418,9 +2481,15 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
             ctx.textAlign = 'center';
             ctx.fillStyle = isS2T ? '#ffedd5' : '#e6f4d4';
             ctx.fillText(
-              isS2T ? 'Connect or spawn triggered loop' : `Wire / branch div ${ds.pointIndex! + 1}/${parent.numPoints}`,
+              hoverTarget
+                ? isNonLoopKind(hoverTarget.kind)
+                  ? `Toggle ${hoverTarget.name}`
+                  : `Trigger ${hoverTarget.name}`
+                : isS2T
+                  ? 'Connect or spawn triggered loop'
+                  : `Wire / branch div ${ds.pointIndex! + 1}/${parent.numPoints}`,
               ex,
-              ey + ghostR + 18,
+              ey + (hoverTarget ? Math.max(24, hoverTarget.radius * cam.zoom * 0.45) : ghostR) + 18,
             );
             ctx.restore();
           }
@@ -2555,6 +2624,71 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
         const isRootPlaying = !isRecording && slot.isRoot && slot.isRootPlaying;
         const isChildAuditioning = !isRecording && !slot.isRoot && slot.isAuditioning;
 
+        if (slot.isNonLoop) {
+          const isButtonNode = slot.kind === 'button';
+          return (
+            <button
+              key={slot.loopId}
+              ref={(el) => {
+                if (el) buttonRefs.current.set(slot.loopId, el);
+                else buttonRefs.current.delete(slot.loopId);
+              }}
+              type="button"
+              data-testid={`nonloop-center-${slot.loopId}`}
+              data-node-kind={slot.kind}
+              data-enabled={slot.enabled ? 'true' : 'false'}
+              aria-label={
+                isButtonNode
+                  ? `Fire trigger button ${slot.name}`
+                  : slot.enabled
+                    ? `Disable ${slot.name} (trigger receiver)`
+                    : `Enable ${slot.name} (trigger receiver)`
+              }
+              aria-pressed={slot.enabled}
+              onClick={(e) => {
+                e.stopPropagation();
+                onSelectLoops([slot.loopId]);
+                if (isButtonNode) {
+                  onFireButtonTriggerRef.current?.(slot.loopId);
+                } else {
+                  onToggleNonLoopEnabledRef.current?.(slot.loopId);
+                }
+              }}
+              {...bindHover(
+                isButtonNode
+                  ? slot.enabled
+                    ? `Trigger ${slot.name}`
+                    : `${slot.name} (disabled)`
+                  : slot.enabled
+                    ? `Disable ${slot.name}`
+                    : `Enable ${slot.name}`,
+              )}
+              style={{
+                display: 'none',
+                backgroundColor: slot.enabled
+                  ? isButtonNode
+                    ? slot.color
+                    : '#1d241c'
+                  : '#141714',
+                borderColor: slot.enabled ? slot.color : '#465044',
+                color: slot.enabled
+                  ? isButtonNode
+                    ? '#160d10'
+                    : slot.color
+                  : '#6e7a6b',
+                cursor: 'pointer',
+              }}
+              className="absolute top-0 left-0 z-20 items-center justify-center rounded-full border-[1.5px] shadow-[0_0_24px_rgba(0,0,0,0.45)] transition-colors duration-150 hover:brightness-110 active:scale-95 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#b7ef70]"
+            >
+              {isButtonNode ? (
+                <Zap className="w-[46%] h-[46%] fill-current" />
+              ) : (
+                <Power className="w-[46%] h-[46%]" />
+              )}
+            </button>
+          );
+        }
+
         return (
           <button
             key={slot.loopId}
@@ -2646,11 +2780,17 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
         const nodeColor = getNodeVisualColor(loop.mode, loop.kind, loop.fx?.signalType);
         const gainPct = Math.round(loop.volume * 100);
         const subtitle = nonLoop
-          ? loop.kind === 'masterOut'
-            ? `${loop.masterOut?.config === 'custom' ? `${loop.masterOut.channelCount} ch` : (loop.masterOut?.config ?? 'stereo')} · ${gainPct}%`
-            : loop.kind === 'fx'
-              ? `${loop.fx?.signalType ?? 'audio'} fx · ${gainPct}%`
-              : `${loop.hardwareInput?.liveEnabled ? 'live' : 'standby'} · ${gainPct}%`
+          ? loop.enabled === false
+            ? 'disabled'
+            : loop.kind === 'masterOut'
+              ? `${loop.masterOut?.config === 'custom' ? `${loop.masterOut.channelCount} ch` : (loop.masterOut?.config ?? 'stereo')} · ${gainPct}%`
+              : loop.kind === 'fx'
+                ? `${loop.fx?.signalType ?? 'audio'} fx · ${gainPct}%`
+                : loop.kind === 'signalToTrigger'
+                  ? `sig → trg`
+                  : loop.kind === 'button'
+                    ? `${formatMidiNoteName(normalizeButtonData(loop.button).midiNote)} · midi btn`
+                    : `${loop.hardwareInput?.liveEnabled ? 'live' : 'standby'} · ${gainPct}%`
           : isReceivingNow
             ? 'input beam'
             : isWaitingNow
@@ -2918,6 +3058,18 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
               >
                 <Zap className="w-3.5 h-3.5 text-[#f97316]" />
                 Signal to Trigger
+              </button>
+              <button
+                type="button"
+                data-testid="ctx-add-button"
+                onClick={() => {
+                  onSpawnNonLoopRef.current('button', contextMenu.worldX, contextMenu.worldY);
+                  setContextMenu(null);
+                }}
+                className="w-full flex items-center gap-2 px-3 py-1.5 hover:bg-[#33141c] text-[#fda4af] transition-colors cursor-pointer"
+              >
+                <Zap className="w-3.5 h-3.5 text-[#f43f5e]" />
+                Trigger Button (MIDI)
               </button>
               <button
                 type="button"
