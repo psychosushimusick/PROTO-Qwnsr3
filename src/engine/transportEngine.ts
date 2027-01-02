@@ -1,6 +1,7 @@
 import type { TriggerConnection } from '../types/loop';
 import { mergeTriggerConnections } from '../utils/loopMath';
 import { createAudioEdgeDetectorState, evaluateAudioThresholdCrossing, matchesMidiTriggerFilter, normalizeSignalToTriggerData, type AudioEdgeDetectorState } from './signalToTrigger';
+import { matchesButtonMidiNote, normalizeButtonData, type IncomingMidiNoteLike } from './buttonNode';
 import type {
   CurveLoopData,
   DataConnection,
@@ -37,7 +38,7 @@ import {
   isDataLoopKind,
   sampleCurveValue,
 } from '../utils/loopMath';
-import { computeProximityBeams, getNodeOutputSignal } from '../utils/proximityMath';
+import { computeProximityBeams, getNodeOutputSignal, isNonLoopKind, isTriggerEmitterNonLoop } from '../utils/proximityMath';
 import { synthEngine } from '../audio/synthEngine';
 import {
   RetrospectiveAudioBuffer,
@@ -118,6 +119,8 @@ export class TransportEngine {
   public onMetronomeBeat: ((beatInBar: number, isAccent: boolean, isCountIn: boolean) => void) | null = null;
   /** Callback invoked when a loop's follow action triggers after N bars. */
   public onFollowAction: ((loop: LoopNode, action: 'stop' | 'playNext' | 'randomScene') => void) | null = null;
+  /** Callback invoked when an incoming trigger toggles a non-loop node's enabled/disabled state. */
+  public onNodeEnabledChange: ((nodeId: string, enabled: boolean) => void) | null = null;
 
   private pulseSeq = 1;
   private loops: LoopNode[] = [];
@@ -826,8 +829,8 @@ export class TransportEngine {
     }
 
     for (const loop of this.loops) {
-      // Armed hardware input nodes continuously emit live signal along proximity beams
-      if ((loop.kind === 'audioInput' || loop.kind === 'midiInput') && loop.hardwareInput?.liveEnabled) {
+      // Armed & enabled hardware input nodes continuously emit live signal along proximity beams
+      if ((loop.kind === 'audioInput' || loop.kind === 'midiInput') && loop.enabled !== false && loop.hardwareInput?.liveEnabled) {
         activeSources.add(loop.id);
       }
       if (this.isLoopActivelyEmittingBufferedData(loop)) {
@@ -858,16 +861,16 @@ export class TransportEngine {
 
       // Non-loop hardware inputs
       if (loop.kind === 'audioInput' || loop.kind === 'midiInput') {
-        const live = Boolean(loop.hardwareInput?.liveEnabled) || this.externalInputIds.has(loop.id);
+        const live = loop.enabled !== false && (Boolean(loop.hardwareInput?.liveEnabled) || this.externalInputIds.has(loop.id));
         rt.isReceivingInput = false;
         rt.isPassingThrough = false;
         rt.isOutputActive = live;
         continue;
       }
 
-      // Non-loop FX and Master Out nodes never clear buffers or block triggers — they mix live beams!
+      // Non-loop FX and Master Out nodes never clear buffers or block triggers — they mix live beams when enabled!
       if (loop.kind === 'fx' || loop.kind === 'masterOut') {
-        const wantReceive = shouldReceive.has(loop.id);
+        const wantReceive = loop.enabled !== false && shouldReceive.has(loop.id);
         rt.isReceivingInput = wantReceive;
         rt.isPassingThrough = loop.kind === 'fx' && wantReceive;
         rt.isOutputActive = loop.kind === 'fx' && wantReceive;
@@ -944,9 +947,10 @@ export class TransportEngine {
       rt.activeMidiNotes = [...rt.activeMidiNotes.slice(-7), note.pitch];
     }
 
-    // Signal-to-Trigger node: ALWAYS preserve original MIDI stream unchanged through pass-through,
-    // and evaluate optional note/range/velocity filter to fire outgoing trigger wires.
+    // Signal-to-Trigger node: when disabled, do not pass through or trigger.
+    // When enabled, preserve original MIDI stream unchanged through pass-through and evaluate filter.
     if (targetLoop.kind === 'signalToTrigger') {
+      if (targetLoop.enabled === false) return;
       const cfg = normalizeSignalToTriggerData(targetLoop.signalToTrigger);
       const velMidi = Math.round(Math.max(0, Math.min(1, note.velocity)) * 127);
       if (matchesMidiTriggerFilter(note.pitch, velMidi, cfg)) {
@@ -956,8 +960,9 @@ export class TransportEngine {
       return;
     }
 
-    // MIDI FX node transforms notes (transpose / echo) and beams them onward!
+    // MIDI FX node transforms notes (transpose / echo) and beams them onward when enabled!
     if (targetLoop.kind === 'fx' && targetLoop.fx?.signalType === 'midi') {
+      if (targetLoop.enabled === false) return;
       const fx = targetLoop.fx;
       if (fx.fxType === 'midiTranspose') {
         const shift = Math.round((fx.param1 - 0.5) * 24);
@@ -1145,6 +1150,30 @@ export class TransportEngine {
   ): boolean {
     const childRt = this.getRuntime(child.id);
 
+    // Non-loop nodes receive triggers on their central round handle to toggle enabled / disabled!
+    if (isNonLoopKind(child.kind)) {
+      if (fromLoop) {
+        this.pulses.push({
+          id: this.pulseSeq++,
+          fromLoopId: fromLoop.id,
+          fromPointIndex: fromPointIndex ?? -1,
+          toLoopId: child.id,
+          progress: 0,
+          durationSec: 0.22,
+          color: isTriggerEmitterNonLoop(fromLoop.kind) ? fromLoop.color : child.color,
+        });
+      }
+      const nextEnabled = child.enabled === false ? true : false;
+      child.enabled = nextEnabled;
+      childRt.ringPulse = 1;
+      childRt.incomingPulse = 1;
+      // Recompute beams with a shallow array copy so beamArrayCache invalidates immediately
+      this.proximityBeams = computeProximityBeams([...this.loops]);
+      synthEngine.syncProximityGraph(this.loops, this.proximityBeams, this.crossfader);
+      this.onNodeEnabledChange?.(child.id, nextEnabled);
+      return true;
+    }
+
     // Rule: while there is incoming signal on a loop, triggers it receives are ignored.
     if (childRt.isReceivingInput) {
       return false;
@@ -1167,7 +1196,7 @@ export class TransportEngine {
         toLoopId: child.id,
         progress: 0,
         durationSec: 0.22,
-        color: fromLoop.kind === 'signalToTrigger' ? fromLoop.color : child.color,
+        color: isTriggerEmitterNonLoop(fromLoop.kind) ? fromLoop.color : child.color,
       });
     }
 
@@ -1198,8 +1227,9 @@ export class TransportEngine {
     return true;
   }
 
-  /** Fires all outgoing trigger wires from a Signal-to-Trigger node (fan-out, cycle-safe). */
+  /** Fires all outgoing trigger wires from a Signal-to-Trigger or Button node (fan-out, cycle-safe). */
   public fireSignalToTrigger(sourceNode: LoopNode): number {
+    if (sourceNode.enabled === false) return 0;
     const rt = this.getRuntime(sourceNode.id);
     rt.ringPulse = 1;
     rt.outgoingPulse = 1;
@@ -1223,6 +1253,30 @@ export class TransportEngine {
     return firedCount;
   }
 
+  /** Fires all outgoing trigger wires from a Trigger Button node (manual click or linked MIDI note). */
+  public fireButtonTrigger(nodeIdOrNode: string | LoopNode): number {
+    const node = typeof nodeIdOrNode === 'string' ? this.getLoopById(nodeIdOrNode) : nodeIdOrNode;
+    if (!node || node.kind !== 'button' || node.enabled === false) return 0;
+    return this.fireSignalToTrigger(node);
+  }
+
+  /**
+   * Evaluates an incoming hardware MIDI note event against all enabled Button nodes on the canvas
+   * and fires triggers immediately for every Button node linked to that MIDI device + note.
+   */
+  public handleMidiNoteForButtons(ev: IncomingMidiNoteLike): number {
+    let totalFired = 0;
+    for (let i = 0; i < this.loops.length; i++) {
+      const node = this.loops[i];
+      if (node.kind !== 'button' || node.enabled === false) continue;
+      const cfg = normalizeButtonData(node.button);
+      if (matchesButtonMidiNote(ev, cfg)) {
+        totalFired += this.fireButtonTrigger(node);
+      }
+    }
+    return totalFired;
+  }
+
   /** Feeds a dBFS level sample into a Signal-to-Trigger node's edge detector (used by step() & tests). */
   public feedSignalToTriggerAudioDb(
     nodeId: string,
@@ -1230,7 +1284,7 @@ export class TransportEngine {
     nowMs: number = typeof performance !== 'undefined' ? performance.now() : Date.now(),
   ): boolean {
     const node = this.getLoopById(nodeId);
-    if (!node || node.kind !== 'signalToTrigger') return false;
+    if (!node || node.kind !== 'signalToTrigger' || node.enabled === false) return false;
     const cfg = normalizeSignalToTriggerData(node.signalToTrigger);
     let detector = this.s2tDetectors.get(nodeId);
     if (!detector) {
@@ -1333,7 +1387,7 @@ export class TransportEngine {
       }
     }
 
-    if (this.pulses.length > 0 && this.status === 'playing') {
+    if (this.pulses.length > 0) {
       for (const pulse of this.pulses) {
         pulse.progress += dt / Math.max(0.08, pulse.durationSec);
       }
