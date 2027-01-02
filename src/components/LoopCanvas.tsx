@@ -23,6 +23,7 @@ import {
   Keyboard,
   SlidersHorizontal,
   Zap,
+  Power,
 } from 'lucide-react';
 import type {
   CameraState,
@@ -44,6 +45,7 @@ import {
   type TouchGestureState,
 } from '../utils/touchGestures';
 import { normalizeSignalToTriggerData } from '../engine/signalToTrigger';
+import { formatMidiNoteName, normalizeButtonData } from '../engine/buttonNode';
 import {
   CHILD_SCALE_RATIO,
   CURVE_COLOR,
@@ -77,6 +79,7 @@ import {
   getNodeRadiusBounds,
   getSpeakerPositions,
   isNonLoopKind,
+  isTriggerEmitterNonLoop,
   radiusToGain,
 } from '../utils/proximityMath';
 import { synthEngine } from '../audio/synthEngine';
@@ -108,6 +111,8 @@ interface LoopCanvasProps {
   onSpawnNonLoopAtCoords: (kind: NonLoopKind, worldX: number, worldY: number, options?: { fxType?: FxType }) => void;
   onResizeNode: (loopId: string, nextRadius: number) => void;
   onToggleHardwareLive?: (loopId: string) => void;
+  onToggleNonLoopEnabled?: (loopId: string) => void;
+  onFireButtonTrigger?: (loopId: string) => void;
   onToggleLoopMode: (loopId: string) => void;
   onMoveSelectedLoops: (loopIds: string[], dx: number, dy: number) => void;
   onDeleteLoop: (loopId: string) => void;
@@ -120,6 +125,9 @@ interface ButtonOverlaySlot {
   loopId: string;
   name: string;
   isRoot: boolean;
+  isNonLoop: boolean;
+  kind: LoopKind;
+  enabled: boolean;
   color: string;
   isRootPlaying: boolean;
   isAuditioning: boolean;
@@ -407,6 +415,8 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
   onSpawnNonLoopAtCoords,
   onResizeNode,
   onToggleHardwareLive,
+  onToggleNonLoopEnabled,
+  onFireButtonTrigger,
   onToggleLoopMode,
   onMoveSelectedLoops,
   onDeleteLoop,
@@ -440,6 +450,8 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
   const onMoveSelectedLoopsRef = useRef(onMoveSelectedLoops);
   const onDeleteRef = useRef(onDeleteLoop);
   const onNodeClickRef = useRef(onNodeClick);
+  const onToggleNonLoopEnabledRef = useRef(onToggleNonLoopEnabled);
+  const onFireButtonTriggerRef = useRef(onFireButtonTrigger);
   const onEmptyCanvasClickRef = useRef(onEmptyCanvasClick);
   const onTransportRef = useRef(onTransportReadout);
   const recentlyAddedRef = useRef<string | null>(recentlyAddedId);
@@ -459,6 +471,8 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
   onMoveSelectedLoopsRef.current = onMoveSelectedLoops;
   onDeleteRef.current = onDeleteLoop;
   onNodeClickRef.current = onNodeClick;
+  onToggleNonLoopEnabledRef.current = onToggleNonLoopEnabled;
+  onFireButtonTriggerRef.current = onFireButtonTrigger;
   onEmptyCanvasClickRef.current = onEmptyCanvasClick;
   onTransportRef.current = onTransportReadout;
 
@@ -482,18 +496,19 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
   const lastBeatEmitRef = useRef(0);
   const lastFocusedIdRef = useRef<string>(selectedLoopIds[0] ?? '');
 
-  // Center play/audition buttons are only rendered on loop nodes (never non-loop nodes)
-  const overlaySlots: ButtonOverlaySlot[] = loops
-    .filter((loop) => !isNonLoopKind(loop.kind))
-    .map((loop) => ({
-      loopId: loop.id,
-      name: loop.name,
-      isRoot: loop.parentId === null,
-      color: getNodeVisualColor(loop.mode, loop.kind),
-      isRootPlaying: playingRootIds.includes(loop.id),
-      isAuditioning: auditioningIds.includes(loop.id),
-      isReceivingInput: receivingInputIds.includes(loop.id),
-    }));
+  // Central round handles for BOTH loop nodes (play/audition) and non-loop nodes (trigger-receiving enable/disable or button trigger)
+  const overlaySlots: ButtonOverlaySlot[] = loops.map((loop) => ({
+    loopId: loop.id,
+    name: loop.name,
+    isRoot: loop.parentId === null,
+    isNonLoop: isNonLoopKind(loop.kind),
+    kind: loop.kind,
+    enabled: loop.enabled !== false,
+    color: getNodeVisualColor(loop.mode, loop.kind, loop.fx?.signalType),
+    isRootPlaying: playingRootIds.includes(loop.id),
+    isAuditioning: auditioningIds.includes(loop.id),
+    isReceivingInput: receivingInputIds.includes(loop.id),
+  }));
 
   const syncZoomReadout = useCallback((zoom: number) => {
     const ratio = zoom / lastZoomDisplayRef.current;
@@ -631,7 +646,7 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
     let best: { loopId: string; screenX: number; screenY: number; dist: number } | null = null;
     for (let idx = list.length - 1; idx >= 0; idx--) {
       const node = list[idx];
-      if (node.kind !== 'signalToTrigger') continue;
+      if (!isTriggerEmitterNonLoop(node.kind)) continue;
       const sR = node.radius * cam.zoom;
       if (sR < 10) continue;
       const handleScreen = worldToScreen(node.x, node.y + node.radius, cam, width, height);
@@ -1008,6 +1023,8 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
         ds.currentScreenX = x;
         ds.currentScreenY = y;
         if (Math.hypot(x - ds.startScreenX, y - ds.startScreenY) >= 10) ds.movedEnough = true;
+        const targetHit = ds.movedEnough ? hitTestLoopBody(x, y) : null;
+        ds.hoverTargetLoopId = targetHit && targetHit.id !== ds.parentId ? targetHit.id : null;
         setCursorStyle('crosshair');
         return;
       }
@@ -1143,7 +1160,7 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
         dragSpawnRef.current = null;
         if (ds.movedEnough) {
           const targetHit = hitTestLoopBody(x, y);
-          if (targetHit && targetHit.id !== ds.parentId && !isNonLoopKind(targetHit.kind)) {
+          if (targetHit && targetHit.id !== ds.parentId) {
             onAddTriggerConnectionRef.current?.(ds.parentId, ds.pointIndex, targetHit.id);
           } else {
             const { width, height } = sizeRef.current;
@@ -1392,7 +1409,7 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
           const cRadius = loop.radius * cam.zoom;
           if (pRadius < 4 && cRadius < 4) continue;
 
-          const isS2T = wire.fromPointIndex === null || parent.kind === 'signalToTrigger';
+          const isS2T = wire.fromPointIndex === null || isTriggerEmitterNonLoop(parent.kind);
           const wp = isS2T
             ? { x: parent.x, y: parent.y + parent.radius }
             : getPointWorldPosition(parent, wire.fromPointIndex!);
@@ -1413,7 +1430,7 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
           const isHighlighted = isAwaited || selIds.includes(loop.id) || selIds.includes(parent.id);
           const rt = transportEngine.getRuntime(loop.id);
 
-          const tetherColor = isS2T ? '#f97316' : getNodeVisualColor(parent.mode, parent.kind);
+          const tetherColor = isS2T ? getNodeVisualColor(parent.mode, parent.kind) : getNodeVisualColor(parent.mode, parent.kind);
           ctx.save();
           ctx.beginPath();
           ctx.moveTo(pScreen.x, pScreen.y);
@@ -1573,7 +1590,7 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
           const parent = loopMap.get(pulse.fromLoopId);
           const child = loopMap.get(pulse.toLoopId);
           if (!parent || !child) continue;
-          const isS2T = pulse.fromPointIndex < 0 || parent.kind === 'signalToTrigger';
+          const isS2T = pulse.fromPointIndex < 0 || isTriggerEmitterNonLoop(parent.kind);
           const wp = isS2T
             ? { x: parent.x, y: parent.y + parent.radius }
             : getPointWorldPosition(parent, pulse.fromPointIndex);
