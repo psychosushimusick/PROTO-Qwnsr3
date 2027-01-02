@@ -794,7 +794,7 @@ export const LibrariesPanel: React.FC<LibrariesPanelProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4"
+      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/55 p-0 sm:p-4"
       role="dialog"
       aria-modal="true"
       aria-label="Clip Libraries"
@@ -802,7 +802,7 @@ export const LibrariesPanel: React.FC<LibrariesPanelProps> = ({
       onClick={onClose}
     >
       <div
-        className="w-full max-w-5xl h-[82vh] bg-[#151a14] border border-[#2f382e] rounded-lg flex flex-col overflow-hidden shadow-2xl"
+        className="w-full max-w-5xl h-[90dvh] sm:h-[84dvh] bg-[#151a14] border border-[#2f382e] rounded-t-2xl sm:rounded-lg flex flex-col overflow-hidden shadow-2xl overscroll-contain-panel safe-bottom"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Top Header + Tabs */}
