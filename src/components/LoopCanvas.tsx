@@ -2849,7 +2849,7 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
         <nav
           data-canvas-ui="true"
           aria-label="Loop hierarchy"
-          className="absolute top-3.5 left-4 z-30 flex items-center gap-1 bg-[#141914]/94 border border-[#2d362b] rounded-lg px-2.5 py-1.5 text-[11px] font-mono text-[#aeb9a6]"
+          className="absolute top-3 left-[max(0.75rem,env(safe-area-inset-left))] max-w-[calc(100%-1.5rem)] overflow-x-auto z-30 flex items-center gap-1 bg-[#141914]/94 border border-[#2d362b] rounded-lg px-2.5 py-1.5 text-[11px] font-mono text-[#aeb9a6]"
         >
           {breadcrumbChain.map((item, i) => (
             <React.Fragment key={item.id}>
@@ -2872,12 +2872,31 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
 
 
 
-      {/* Bottom-right compact zoom controls */}
+      {/* Bottom-right compact zoom controls + touch-friendly Add Node button */}
       <div
         data-canvas-ui="true"
         data-testid="zoom-controls"
-        className="absolute bottom-3.5 right-3.5 z-30 flex items-center gap-1 bg-[#141914]/92 border border-[#2d362b] rounded-lg p-1 shadow-lg"
+        className="absolute bottom-3 right-[max(0.75rem,env(safe-area-inset-right))] z-30 flex items-center gap-1 bg-[#141914]/92 border border-[#2d362b] rounded-lg p-1 shadow-lg"
       >
+        <button
+          type="button"
+          data-testid="canvas-add-node-btn"
+          aria-label="Add node"
+          onClick={() => {
+            const { width, height } = sizeRef.current;
+            const cam = cameraRef.current;
+            const sx = Math.max(16, width * 0.5);
+            const sy = Math.max(16, height * 0.45);
+            const worldX = (sx - width / 2) / cam.zoom + cam.x;
+            const worldY = (sy - height / 2) / cam.zoom + cam.y;
+            setContextMenu({ type: 'canvas', x: sx, y: sy, worldX, worldY });
+          }}
+          {...bindHover('Add loop or non-loop node')}
+          className="h-6 px-1.5 rounded flex items-center justify-center gap-1 bg-[#1f2b1b] border border-[#3c5432] text-[#b7ef70] hover:bg-[#2a3b24] cursor-pointer mr-0.5 font-mono text-[10px] font-semibold"
+        >
+          <Plus className="w-3.5 h-3.5" />
+          <span className="hidden sm:inline">Add</span>
+        </button>
         <button
           type="button"
           data-testid="zoom-out-btn"
@@ -2928,10 +2947,10 @@ export const LoopCanvas: React.FC<LoopCanvasProps> = ({
         <div
           data-canvas-ui="true"
           data-testid="canvas-context-menu"
-          className="absolute z-50 w-56 bg-[#171d17] border border-[#374433] rounded-xl shadow-2xl py-1.5 text-xs text-[#e5ebe0] max-h-[82vh] overflow-y-auto"
+          className="absolute z-50 w-56 max-w-[calc(100%-16px)] bg-[#171d17] border border-[#374433] rounded-xl shadow-2xl py-1.5 text-xs text-[#e5ebe0] max-h-[min(78dvh,420px)] overflow-y-auto overscroll-contain-panel"
           style={{
-            top: `${Math.max(8, Math.min(contextMenu.y, sizeRef.current.height - 420))}px`,
-            left: `${Math.max(8, Math.min(contextMenu.x, sizeRef.current.width - 230))}px`,
+            top: `${Math.max(8, Math.min(contextMenu.y, Math.max(8, sizeRef.current.height - Math.min(360, sizeRef.current.height - 16))))}px`,
+            left: `${Math.max(8, Math.min(contextMenu.x, Math.max(8, sizeRef.current.width - 232)))}px`,
           }}
           onClick={(e) => e.stopPropagation()}
         >
