@@ -153,9 +153,9 @@ export const CanvasLobby: React.FC<CanvasLobbyProps> = React.memo(({
   };
 
   return (
-    <div className="h-screen w-screen bg-[#101310] text-[#eaf0e5] flex flex-col overflow-hidden">
+    <div className="app-shell bg-[#101310] text-[#eaf0e5] flex flex-col overflow-hidden">
       {/* Top Bar */}
-      <header className="h-14 shrink-0 border-b border-[#272f26] bg-[#111511] px-6 flex items-center justify-between gap-6">
+      <header className="min-h-12 sm:min-h-14 shrink-0 border-b border-[#272f26] bg-[#111511] safe-top safe-x py-2 flex items-center justify-between gap-4">
         <div className="flex items-center gap-2.5 shrink-0">
           <span
             className="w-6 h-6 rounded-full border-[1.5px] border-[#b7ef70] flex items-center justify-center gap-[2px] -rotate-25"
@@ -195,7 +195,7 @@ export const CanvasLobby: React.FC<CanvasLobbyProps> = React.memo(({
       </header>
 
       {/* Main Content */}
-      <main className="w-full max-w-[1220px] mx-auto px-6 py-8 flex-1 min-h-0 overflow-y-auto">
+      <main className="w-full max-w-[1220px] mx-auto safe-x py-5 sm:py-8 flex-1 min-h-0 overflow-y-auto overscroll-contain-panel">
         <div className="mb-6 flex items-baseline justify-between gap-4">
           <h1 className="font-['Manrope',sans-serif] font-bold text-2xl tracking-[-0.025em] text-[#f1f6ec]">
             Canvases
@@ -212,7 +212,7 @@ export const CanvasLobby: React.FC<CanvasLobbyProps> = React.memo(({
 
         <section
           aria-label="Saved canvases"
-          className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5"
+          className="grid grid-cols-1 min-[520px]:grid-cols-2 lg:grid-cols-3 gap-4 sm:gap-5"
         >
           {canvases.map((canvas) => {
             const rootCount = getRootLoops(canvas.loops).length;
