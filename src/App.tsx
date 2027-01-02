@@ -86,6 +86,7 @@ import { LibrariesPanel } from './components/LibrariesPanel';
 import { ToastHost, type ToastItem } from './components/ToastHost';
 import { ShortcutsModal } from './components/ShortcutsModal';
 import { PerformanceDrawer } from './components/PerformanceDrawer';
+import { useViewportLayout } from './utils/useViewportLayout';
 
 function cloneNodeDeep(node: LoopNode): LoopNode {
   return JSON.parse(JSON.stringify(node)) as LoopNode;
@@ -130,8 +131,11 @@ function QwnsrApp() {
   const [isExportingWav, setIsExportingWav] = useState(false);
   const [confirmDeleteNodeId, setConfirmDeleteNodeId] = useState<string | null>(null);
 
+  const layout = useViewportLayout();
   const [autoInspectorOnNodeClick, setAutoInspectorOnNodeClick] = useState(true);
-  const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [inspectorOpen, setInspectorOpen] = useState(() =>
+    typeof window === 'undefined' ? true : window.innerWidth >= 1024 && window.innerHeight >= 620,
+  );
   const [assetBrowserLoopId, setAssetBrowserLoopId] = useState<string | null>(null);
   const [focusRequest, setFocusRequest] = useState<{ loopId: string; nonce: number } | null>(null);
   const [resetViewNonce, setResetViewNonce] = useState(0);
@@ -1940,7 +1944,7 @@ function QwnsrApp() {
 
   if (!loaded) {
     return (
-      <div className="h-screen w-screen bg-[#101310] text-[#8d9a87] flex items-center justify-center font-mono text-xs">
+      <div className="app-shell bg-[#101310] text-[#8d9a87] flex items-center justify-center font-mono text-xs">
         Qwnsr
       </div>
     );
@@ -1966,7 +1970,9 @@ function QwnsrApp() {
         />
       ) : (
         <div
-          className="h-screen w-screen flex flex-col overflow-hidden bg-[#101310] text-[#eaf0e5]"
+          className="app-shell flex flex-col overflow-hidden bg-[#101310] text-[#eaf0e5]"
+          data-layout-mode={layout.layoutMode}
+          data-orientation={layout.orientation}
           data-transport={transportStatus}
           data-loop-count={activeCanvas.loops.length}
           data-non-loop-count={activeCanvas.loops.filter((l) => isNonLoopKind(l.kind)).length}
@@ -2006,6 +2012,10 @@ function QwnsrApp() {
             )}
             autoInspectorOnNodeClick={autoInspectorOnNodeClick}
             onToggleAutoInspector={handleToggleAutoInspector}
+            layoutMode={layout.layoutMode}
+            inspectorOpen={inspectorOpen && Boolean(primarySelectedNode)}
+            hasSelectedNode={Boolean(primarySelectedNode)}
+            onToggleInspector={() => setInspectorOpen((v) => !v)}
           />
 
           <main className="relative flex-1 min-h-0 flex overflow-hidden">
@@ -2048,46 +2058,65 @@ function QwnsrApp() {
 
             {inspectorOpen && primarySelectedNode && (() => {
               const selectedRuntime = transportEngine.getRuntime(primarySelectedNode.id);
+              const presentation = layout.inspectorPresentation;
+              const wrapperClass =
+                presentation === 'sheet'
+                  ? 'absolute inset-x-0 bottom-0 z-30 flex flex-col max-h-[68dvh]'
+                  : presentation === 'drawer'
+                    ? 'absolute right-0 top-0 bottom-0 z-30 flex h-full w-[min(324px,86vw)]'
+                    : 'flex h-full shrink-0 z-20';
               return (
-                <div className="flex h-full shrink-0 z-20 max-sm:absolute max-sm:right-0 max-sm:top-0 max-sm:bottom-0 max-sm:w-[min(310px,88vw)] max-sm:shadow-2xl">
-                  <InspectorPanel
-                    folderName={activeCanvas.folderName}
-                    bpm={activeCanvas.bpm}
-                    timeSignature={activeCanvas.timeSignature ?? '4/4'}
-                    loops={activeCanvas.loops}
-                    selectedLoop={primarySelectedNode}
-                    isRootPlaying={playingRootIds.includes(primarySelectedNode.id)}
-                    isAuditioning={auditioningIds.includes(primarySelectedNode.id)}
-                    isWaiting={waitingLoopIds.includes(primarySelectedNode.id)}
-                    isReceivingInput={receivingInputIds.includes(primarySelectedNode.id)}
-                    waitingPointIndex={selectedRuntime.waitingPointIndex}
-                    canDeleteLoop={activeCanvas.loops.length > 1}
-                    onClose={() => setInspectorOpen(false)}
-                    onUpdateLoop={handleUpdateLoop}
-                    onResizePoints={handleResizePoints}
-                    onTogglePoint={handleTogglePoint}
-                    onAddChild={handleAddChildByButton}
-                    onDuplicateNode={(id) => handleDuplicateNodes([id])}
-                    onFocusLoop={handleFocusLoop}
-                    triggerConnections={activeCanvas.triggerConnections ?? []}
-                    onRemoveTriggerConnection={handleRemoveTriggerConnection}
-                    midiLearnButtonNodeId={midiLearnButtonNodeId}
-                    onToggleButtonMidiLearn={handleToggleButtonMidiLearn}
-                    onFireButtonTrigger={handleFireButtonTrigger}
-                    onOpenAssetBrowser={(id) => setAssetBrowserLoopId(id)}
-                    onDeleteBranch={handleRequestDeleteBranch}
-                    onToggleRootPlay={handleToggleRootPlay}
-                    onToggleAudition={handleToggleAudition}
-                    onOpenLibrary={handleOpenLibrary}
-                    onOpenHardwareIo={handleOpenHardwareIo}
-                  />
-                </div>
+                <>
+                  {presentation !== 'docked' && (
+                    <div
+                      data-testid="inspector-backdrop"
+                      aria-hidden="true"
+                      onClick={() => setInspectorOpen(false)}
+                      className="absolute inset-0 z-20 bg-black/45"
+                    />
+                  )}
+                  <div className={wrapperClass}>
+                    <InspectorPanel
+                      presentation={presentation}
+                      folderName={activeCanvas.folderName}
+                      bpm={activeCanvas.bpm}
+                      timeSignature={activeCanvas.timeSignature ?? '4/4'}
+                      loops={activeCanvas.loops}
+                      selectedLoop={primarySelectedNode}
+                      isRootPlaying={playingRootIds.includes(primarySelectedNode.id)}
+                      isAuditioning={auditioningIds.includes(primarySelectedNode.id)}
+                      isWaiting={waitingLoopIds.includes(primarySelectedNode.id)}
+                      isReceivingInput={receivingInputIds.includes(primarySelectedNode.id)}
+                      waitingPointIndex={selectedRuntime.waitingPointIndex}
+                      canDeleteLoop={activeCanvas.loops.length > 1}
+                      onClose={() => setInspectorOpen(false)}
+                      onUpdateLoop={handleUpdateLoop}
+                      onResizePoints={handleResizePoints}
+                      onTogglePoint={handleTogglePoint}
+                      onAddChild={handleAddChildByButton}
+                      onDuplicateNode={(id) => handleDuplicateNodes([id])}
+                      onFocusLoop={handleFocusLoop}
+                      triggerConnections={activeCanvas.triggerConnections ?? []}
+                      onRemoveTriggerConnection={handleRemoveTriggerConnection}
+                      midiLearnButtonNodeId={midiLearnButtonNodeId}
+                      onToggleButtonMidiLearn={handleToggleButtonMidiLearn}
+                      onFireButtonTrigger={handleFireButtonTrigger}
+                      onOpenAssetBrowser={(id) => setAssetBrowserLoopId(id)}
+                      onDeleteBranch={handleRequestDeleteBranch}
+                      onToggleRootPlay={handleToggleRootPlay}
+                      onToggleAudition={handleToggleAudition}
+                      onOpenLibrary={handleOpenLibrary}
+                      onOpenHardwareIo={handleOpenHardwareIo}
+                    />
+                  </div>
+                </>
               );
             })()}
           </main>
 
           <BottomBar
             mode="canvas"
+            layoutMode={layout.layoutMode}
             transportStatus={transportStatus}
             bpm={activeCanvas.bpm}
             timeSignature={activeCanvas.timeSignature ?? '4/4'}
