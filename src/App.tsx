@@ -124,6 +124,9 @@ function QwnsrApp() {
   const [metronomeFlash, setMetronomeFlash] = useState<'accent' | 'beat' | null>(null);
   const [activeSceneId, setActiveSceneId] = useState<string | null>(null);
   const [learningTarget, setLearningTarget] = useState<MidiMappingTarget | null>(null);
+  const [midiLearnButtonNodeId, setMidiLearnButtonNodeId] = useState<string | null>(null);
+  const midiLearnButtonNodeIdRef = useRef<string | null>(null);
+  midiLearnButtonNodeIdRef.current = midiLearnButtonNodeId;
   const [isExportingWav, setIsExportingWav] = useState(false);
   const [confirmDeleteNodeId, setConfirmDeleteNodeId] = useState<string | null>(null);
 
@@ -643,12 +646,59 @@ function QwnsrApp() {
       }
     };
     transportEngine.onMidiNoteOut = outHandler;
+    transportEngine.onNodeEnabledChange = (nodeId: string, enabled: boolean) => {
+      updateActiveCanvas(
+        (c) => ({
+          ...c,
+          loops: c.loops.map((l) => (l.id === nodeId ? { ...l, enabled } : l)),
+        }),
+        { immediate: false },
+      );
+    };
 
     const unsubIn = hardwareIoEngine.onMidiNoteIn((ev) => {
-      if (ev.type !== 'noteon' || !activeCanvas) return;
-      const midiInNodes = activeCanvas.loops.filter(
+      const current = activeCanvasRef.current;
+      if (ev.type !== 'noteon' || !current) return;
+
+      // MIDI Learn for a Trigger Button node
+      const learnBtnId = midiLearnButtonNodeIdRef.current;
+      if (learnBtnId && ev.velocity > 0) {
+        const port = hardwareIoEngine.getMidiPorts().find((p) => p.id === ev.deviceId);
+        updateActiveCanvas(
+          (c) => ({
+            ...c,
+            loops: c.loops.map((l) =>
+              l.id === learnBtnId
+                ? {
+                    ...l,
+                    button: {
+                      ...normalizeButtonData(l.button),
+                      midiDeviceId: ev.deviceId || null,
+                      midiDeviceName: port?.name ?? null,
+                      midiNote: ev.pitch,
+                      midiChannel: ev.channel,
+                    },
+                  }
+                : l,
+            ),
+          }),
+          { immediate: true },
+        );
+        setMidiLearnButtonNodeId(null);
+        pushToast(
+          `Linked Button to ${formatMidiNoteName(ev.pitch)} (#${ev.pitch})${port?.name ? ` on ${port.name}` : ''}`,
+          'success',
+        );
+        return;
+      }
+
+      // Immediately fire any enabled Button nodes linked to this MIDI device + note
+      transportEngine.handleMidiNoteForButtons(ev);
+
+      const midiInNodes = current.loops.filter(
         (l) =>
           l.kind === 'midiInput' &&
+          l.enabled !== false &&
           Boolean(l.hardwareInput?.liveEnabled) &&
           (!l.hardwareInput?.deviceId || l.hardwareInput.deviceId === ev.deviceId),
       );
@@ -661,7 +711,7 @@ function QwnsrApp() {
         });
       }
 
-      const targets = activeCanvas.loops.filter(
+      const targets = current.loops.filter(
         (l) =>
           l.kind === 'midi' &&
           (l.midiInputDeviceId === ev.deviceId ||
@@ -1038,6 +1088,27 @@ function QwnsrApp() {
     [activeCanvas, updateActiveCanvas],
   );
 
+  const handleToggleNonLoopEnabled = useCallback(
+    (loopId: string) => {
+      if (!activeCanvas) return;
+      const target = activeCanvas.loops.find((l) => l.id === loopId);
+      if (!target) return;
+      const nextEnabled = target.enabled === false;
+      const nextLoops = activeCanvas.loops.map((l) => (l.id === loopId ? { ...l, enabled: nextEnabled } : l));
+      updateActiveCanvas((c) => ({ ...c, loops: nextLoops }), { immediate: true });
+      transportEngine.setLoops(nextLoops);
+    },
+    [activeCanvas, updateActiveCanvas],
+  );
+
+  const handleFireButtonTrigger = useCallback((loopId: string) => {
+    transportEngine.fireButtonTrigger(loopId);
+  }, []);
+
+  const handleToggleButtonMidiLearn = useCallback((loopId: string) => {
+    setMidiLearnButtonNodeId((prev) => (prev === loopId ? null : loopId));
+  }, []);
+
   const handleSpawnChildLoop = useCallback(
     (
       parentId: string,
@@ -1051,7 +1122,7 @@ function QwnsrApp() {
       const parent = activeCanvas.loops.find((l) => l.id === parentId);
       if (!parent) return;
 
-      const isFromS2T = pointIndex === null || parent.kind === 'signalToTrigger';
+      const isFromS2T = pointIndex === null || parent.kind === 'signalToTrigger' || parent.kind === 'button';
       const draft = isFromS2T
         ? createRootLoop(
             worldX,
@@ -1960,6 +2031,8 @@ function QwnsrApp() {
               onTogglePoint={handleTogglePoint}
               onSpawnChildLoop={handleSpawnChildLoop}
               onAddTriggerConnection={handleAddTriggerConnection}
+              onToggleNonLoopEnabled={handleToggleNonLoopEnabled}
+              onFireButtonTrigger={handleFireButtonTrigger}
               onSpawnRootLoopAtCoords={handleSpawnRootLoopAtCoords}
               onSpawnNonLoopAtCoords={handleSpawnNonLoopAtCoords}
               onResizeNode={handleResizeNode}
@@ -1998,6 +2071,9 @@ function QwnsrApp() {
                     onFocusLoop={handleFocusLoop}
                     triggerConnections={activeCanvas.triggerConnections ?? []}
                     onRemoveTriggerConnection={handleRemoveTriggerConnection}
+                    midiLearnButtonNodeId={midiLearnButtonNodeId}
+                    onToggleButtonMidiLearn={handleToggleButtonMidiLearn}
+                    onFireButtonTrigger={handleFireButtonTrigger}
                     onOpenAssetBrowser={(id) => setAssetBrowserLoopId(id)}
                     onDeleteBranch={handleRequestDeleteBranch}
                     onToggleRootPlay={handleToggleRootPlay}
