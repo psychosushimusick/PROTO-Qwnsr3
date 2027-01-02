@@ -156,12 +156,12 @@ export const AssetLibraryModal: React.FC<AssetLibraryModalProps> = ({
   return (
     <div
       data-testid="asset-library-modal"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4"
+      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/70 backdrop-blur-sm p-0 sm:p-4"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="w-full max-w-2xl max-h-[82vh] flex flex-col rounded-2xl border border-white/15 bg-zinc-950/95 shadow-2xl overflow-hidden text-zinc-100">
+      <div className="w-full max-w-2xl max-h-[90dvh] sm:max-h-[84dvh] flex flex-col rounded-t-2xl sm:rounded-2xl border border-white/15 bg-zinc-950/95 shadow-2xl overflow-hidden text-zinc-100 overscroll-contain-panel safe-bottom">
         {/* Header */}
         <div className="flex items-center justify-between px-5 py-4 border-b border-white/10 bg-zinc-900/70">
           <div className="flex items-center gap-3 min-w-0">
