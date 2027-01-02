@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import type { InspectorPresentation } from '../utils/useViewportLayout';
 import {
   Play,
   Pause,
@@ -121,6 +122,7 @@ interface InspectorPanelProps {
   midiLearnButtonNodeId?: string | null;
   onToggleButtonMidiLearn?: (loopId: string) => void;
   onFireButtonTrigger?: (loopId: string) => void;
+  presentation?: InspectorPresentation;
 }
 
 const FX_TYPES: ReadonlyArray<{ id: FxType; label: string; group: 'audio' | 'midi' }> = [
@@ -180,6 +182,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   midiLearnButtonNodeId = null,
   onToggleButtonMidiLearn,
   onFireButtonTrigger,
+  presentation = 'docked',
 }) => {
   const { bindHover } = useHoverLabel();
   const nonLoop = isNonLoopKind(selectedLoop.kind);
@@ -401,13 +404,26 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
     );
   };
 
+  const asideClass =
+    presentation === 'sheet'
+      ? 'w-full max-w-full bg-[#151a14] border-t border-[#344032] rounded-t-2xl flex flex-col max-h-[68dvh] h-full overflow-hidden safe-bottom shadow-[0_-16px_40px_rgba(0,0,0,0.55)]'
+      : presentation === 'drawer'
+        ? 'w-full max-w-full shrink-0 bg-[#151a14] border-l border-[#2f3a2d] flex flex-col h-full overflow-hidden pr-[env(safe-area-inset-right)] shadow-[-12px_0_32px_rgba(0,0,0,0.5)]'
+        : 'w-[310px] max-w-full shrink-0 bg-[#151a14] border-l border-[#272f26] flex flex-col h-full overflow-hidden';
+
   return (
     <aside
       aria-label="Node details"
       data-testid="inspector-panel"
-      className="w-[310px] max-w-full shrink-0 bg-[#151a14] border-l border-[#272f26] flex flex-col h-full overflow-hidden"
+      data-presentation={presentation}
+      className={asideClass}
     >
-      <div className="flex-1 min-h-0 overflow-y-auto">
+      {presentation === 'sheet' && (
+        <div className="flex items-center justify-center pt-2 pb-1 shrink-0 bg-[#151a14]" aria-hidden="true">
+          <span className="w-10 h-1 rounded-full bg-[#3a4637]" />
+        </div>
+      )}
+      <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain-panel">
         {/* Header: Name + Action Icons */}
         <div className="p-3.5 border-b border-[#262e24]">
           <div className="flex items-center justify-between gap-2">
